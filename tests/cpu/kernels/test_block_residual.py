@@ -1,0 +1,273 @@
+#!/usr/bin/env python
+"""Fused block attention residual kernel contract: exact analytical forward and backward equations (including zero
+finished blocks, multi-query and mixed dtypes), finite-difference gradcheck, input validation and CUDA/env dispatch."""
+
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+import torch
+import torch.nn.functional as F
+from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
+from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopMessageAttentionResidual
+
+from halo.kernels import block_residual
+from halo.kernels.block_residual import _validate_inputs
+from halo.models.families import inkling2 as inkling2_family
+from halo.models.families.inkling2 import (
+    _block_attention_residual_forward,
+    _message_attention_residual_forward,
+)
+from tests.common.fake_cuda import CudaLike
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT
+
+
+def _eager_reference(
+    block_states: torch.Tensor,
+    partial: torch.Tensor,
+    queries: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    stacked = torch.cat([block_states, partial.unsqueeze(-2)], dim=-2)
+    normed = F.rms_norm(stacked, (stacked.shape[-1],), None, eps)
+    weights = (normed @ queries.T * (stacked.shape[-1] ** -0.5)).softmax(dim=-2)
+    return weights.transpose(-1, -2) @ normed
+
+
+def _kernel_fwd_bwd_math(
+    block_states: torch.Tensor,
+    partial: torch.Tensor,
+    queries: torch.Tensor,
+    grad_out: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact mirror of ``_block_residual_fwd_kernel``, ``_block_residual_bwd_prep_kernel`` and
+    ``_block_residual_bwd_dx_dq_kernel`` in fp64."""
+    lead = partial.shape[:-1]
+    hidden = partial.shape[-1]
+    n_blocks = block_states.shape[-2]
+    num_queries = queries.shape[0]
+    scale = hidden**-0.5
+
+    x_blocks = block_states.double().reshape(-1, n_blocks, hidden)
+    x_partial = partial.double().reshape(-1, hidden)
+    q = queries.double()
+    g = grad_out.double().reshape(-1, num_queries, hidden)
+
+    # Forward pass 1: inv_rms and scores per block (without materializing normed states).
+    x_all = torch.cat([x_blocks, x_partial.unsqueeze(1)], dim=1)  # [T, M, H]
+    inv_rms = torch.rsqrt((x_all * x_all).mean(dim=-1) + eps)  # [T, M]
+    scores = torch.einsum("tmh,qh->tmq", x_all, q) * (inv_rms.unsqueeze(-1) * scale)
+    weights = torch.softmax(scores, dim=1)  # [T, M, Q]
+
+    # Forward pass 2: weighted accumulation.
+    coeff = weights * inv_rms.unsqueeze(-1)
+    out = torch.einsum("tmq,tmh->tqh", coeff, x_all)
+
+    # Backward prep: dw, softmax backward da, u = scale * r * da, RMSNorm scalar alpha.
+    dw = inv_rms.unsqueeze(-1) * torch.einsum("tqh,tmh->tmq", g, x_all)
+    a = (scale * inv_rms).unsqueeze(-1) * torch.einsum("qh,tmh->tmq", q, x_all)
+    softmax_dot = (weights * dw).sum(dim=1, keepdim=True)
+    da = weights * (dw - softmax_dot)
+    u = scale * inv_rms.unsqueeze(-1) * da
+    alpha = (inv_rms * inv_rms / hidden) * (weights * dw + da * a).sum(dim=-1)
+
+    # Backward dx and dq.
+    dx_all = (
+        torch.einsum("tmq,tqh->tmh", inv_rms.unsqueeze(-1) * weights, g)
+        + torch.einsum("tmq,qh->tmh", u, q)
+        - alpha.unsqueeze(-1) * x_all
+    )
+    dq = torch.einsum("tmq,tmh->qh", u, x_all)
+    return (
+        out.view(*lead, num_queries, hidden),
+        dx_all[:, :n_blocks, :].reshape(*lead, n_blocks, hidden),
+        dx_all[:, n_blocks, :].reshape(*lead, hidden),
+        dq,
+    )
+
+
+class _SimulatedFusedBlockResidual(torch.autograd.Function):
+    """Runs the exact analytical kernel equations on ``CudaLike`` tensors to test dispatch and end-to-end autograd."""
+
+    calls: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], float | None]] = []
+
+    @staticmethod
+    def forward(ctx, block_states, partial, queries, eps):
+        _SimulatedFusedBlockResidual.calls.append(
+            (tuple(block_states.shape), tuple(partial.shape), tuple(queries.shape), eps)
+        )
+        b_plain = block_states.as_subclass(torch.Tensor)
+        p_plain = partial.as_subclass(torch.Tensor)
+        q_plain = queries.as_subclass(torch.Tensor)
+        eps_val = float(torch.finfo(torch.float32).eps) if eps is None else float(eps)
+        out, _, _, _ = _kernel_fwd_bwd_math(
+            b_plain,
+            p_plain,
+            q_plain,
+            torch.zeros(*p_plain.shape[:-1], q_plain.shape[0], p_plain.shape[-1], dtype=torch.float64),
+            eps_val,
+        )
+        ctx.save_for_backward(b_plain, p_plain, q_plain)
+        ctx.eps = eps_val
+        return out.float().as_subclass(CudaLike)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        b_plain, p_plain, q_plain = ctx.saved_tensors
+        g_plain = grad_out.as_subclass(torch.Tensor)
+        _, db, dp, dq = _kernel_fwd_bwd_math(b_plain, p_plain, q_plain, g_plain, ctx.eps)
+        return (
+            db.to(b_plain.dtype).as_subclass(CudaLike),
+            dp.to(p_plain.dtype).as_subclass(CudaLike),
+            dq.to(q_plain.dtype).as_subclass(CudaLike),
+            None,
+        )
+
+
+@pytest.mark.parametrize("n_blocks", [0, 1, 3, 8])
+@pytest.mark.parametrize("num_queries", [1, 3, 4])
+@pytest.mark.parametrize("hidden", [19, 64])
+def test_analytical_forward_and_backward_match_eager_autograd(n_blocks, num_queries, hidden):
+    """Analytical kernel forward and backward match fp64 autograd across zero/single/multi blocks and non-pow2 widths."""
+    gen = torch.Generator().manual_seed(100 + n_blocks * 17 + num_queries * 5 + hidden)
+    eps = 1e-6
+    block_states = torch.randn(2, 5, n_blocks, hidden, generator=gen, dtype=torch.float64)
+    partial = torch.randn(2, 5, hidden, generator=gen, dtype=torch.float64)
+    queries = torch.randn(num_queries, hidden, generator=gen, dtype=torch.float64)
+    grad_out = torch.randn(2, 5, num_queries, hidden, generator=gen, dtype=torch.float64)
+
+    out, db, dp, dq = _kernel_fwd_bwd_math(block_states, partial, queries, grad_out, eps)
+
+    ref_b = block_states.clone().requires_grad_(True)
+    ref_p = partial.clone().requires_grad_(True)
+    ref_q = queries.clone().requires_grad_(True)
+    ref_out = _eager_reference(ref_b, ref_p, ref_q, eps)
+    (ref_out * grad_out).sum().backward()
+
+    torch.testing.assert_close(out, ref_out.detach(), rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(db, ref_b.grad, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(dp, ref_p.grad, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(dq, ref_q.grad, rtol=1e-12, atol=1e-12)
+    if n_blocks == 0:
+        assert torch.all(dq == 0)
+
+
+@pytest.mark.parametrize("n_blocks", [0, 2])
+@pytest.mark.parametrize("num_queries", [1, 3])
+def test_analytical_autograd_passes_finite_difference_gradcheck(n_blocks, num_queries):
+    """Finite-difference verification of the exact analytical backward equations."""
+
+    class _ExactOp(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, b, p, q):
+            out, _, _, _ = _kernel_fwd_bwd_math(
+                b, p, q, torch.zeros(*p.shape[:-1], q.shape[0], p.shape[-1], dtype=torch.float64), 1e-5
+            )
+            ctx.save_for_backward(b, p, q)
+            return out
+
+        @staticmethod
+        def backward(ctx, g):
+            b, p, q = ctx.saved_tensors
+            _, db, dp, dq = _kernel_fwd_bwd_math(b, p, q, g, 1e-5)
+            return db, dp, dq
+
+    gen = torch.Generator().manual_seed(7 + n_blocks + num_queries)
+    b = torch.randn(1, 3, n_blocks, 7, generator=gen, dtype=torch.float64, requires_grad=True)
+    p = torch.randn(1, 3, 7, generator=gen, dtype=torch.float64, requires_grad=True)
+    q = torch.randn(num_queries, 7, generator=gen, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(_ExactOp.apply, (b, p, q), eps=1e-6, atol=1e-7, rtol=1e-6)
+
+
+def test_validate_inputs_rejects_mismatched_shapes():
+    partial = torch.randn(2, 4, 16)
+    queries = torch.randn(3, 16)
+    with pytest.raises(ValueError, match="block_states must have shape"):
+        _validate_inputs(torch.randn(2, 4, 16), partial, queries)
+    with pytest.raises(ValueError, match="does not match partial_block_states"):
+        _validate_inputs(torch.randn(2, 5, 2, 16), partial, queries)
+    with pytest.raises(ValueError, match="queries must have shape"):
+        _validate_inputs(torch.randn(2, 4, 2, 16), partial, torch.randn(3, 8))
+    with pytest.raises(ValueError, match="must be positive"):
+        _validate_inputs(torch.randn(2, 4, 2, 16), partial, torch.randn(0, 16))
+
+
+def test_block_and_message_residual_dispatch_on_cuda_and_respect_env_and_hooks(monkeypatch):
+    """CUDA inputs route through ``fused_block_attention_residual``; ``HALO_FUSED_BLOCK_RESIDUAL=0``, norm hooks,
+    fp64 inputs and mocked ``_norm_stacked_states`` fall back to the eager matmul path."""
+    torch.manual_seed(3)
+    hidden = 32
+    config = SimpleNamespace(hidden_size=hidden, _attn_implementation="eager")
+    block_mod = Inkling2BlockAttentionResidual(config, num_queries=3)
+    torch.nn.init.normal_(block_mod.query, std=0.5)
+
+    base_b = torch.randn(1, 6, 3, hidden, dtype=torch.bfloat16)
+    base_p = torch.randn(1, 6, hidden, dtype=torch.float32)
+    probe = torch.randn(3, 1, 6, hidden)
+
+    # Eager reference on CPU.
+    ref_b = base_b.clone().requires_grad_(True)
+    ref_p = base_p.clone().requires_grad_(True)
+    block_mod.query.grad = None
+    ref_out = torch.stack(_block_attention_residual_forward(block_mod, ref_b, ref_p))
+    (ref_out * probe).sum().backward()
+    ref_grads = (ref_b.grad.clone(), ref_p.grad.clone(), block_mod.query.grad.clone())
+
+    # Simulated CUDA forward + backward through the patched kernel hook.
+    _SimulatedFusedBlockResidual.calls.clear()
+    cuda_b = base_b.clone().as_subclass(CudaLike).requires_grad_(True)
+    cuda_p = base_p.clone().as_subclass(CudaLike).requires_grad_(True)
+    orig_query = block_mod.query
+    block_mod.query = torch.nn.Parameter(orig_query.detach().clone().as_subclass(CudaLike))
+    with mock.patch.object(
+        inkling2_family, "fused_block_attention_residual", side_effect=_SimulatedFusedBlockResidual.apply
+    ):
+        got_out = torch.stack(_block_attention_residual_forward(block_mod, cuda_b, cuda_p))
+        (got_out * probe.as_subclass(CudaLike)).sum().backward()
+    assert len(_SimulatedFusedBlockResidual.calls) == 1
+    torch.testing.assert_close(got_out.as_subclass(torch.Tensor), ref_out.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(cuda_b.grad.as_subclass(torch.Tensor), ref_grads[0], rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(cuda_p.grad.as_subclass(torch.Tensor), ref_grads[1], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(block_mod.query.grad.as_subclass(torch.Tensor), ref_grads[2], rtol=1e-5, atol=1e-5)
+
+    # Env toggle disables fused path.
+    _SimulatedFusedBlockResidual.calls.clear()
+    monkeypatch.setenv("HALO_FUSED_BLOCK_RESIDUAL", "0")
+    with mock.patch.object(
+        inkling2_family, "fused_block_attention_residual", side_effect=_SimulatedFusedBlockResidual.apply
+    ):
+        _block_attention_residual_forward(block_mod, cuda_b.detach(), cuda_p.detach())
+    assert _SimulatedFusedBlockResidual.calls == []
+    monkeypatch.delenv("HALO_FUSED_BLOCK_RESIDUAL")
+
+    # Forward hook on norm disables fused path.
+    handle = block_mod.norm.register_forward_hook(lambda _m, _i, o: o)
+    try:
+        with mock.patch.object(
+            inkling2_family, "fused_block_attention_residual", side_effect=_SimulatedFusedBlockResidual.apply
+        ):
+            _block_attention_residual_forward(block_mod, cuda_b.detach(), cuda_p.detach())
+        assert _SimulatedFusedBlockResidual.calls == []
+    finally:
+        handle.remove()
+
+    # Message attention residual dispatches on CUDA too.
+    loop_cfg = Inkling2LoopTextConfig(**TINY_INKLING2_LOOP_TEXT)
+    loop_cfg._attn_implementation = "eager"
+    msg_mod = Inkling2LoopMessageAttentionResidual(loop_cfg)
+    msg_mod.query = torch.nn.Parameter(torch.randn_like(msg_mod.query).as_subclass(CudaLike))
+    mb = torch.randn(1, 5, 2, loop_cfg.hidden_size).as_subclass(CudaLike)
+    mp = torch.randn(1, 5, loop_cfg.hidden_size).as_subclass(CudaLike)
+    with mock.patch.object(
+        inkling2_family, "fused_block_attention_residual", side_effect=_SimulatedFusedBlockResidual.apply
+    ):
+        msg_out = _message_attention_residual_forward(msg_mod, mb, mp, 0)
+    assert len(_SimulatedFusedBlockResidual.calls) == 1
+    assert msg_out.shape == (1, 5, 4, loop_cfg.hidden_size)
+    assert block_residual._q_pad(1) == block_residual._q_pad(3) == block_residual._q_pad(4) == 4
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

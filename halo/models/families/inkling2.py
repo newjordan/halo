@@ -1,6 +1,6 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
+stop at the start of each packed document, and fused Triton block residuals and dynamic short convolutions on CUDA."""
 
 from __future__ import annotations
 
@@ -14,6 +14,9 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.env import env_flag
+from halo.kernels.block_residual import fused_block_attention_residual
+from halo.kernels.dynamic_conv import fused_decomposed_dynamic_short_conv
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -28,16 +31,17 @@ UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAtten
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 
-# Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
-# whether a row restarts.
+# Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, whether a
+# row restarts, and the per-token restart flags for the fused dynamic short convolution.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+_RESTART_MASK_ATTR = "_inkling2_restart_mask"
 # Single-entry pass cache on ``Inkling2LoopMessageAttentionResidual`` for the shared stacked-state RMSNorm.
 _MESSAGE_NORM_CACHE_ATTR = "_inkling2_message_norm_cache"
 
 
-def _apply_unweighted_rms_norm(norm: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
-    """Fused ``F.rms_norm`` for a weightless RMSNorm module without hooks; falls back to ``norm(inputs)``."""
+def _unweighted_rms_norm_eps(norm: nn.Module) -> tuple[bool, float | None]:
+    """Return ``(True, eps)`` when ``norm`` is a weightless, bufferless, hook-free RMSNorm module."""
     if (
         isinstance(norm, nn.Module)
         and "rms" in type(norm).__name__.lower()
@@ -52,8 +56,16 @@ def _apply_unweighted_rms_norm(norm: nn.Module, inputs: torch.Tensor) -> torch.T
             if hasattr(norm, attr):
                 eps = getattr(norm, attr)
                 if eps is None or isinstance(eps, (int, float)):
-                    return F.rms_norm(inputs, (inputs.shape[-1],), None, eps)
+                    return True, eps
                 break
+    return False, None
+
+
+def _apply_unweighted_rms_norm(norm: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
+    """Fused ``F.rms_norm`` for a weightless RMSNorm module without hooks; falls back to ``norm(inputs)``."""
+    is_plain, eps = _unweighted_rms_norm_eps(norm)
+    if is_plain:
+        return F.rms_norm(inputs, (inputs.shape[-1],), None, eps)
     return norm(inputs)
 
 
@@ -62,6 +74,27 @@ def _norm_stacked_states(
 ) -> torch.Tensor:
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     return _apply_unweighted_rms_norm(norm, stacked_states)
+
+
+_DEFAULT_NORM_STACKED_STATES = _norm_stacked_states
+
+
+def _fused_block_residual_eps(
+    norm: nn.Module,
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+) -> tuple[bool, float | None]:
+    """Return ``(True, eps)`` when the block residual can run on the fused CUDA kernel."""
+    if (
+        not env_flag("HALO_FUSED_BLOCK_RESIDUAL", True)
+        or torch.compiler.is_compiling()
+        or _norm_stacked_states is not _DEFAULT_NORM_STACKED_STATES
+        or not (block_states.is_cuda and partial_block_states.is_cuda and queries.is_cuda)
+        or torch.float64 in (block_states.dtype, partial_block_states.dtype, queries.dtype)
+    ):
+        return False, None
+    return _unweighted_rms_norm_eps(norm)
 
 
 def _tensor_version(tensor: torch.Tensor) -> int | None:
@@ -148,13 +181,15 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
-    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
-    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls."""
+    """Each position's queries attend over its block states, on the fused Triton kernel on CUDA (eliminating fp32
+    ``[B, S, M, H]`` stacked and normed buffers) or as two plain matmuls and a softmax on CPU / fallback."""
+    hidden_size = partial_block_states.shape[-1]
+    queries = self.query.view(-1, hidden_size)
+    use_fused, eps = _fused_block_residual_eps(self.norm, block_states, partial_block_states, queries)
+    if use_fused:
+        return fused_block_attention_residual(block_states, partial_block_states, queries, eps).unbind(-2)
     stacked_states = _norm_stacked_states(self.norm, block_states, partial_block_states)
-    hidden_size = stacked_states.shape[-1]
-    queries = self.query.float().view(-1, hidden_size)
+    queries = queries.float()
     # [..., blocks, queries], normalized over the blocks
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
@@ -183,11 +218,14 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    pass's block states, on the fused Triton kernel on CUDA or the pass-cached matmul path on CPU / fallback."""
+    queries = self.query[loop_layer_idx]
+    use_fused, eps = _fused_block_residual_eps(self.norm, block_states, partial_block_states, queries)
+    if use_fused:
+        return fused_block_attention_residual(block_states, partial_block_states, queries, eps)
     stacked_states = _cached_norm_stacked_states(self, block_states, partial_block_states, loop_layer_idx)
     hidden_size = stacked_states.shape[-1]
-    queries = self.query[loop_layer_idx].float()
+    queries = queries.float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
@@ -286,6 +324,19 @@ def _has_restart(position_ids: torch.Tensor) -> bool:
     return restarts
 
 
+def _document_restarts(position_ids: torch.Tensor) -> torch.Tensor:
+    """Per-token document-start flags on a one-row ``position_ids``, cached on the tensor."""
+    mask = getattr(position_ids, _RESTART_MASK_ATTR, None)
+    if mask is None:
+        positions = position_ids[0]
+        mask = torch.zeros(positions.shape[0], dtype=torch.bool, device=positions.device)
+        if mask.numel() > 0:
+            mask[0] = True
+            mask[1:] = positions[1:] == 0
+        setattr(position_ids, _RESTART_MASK_ATTR, mask)
+    return mask
+
+
 def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tuple[int, torch.Tensor], ...]:
     positions = getattr(convolution, "document_positions", None)
     if positions is None or positions.dim() != 2:
@@ -339,12 +390,43 @@ def _short_convolution_forward(upstream):
 
 
 def _dynamic_short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
-    document; a row holding one document runs the upstream forward."""
+    """Fused causal dynamic short convolution on CUDA when uncached (isolating packed documents when ``position_ids``
+    restarts); on CPU or with a KV cache, falls back to upstream or the masked eager form."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if (
+            cache is None
+            and env_flag("HALO_FUSED_DYNAMIC_CONV", True)
+            and not torch.compiler.is_compiling()
+            and hidden_states.is_cuda
+            and dynamic_input.is_cuda
+            and self.static_weight.is_cuda
+            and torch.float64 not in (hidden_states.dtype, dynamic_input.dtype, self.static_weight.dtype)
+        ):
+            kernel_size = self.conv_kernel_size
+            batch_size, seq_len, _ = hidden_states.shape
+            dynamic_weights = self.weight_proj(dynamic_input).view(batch_size, seq_len, self.num_heads, kernel_size)
+            restarts = _document_restarts(self.document_positions) if taps else None
+            if conv_mask is None:
+                context = hidden_states
+                residual = None
+                add_self_residual = True
+            else:
+                context = inkling2_modeling.apply_mask_to_padding_states(hidden_states.float(), conv_mask)
+                residual = hidden_states
+                add_self_residual = False
+            return fused_decomposed_dynamic_short_conv(
+                context,
+                self.static_weight,
+                dynamic_weights,
+                restarts=restarts,
+                residual=residual,
+                add_self_residual=add_self_residual,
+                output_scale=1.0 / math.sqrt(2 * kernel_size + 1),
+                output_dtype=hidden_states.dtype,
+            )
         if not taps:
             return upstream(
                 self,
