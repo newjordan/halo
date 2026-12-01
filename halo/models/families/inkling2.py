@@ -17,6 +17,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.env import env_flag
 from halo.kernels.block_residual import fused_block_attention_residual
 from halo.kernels.dynamic_conv import fused_decomposed_dynamic_short_conv
+from halo.kernels.message_gate import fused_dual_rms_norm_cat, fused_tanh_message_blend, supports_fused_message_gate
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -199,21 +200,33 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     """``linear`` through its own call, which FSDP2's unshard hooks and a PEFT adapter wrap, on input at its weight's
     dtype: fp32 where the run keeps the pin (fp32 masters), the run dtype where it casts it, which upstream's fp32
     input would not meet."""
-    return linear(inputs.to(linear.weight.dtype)).float()
+    return linear(inputs.to(linear.weight.dtype))
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
-    hidden_states, message = hidden_states.float(), message.float()
-    gate_hidden_states = torch.cat(
-        [_apply_unweighted_rms_norm(self.norm, hidden_states), _apply_unweighted_rms_norm(self.norm, message)],
-        dim=-1,
+    dtype = self.down_proj.weight.dtype
+    plain_norm, eps = _unweighted_rms_norm_eps(self.norm)
+    use_fused = (
+        plain_norm
+        and torch.float64 not in (self.forget_gate_proj.weight.dtype, self.message_gate_proj.weight.dtype)
+        and supports_fused_message_gate(hidden_states, message, dtype)
     )
-    gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
-    forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
-    message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
-    return (1 - forget_gate) * hidden_states + message_gate * message
+    if use_fused:
+        gate_input = fused_dual_rms_norm_cat(hidden_states, message, eps, dtype)
+    else:
+        hidden_states, message = hidden_states.float(), message.float()
+        gate_input = torch.cat(
+            [_apply_unweighted_rms_norm(self.norm, hidden_states), _apply_unweighted_rms_norm(self.norm, message)],
+            dim=-1,
+        ).to(dtype)
+    gate_hidden_states = self.down_proj(gate_input).float()
+    forget_logits = _gate_projection(self.forget_gate_proj, gate_hidden_states)
+    message_logits = _gate_projection(self.message_gate_proj, gate_hidden_states)
+    if use_fused:
+        return fused_tanh_message_blend(hidden_states, message, forget_logits, message_logits)
+    return (1 - forget_logits.float().tanh()) * hidden_states + message_logits.float().tanh() * message
 
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
