@@ -706,11 +706,14 @@
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [],
-   "causal_lm": [],
-   "fp32_logits": false,
+   "causal_lm": [
+    "Inkling2ForCausalLM",
+    "Inkling2ForConditionalGeneration"
+   ],
+   "fp32_logits": true,
    "router_aux_loss_in_head": false,
    "rope": false,
-   "flce_default": false,
+   "flce_default": true,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -729,11 +732,14 @@
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [],
-   "causal_lm": [],
-   "fp32_logits": false,
+   "causal_lm": [
+    "Inkling2LoopForCausalLM",
+    "Inkling2LoopForConditionalGeneration"
+   ],
+   "fp32_logits": true,
    "router_aux_loss_in_head": false,
    "rope": false,
-   "flce_default": false,
+   "flce_default": true,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []

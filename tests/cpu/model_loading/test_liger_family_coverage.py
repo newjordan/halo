@@ -347,7 +347,7 @@ def _declared_head_attributes(spec, head_class_name: str) -> set[str]:
     if transform.logit_scale is not None:
         allowed.add("logit_scale")
     if transform.softcap is not None:
-        allowed.update({"final_logit_softcapping", "tanh", "float"})
+        allowed.update({"final_logit_softcapping", "logit_softcap", "tanh", "float"})
     if transform.vocab_size is not None:
         allowed.update({"unpadded_vocab_size", "text_config", "get_text_config"})
     return allowed

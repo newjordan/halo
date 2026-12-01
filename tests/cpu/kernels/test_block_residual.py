@@ -50,10 +50,10 @@ def _kernel_fwd_bwd_math(
     num_queries = queries.shape[0]
     scale = hidden**-0.5
 
-    x_blocks = block_states.double().reshape(-1, n_blocks, hidden)
     x_partial = partial.double().reshape(-1, hidden)
+    x_blocks = block_states.double().reshape(x_partial.shape[0], n_blocks, hidden)
     q = queries.double()
-    g = grad_out.double().reshape(-1, num_queries, hidden)
+    g = grad_out.double().reshape(x_partial.shape[0], num_queries, hidden)
 
     # Forward pass 1: inv_rms and scores per block (without materializing normed states).
     x_all = torch.cat([x_blocks, x_partial.unsqueeze(1)], dim=1)  # [T, M, H]

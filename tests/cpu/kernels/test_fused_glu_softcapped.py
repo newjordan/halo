@@ -316,6 +316,7 @@ def test_inkling2_ep_layer_fails_loud_when_softcap_attribute_is_missing(missing)
 @pytest.mark.parametrize("bad_value", (None, True, nn.Identity(), SimpleNamespace()))
 def test_inkling2_ep_layer_fails_loud_on_non_numeric_softcap(bad_value):
     block = _inkling2_block(Inkling2SparseMoeBlock, Inkling2TextConfig, 4.0, 25.0)
+    delattr(block.experts.act_fn, "gate_softcap")
     block.experts.act_fn.gate_softcap = bad_value
     with pytest.raises(TypeError, match="numeric softcap"):
         EPInkling2MoELayer(block, single_process_ep_config(E))
