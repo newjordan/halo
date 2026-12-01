@@ -3,13 +3,16 @@ attention, from one block state to the full stack and for one and three queries,
 ``apply_inkling2_patches`` installs it."""
 
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
+import torch.nn.functional as F
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
 
 from halo.models.families.inkling2 import (
     UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD,
+    _apply_unweighted_rms_norm,
     _block_attention_residual_forward,
     apply_inkling2_patches,
 )
@@ -46,6 +49,26 @@ def test_the_patch_is_the_upstream_residual(num_queries, blocks):
 def test_apply_installs_the_residual_patch():
     apply_inkling2_patches()
     assert Inkling2BlockAttentionResidual.forward is _block_attention_residual_forward
+
+
+def test_unweighted_rms_norm_uses_fused_functional_rms_norm():
+    torch.manual_seed(0)
+    config = SimpleNamespace(hidden_size=HIDDEN, _attn_implementation="eager")
+    module = Inkling2BlockAttentionResidual(config, num_queries=1)
+    inputs = torch.randn(2, 7, 3, HIDDEN, requires_grad=True)
+    probe = torch.randn_like(inputs)
+
+    expected = module.norm(inputs)
+    (expected * probe).sum().backward()
+    expected_grad = inputs.grad.clone()
+
+    inputs.grad = None
+    with mock.patch.object(F, "rms_norm", wraps=F.rms_norm) as fused:
+        actual = _apply_unweighted_rms_norm(module.norm, inputs)
+    assert fused.call_count == 1
+    (actual * probe).sum().backward()
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(inputs.grad, expected_grad, rtol=1e-6, atol=1e-6)
 
 
 if __name__ == "__main__":

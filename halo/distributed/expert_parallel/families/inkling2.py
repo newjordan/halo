@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fused_glu import GluCombine
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
@@ -18,10 +19,23 @@ from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 _FROZEN_PARTS = ("_frozen_data", "_frozen_scales", "_frozen_global")
 
 
+def _require_softcap(act_fn: nn.Module, attr: str) -> float:
+    """Read a softcap bound off ``Inkling2SoftcappedSwiGLU`` / ``Inkling2LoopSoftcappedSwiGLU``, failing loud if
+    upstream renamed or dropped it."""
+    cap = getattr(act_fn, attr)
+    value = cap.softcap if hasattr(cap, "softcap") else cap
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"EPInkling2MoELayer expected a numeric softcap at {type(act_fn).__name__}.{attr}, "
+            f"got {type(value).__name__} ({value!r})."
+        )
+    return float(value)
+
+
 class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
     """``Inkling2TopKRouter`` selects top-k on ``sigmoid(logits)`` plus ``e_score_correction_bias``, renormalizes the
     unbiased scores and scales them by ``route_scale``: the group-limited template at one group. The expert activation
-    takes gate and up together, so it is latched as the combine. Experts are bf16 parameters, or, under
+    is latched as :meth:`GluCombine.softcapped_silu`. Experts are bf16 parameters, or, under
     ``frozen_quantized_experts``, frozen banks in the release's NVFP4/MXFP8 layout."""
 
     HF_MODULE_NAMES = ("Inkling2SparseMoeBlock",)
@@ -38,10 +52,12 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
             return F.linear(self._router_input(flat).float(), self.gate.weight.float())
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
-        """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. The latch takes the bound ``forward``: assigning
-        the module would register it as a submodule and leave the class-level ``None`` latch in place."""
+        """Latch :meth:`GluCombine.softcapped_silu` with the block's gate and up softcaps; attribute reads fail loud
+        if upstream renames ``act_fn`` or its softcap bounds."""
         self.act_fn = experts.act_fn
-        self._fused_glu_mul = experts.act_fn.forward
+        gate_softcap = _require_softcap(self.act_fn, "gate_softcap")
+        up_softcap = _require_softcap(self.act_fn, "up_softcap")
+        self._fused_glu_mul = GluCombine.softcapped_silu(gate_softcap, up_softcap)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         slots = self.FAMILY.frozen_expert_slots

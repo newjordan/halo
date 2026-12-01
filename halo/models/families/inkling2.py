@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import math
+import weakref
 
 import torch
 import torch.nn as nn
@@ -31,6 +32,107 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+# Single-entry pass cache on ``Inkling2LoopMessageAttentionResidual`` for the shared stacked-state RMSNorm.
+_MESSAGE_NORM_CACHE_ATTR = "_inkling2_message_norm_cache"
+
+
+def _apply_unweighted_rms_norm(norm: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
+    """Fused ``F.rms_norm`` for a weightless RMSNorm module without hooks; falls back to ``norm(inputs)``."""
+    if (
+        isinstance(norm, nn.Module)
+        and "rms" in type(norm).__name__.lower()
+        and not norm._parameters
+        and not norm._buffers
+        and not norm._forward_hooks
+        and not norm._forward_pre_hooks
+        and not norm._backward_hooks
+        and not norm._backward_pre_hooks
+    ):
+        for attr in ("variance_epsilon", "eps"):
+            if hasattr(norm, attr):
+                eps = getattr(norm, attr)
+                if eps is None or isinstance(eps, (int, float)):
+                    return F.rms_norm(inputs, (inputs.shape[-1],), None, eps)
+                break
+    return norm(inputs)
+
+
+def _norm_stacked_states(
+    norm: nn.Module, block_states: torch.Tensor, partial_block_states: torch.Tensor
+) -> torch.Tensor:
+    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
+    return _apply_unweighted_rms_norm(norm, stacked_states)
+
+
+def _tensor_version(tensor: torch.Tensor) -> int | None:
+    return None if tensor.is_inference() else tensor._version
+
+
+def _build_message_norm_evictor(module: nn.Module, cached_id: int):
+    module_ref = weakref.ref(module)
+
+    def _evict(_ref_or_grad=None) -> None:
+        owner = module_ref()
+        if owner is not None:
+            entry = getattr(owner, _MESSAGE_NORM_CACHE_ATTR, None)
+            if entry is not None and id(entry[-1]) == cached_id:
+                setattr(owner, _MESSAGE_NORM_CACHE_ATTR, None)
+
+    return _evict
+
+
+def _cached_norm_stacked_states(
+    module: nn.Module,
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    loop_layer_idx: int,
+) -> torch.Tensor:
+    """Compute the stacked-state concat and RMSNorm once per pass across all looped layers, releasing the cache entry
+    on the pass's last layer, backward, or input deallocation."""
+    if torch.compiler.is_compiling() or (isinstance(module.norm, nn.Module) and module.norm._parameters):
+        return _norm_stacked_states(module.norm, block_states, partial_block_states)
+    num_layers = module.query.shape[0]
+    is_last = loop_layer_idx == num_layers - 1 or loop_layer_idx == -1
+    grad_enabled = torch.is_grad_enabled()
+    inference_mode = torch.is_inference_mode_enabled()
+    block_version = _tensor_version(block_states)
+    partial_version = _tensor_version(partial_block_states)
+
+    entry = getattr(module, _MESSAGE_NORM_CACHE_ATTR, None)
+    if entry is not None:
+        ref_block, ref_partial, ver_block, ver_partial, cached_grad, cached_inf, stacked = entry
+        if (
+            ref_block() is block_states
+            and ref_partial() is partial_block_states
+            and ver_block == block_version
+            and ver_partial == partial_version
+            and cached_grad == grad_enabled
+            and cached_inf == inference_mode
+        ):
+            if is_last:
+                setattr(module, _MESSAGE_NORM_CACHE_ATTR, None)
+            return stacked
+        setattr(module, _MESSAGE_NORM_CACHE_ATTR, None)
+
+    stacked = _norm_stacked_states(module.norm, block_states, partial_block_states)
+    if not is_last:
+        evict = _build_message_norm_evictor(module, id(stacked))
+        if stacked.requires_grad:
+            stacked.register_hook(evict)
+        setattr(
+            module,
+            _MESSAGE_NORM_CACHE_ATTR,
+            (
+                weakref.ref(block_states, evict),
+                weakref.ref(partial_block_states, evict),
+                block_version,
+                partial_version,
+                grad_enabled,
+                inference_mode,
+                stacked,
+            ),
+        )
+    return stacked
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -50,8 +152,7 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
     matmuls."""
-    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
-    stacked_states = self.norm(stacked_states)
+    stacked_states = _norm_stacked_states(self.norm, block_states, partial_block_states)
     hidden_size = stacked_states.shape[-1]
     queries = self.query.float().view(-1, hidden_size)
     # [..., blocks, queries], normalized over the blocks
@@ -70,7 +171,10 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
     hidden_states, message = hidden_states.float(), message.float()
-    gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
+    gate_hidden_states = torch.cat(
+        [_apply_unweighted_rms_norm(self.norm, hidden_states), _apply_unweighted_rms_norm(self.norm, message)],
+        dim=-1,
+    )
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
     forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
     message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
@@ -81,8 +185,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
-    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
-    stacked_states = self.norm(stacked_states)
+    stacked_states = _cached_norm_stacked_states(self, block_states, partial_block_states, loop_layer_idx)
     hidden_size = stacked_states.shape[-1]
     queries = self.query[loop_layer_idx].float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]

@@ -77,16 +77,22 @@ def _packed_positions(documents=DOCUMENTS) -> torch.Tensor:
 def kernel_on_cpu(calls: list | None = None):
     """The kernel on Dynamo's eager backend, which a CPU runs, with FlexAttention's refusal of a CPU backward lifted.
     ``calls`` receives the ``(queries, keys)`` of each compiled call."""
-    compiled = torch.compile(flex_attention, dynamic=True, backend="aot_eager")
 
-    def traced(query, key, value, **kwargs):
-        if calls is not None:
-            calls.append((query.shape[2], key.shape[2]))
-        return compiled(query, key, value, **kwargs)
+    def wrapped():
+        compiled = torch.compile(flex_attention, dynamic=True, backend="aot_eager")
+
+        def traced(query, key, value, **kwargs):
+            if calls is not None:
+                calls.append((query.shape[2], key.shape[2]))
+            return compiled(query, key, value, **kwargs)
+
+        return traced
 
     with (
         mock.patch.object(flex_attention_module, "_validate_device", no_device_check),
-        mock.patch.object(kernel, "_compiled_flex", traced),
+        mock.patch.object(kernel, "_compiled_flex", wrapped()),
+        mock.patch.object(kernel, "_compiled_flex_batched", wrapped()),
+        mock.patch.object(kernel, "_compiled_flex_batched_masked", wrapped()),
     ):
         yield
 
@@ -125,41 +131,99 @@ def _right_padded(batch: int, length: int) -> torch.Tensor:
     return mask
 
 
+def _left_right_padded(batch: int, length: int) -> torch.Tensor:
+    mask = torch.ones(batch, length, dtype=torch.long)
+    mask[0, :19] = 0
+    mask[0, -90:] = 0
+    mask[1, :5] = 0
+    return mask
+
+
+def _non_contiguous_padded(batch: int, length: int) -> torch.Tensor:
+    mask = torch.ones(batch, length, dtype=torch.long)
+    mask[0, 60:95] = 0
+    mask[1, 10:20] = 0
+    mask[1, 200:220] = 0
+    return mask
+
+
 # Past FlexAttention's 128-token tile, so the block layout has full, partial and empty blocks.
 _MASK_LENGTH = 520
 _MASK_CASES = {
-    "one document": (torch.arange(_MASK_LENGTH).unsqueeze(0), None, None, 1),
-    "window": (torch.arange(_MASK_LENGTH).unsqueeze(0), None, 300, 1),
-    "packed row": (_packed_positions((260, 219, 41)), None, None, 1),
-    "packed row, window": (_packed_positions((260, 219, 41)), None, 300, 1),
-    "left padding": (torch.arange(_MASK_LENGTH).unsqueeze(0), _left_padded(2, _MASK_LENGTH), None, 2),
-    "right padding, window": (torch.arange(_MASK_LENGTH).unsqueeze(0), _right_padded(2, _MASK_LENGTH), 300, 2),
+    "one document": (torch.arange(_MASK_LENGTH).unsqueeze(0), None, None, 1, 1, True),
+    "window": (torch.arange(_MASK_LENGTH).unsqueeze(0), None, 300, 1, 1, True),
+    "uniform batch": (torch.arange(_MASK_LENGTH).unsqueeze(0), None, None, 4, 1, True),
+    "uniform batch, all-ones mask": (
+        torch.arange(_MASK_LENGTH).unsqueeze(0),
+        torch.ones(4, _MASK_LENGTH, dtype=torch.long),
+        300,
+        4,
+        1,
+        True,
+    ),
+    "packed row": (_packed_positions((260, 219, 41)), None, None, 1, 1, True),
+    "packed row, window": (_packed_positions((260, 219, 41)), None, 300, 1, 1, True),
+    "left padding": (torch.arange(_MASK_LENGTH).unsqueeze(0), _left_padded(2, _MASK_LENGTH), None, 2, 2, True),
+    "right padding, window": (
+        torch.arange(_MASK_LENGTH).unsqueeze(0),
+        _right_padded(2, _MASK_LENGTH),
+        300,
+        2,
+        2,
+        True,
+    ),
+    "left and right padding": (
+        torch.arange(_MASK_LENGTH).unsqueeze(0),
+        _left_right_padded(2, _MASK_LENGTH),
+        300,
+        2,
+        2,
+        True,
+    ),
+    "non-contiguous padding": (
+        torch.arange(_MASK_LENGTH).unsqueeze(0),
+        _non_contiguous_padded(2, _MASK_LENGTH),
+        300,
+        2,
+        2,
+        False,
+    ),
 }
 
 
 @pytest.mark.parametrize("case", list(_MASK_CASES))
 def test_the_block_mask_is_the_dense_mask_of_the_documents_window_and_padding(case):
-    position_ids, padding_mask, window, batch = _MASK_CASES[case]
+    position_ids, padding_mask, window, batch, expected_mask_batch, analytical = _MASK_CASES[case]
+    # Fresh position_ids per test so cached attributes never bleed across cases.
+    position_ids = position_ids.clone()
     reference = _dense_reference(position_ids, padding_mask, window, batch, _MASK_LENGTH)
 
     def reference_mod(b, h, q_idx, kv_idx):
         return reference[b, q_idx, kv_idx]
 
     expected = create_block_mask(reference_mod, B=batch, H=None, Q_LEN=_MASK_LENGTH, KV_LEN=_MASK_LENGTH, device="cpu")
-    block_masks = kernel._row_block_masks(position_ids, padding_mask, window, batch, _MASK_LENGTH)
-    assert len(block_masks) == batch
-    for row, block_mask in enumerate(block_masks):
-        per_score = create_mask(block_mask.mask_mod, 1, 1, _MASK_LENGTH, _MASK_LENGTH, device="cpu")
-        assert torch.equal(per_score[0, 0], reference[row])
-        assert torch.equal(block_mask.to_dense()[0], expected.to_dense()[row])
-        assert torch.equal(block_mask.kv_num_blocks[0], expected.kv_num_blocks[row])
-        assert torch.equal(block_mask.full_kv_num_blocks[0], expected.full_kv_num_blocks[row])
+    fallback_guard = (
+        mock.patch.object(kernel, "_compiled_block_mask", side_effect=AssertionError("expected analytical path"))
+        if analytical
+        else contextlib.nullcontext()
+    )
+    with fallback_guard:
+        block_mask = kernel._block_mask(position_ids, padding_mask, window, batch, _MASK_LENGTH)
+    mask_batch = block_mask.kv_num_blocks.shape[0]
+    assert mask_batch == expected_mask_batch
+    per_score = create_mask(block_mask.mask_mod, batch, 1, _MASK_LENGTH, _MASK_LENGTH, device="cpu")
+    for row in range(batch):
+        mask_row = 0 if mask_batch == 1 else row
+        assert torch.equal(per_score[row, 0], reference[row])
+        assert torch.equal(block_mask.to_dense()[mask_row], expected.to_dense()[row])
+        assert torch.equal(block_mask.kv_num_blocks[mask_row], expected.kv_num_blocks[row])
+        assert torch.equal(block_mask.full_kv_num_blocks[mask_row], expected.full_kv_num_blocks[row])
     assert expected.full_kv_num_blocks.sum() > 0, "premise: the case has full blocks"
 
 
 def test_a_row_shorter_than_two_tiles_pads_with_tokens_that_reach_themselves_alone():
     length, padded = 40, kernel._MIN_ROW_LENGTH
-    (block_mask,) = kernel._row_block_masks(_packed_positions((25, 15)), None, 10, 1, length)
+    block_mask = kernel._block_mask(_packed_positions((25, 15)), None, 10, 1, length)
     per_score = create_mask(block_mask.mask_mod, 1, 1, padded, padded, device="cpu")[0, 0]
     reference = _dense_reference(_packed_positions((25, 15)), None, 10, 1, length)[0]
     assert torch.equal(per_score[:length, :length], reference)
@@ -167,11 +231,41 @@ def test_a_row_shorter_than_two_tiles_pads_with_tokens_that_reach_themselves_alo
     assert torch.equal(per_score[length:, length:], torch.eye(padded - length, dtype=torch.bool))
 
 
+def test_a_short_batch_with_right_and_empty_padding_matches_dense_analytically():
+    length, padded = 40, kernel._MIN_ROW_LENGTH
+    padding_mask = torch.ones(2, length, dtype=torch.long)
+    padding_mask[0, 15:] = 0
+    padding_mask[1, :] = 0
+    position_ids = torch.arange(length).unsqueeze(0)
+    with mock.patch.object(kernel, "_compiled_block_mask", side_effect=AssertionError("expected analytical path")):
+        block_mask = kernel._block_mask(position_ids, padding_mask, 12, 2, length)
+    assert block_mask.kv_num_blocks.shape[0] == 2
+    per_score = create_mask(block_mask.mask_mod, 2, 1, padded, padded, device="cpu")
+    reference = _dense_reference(position_ids, padding_mask, 12, 2, length)
+    tail_eye = torch.eye(padded - length, dtype=torch.bool)
+    for row in range(2):
+        assert torch.equal(per_score[row, 0, :length, :length], reference[row])
+        assert not per_score[row, 0, :length, length:].any() and not per_score[row, 0, length:, :length].any()
+        assert torch.equal(per_score[row, 0, length:, length:], tail_eye)
+
+
 def test_one_forward_builds_each_block_mask_once():
     position_ids = _packed_positions()
-    first = kernel._row_block_masks(position_ids, None, 16, 1, sum(DOCUMENTS))
-    assert kernel._row_block_masks(position_ids, None, 16, 1, sum(DOCUMENTS)) is first
-    assert kernel._row_block_masks(position_ids, None, None, 1, sum(DOCUMENTS)) is not first
+    first = kernel._block_mask(position_ids, None, 16, 1, sum(DOCUMENTS))
+    assert kernel._block_mask(position_ids, None, 16, 1, sum(DOCUMENTS)) is first
+    assert kernel._block_mask(position_ids, None, None, 1, sum(DOCUMENTS)) is not first
+
+
+def test_pure_causal_masks_reuse_bounded_cross_step_cache():
+    kernel._causal_block_mask_cache.clear()
+    first = kernel._block_mask(torch.arange(200).unsqueeze(0), None, 64, 4, 200)
+    second = kernel._block_mask(torch.arange(200).unsqueeze(0), torch.ones(8, 200, dtype=torch.long), 64, 8, 200)
+    assert second is first
+    assert first.kv_num_blocks.shape[0] == 1
+    for extra in range(kernel._MAX_CAUSAL_MASK_CACHE + 5):
+        seq = 130 + extra
+        kernel._block_mask(torch.arange(seq).unsqueeze(0), None, None, 2, seq)
+    assert len(kernel._causal_block_mask_cache) == kernel._MAX_CAUSAL_MASK_CACHE
 
 
 def test_a_padded_batch_matches_eager():
@@ -183,9 +277,20 @@ def test_a_padded_batch_matches_eager():
     calls: list = []
     with kernel_on_cpu(calls):
         flex = _logits(model, INKLING2_RELATIVE_FLEX, input_ids, attention_mask=attention_mask)
-    assert len(calls) == 2 * model.config.num_hidden_layers, "one call per row and layer"
+    assert len(calls) == model.config.num_hidden_layers, "one batched call per layer"
     real = attention_mask.bool()
     assert _gap(flex[real], eager[real]) < TOLERANCE
+
+
+def test_a_uniform_batch_matches_eager_in_one_broadcast_call_per_layer():
+    model = _model()
+    input_ids = _ids(model, 4, LENGTH)
+    eager = _logits(model, "eager", input_ids)
+    calls: list = []
+    with kernel_on_cpu(calls):
+        flex = _logits(model, INKLING2_RELATIVE_FLEX, input_ids)
+    assert len(calls) == model.config.num_hidden_layers, "one batched broadcast call per layer"
+    assert _gap(flex, eager) < TOLERANCE
 
 
 def test_an_uncached_forward_builds_no_dense_relative_distance():
@@ -316,8 +421,8 @@ def test_generation_decodes_on_the_eager_attention():
         flex = generate(INKLING2_RELATIVE_FLEX)
     assert flex.shape == (2, 30 + new_tokens)
     assert torch.equal(flex, eager)
-    prefill = [(kernel._MIN_ROW_LENGTH,) * 2] * (2 * model.config.num_hidden_layers)
-    assert calls == prefill, "the prefill alone runs the compiled kernel, each row padded past one tile"
+    prefill = [(kernel._MIN_ROW_LENGTH,) * 2] * model.config.num_hidden_layers
+    assert calls == prefill, "the prefill alone runs the compiled kernel, batched and padded past one tile"
 
 
 def _train_only_output_projections(model) -> None:
@@ -330,7 +435,7 @@ def _train_only_output_projections(model) -> None:
 @pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("frozen", [False, True], ids=["full", "output projections only"])
 def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
-    """Training and scoring, on a packed ``[1, N]`` row and on a padded ``[B, L]`` batch."""
+    """Training and scoring, on packed ``[1, N]`` rows, uniform ``[B, L]`` batches, and padded ``[B, L]`` batches."""
     model = _model(torch.bfloat16, family).train()
     model.config._attn_implementation = INKLING2_RELATIVE_FLEX
     if frozen:
@@ -341,14 +446,16 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
     rows = (
         {"input_ids": _ids(model, 1, 301, seed=2), "position_ids": _packed_positions((150, 111, 40))},
         {"input_ids": padded_ids, "attention_mask": attention_mask},
+        {"input_ids": _ids(model, 3, 200, seed=4)},
         {"input_ids": _ids(model, 1, 77, seed=3)},
+        {"input_ids": _ids(model, 4, 77, seed=5)},
     )
     calls: list = []
     with kernel_on_cpu(calls):
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
-        # Sliding and full layers share the tiny config's heads and relative extent: one signature, training and
-        # forward-only.
-        assert len(calls) == 2
+        # Sliding and full layers share the tiny config's heads and relative extent: one signature across
+        # single-row, uniform batched, and per-row masked batched regimes, training and forward-only.
+        assert len(calls) == 6
         with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
             for row in rows:
                 for train in (True, False):
@@ -357,7 +464,7 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
                         logits = model(**row, use_cache=False).logits
                     if train:
                         logits.float().square().mean().backward()
-                    assert len(calls) == row["input_ids"].shape[0] * _layer_calls(model)
+                    assert len(calls) == _layer_calls(model)
 
 
 def test_the_warmup_skips_a_model_on_another_attention():

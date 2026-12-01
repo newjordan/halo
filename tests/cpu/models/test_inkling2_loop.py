@@ -6,8 +6,11 @@ axes Inkling 2 refuses are refused for it by name."""
 
 from __future__ import annotations
 
+import gc
 import re
+import weakref
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -27,6 +30,7 @@ from halo.distributed.pipeline_parallel.model_rules import reject_unsupported_pp
 from halo.distributed.tensor_parallel.parallelize_attention import reject_unshardable_tp_model
 from halo.model_loading.lazy_safetensors.conversion import MergeMessageQueries
 from halo.models.attention.layout import attention_layout, attention_layout_from_config
+from halo.models.families import inkling2 as inkling2_family
 from halo.models.families.inkling2 import (
     UPSTREAM_LOOP_GET_RELATIVE_DISTANCE,
     UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD,
@@ -105,6 +109,109 @@ def test_the_message_residual_matches_upstreams_attention():
         patched = _message_attention_residual_forward(module, block_states, partial, loop_layer)
         assert patched.shape == (2, 5, 4, hidden)
         torch.testing.assert_close(patched, upstream, rtol=1e-6, atol=1e-6)
+
+
+def test_message_residual_deduplicates_norm_per_pass_with_exact_gradients_and_no_leak():
+    """All looped layers in a pass share one stacked-state concat and RMSNorm, produce exact forward outputs and
+    gradients on ``block_states``, ``partial_block_states`` and ``query``, and release the cached tensor once the
+    pass or backward completes."""
+    num_loop_layers = 4
+    config = loop_modeling.Inkling2LoopTextConfig(
+        **{**TINY_INKLING2_LOOP_TEXT, "loop_layer_index_end": START + num_loop_layers}
+    )
+    config._attn_implementation = "eager"
+    module = loop_modeling.Inkling2LoopMessageAttentionResidual(config)
+    generator = torch.Generator().manual_seed(7)
+    with torch.no_grad():
+        module.query.copy_(torch.randn(module.query.shape, generator=generator))
+    hidden = config.hidden_size
+    base_blocks = torch.randn(2, 5, 3, hidden, generator=generator)
+    base_partial = torch.randn(2, 5, hidden, generator=generator)
+    probes = [torch.randn(2, 5, 4, hidden, generator=generator) for _ in range(num_loop_layers)]
+
+    # Reference: upstream forward called independently for each looped layer.
+    ref_blocks = base_blocks.clone().requires_grad_(True)
+    ref_partial = base_partial.clone().requires_grad_(True)
+    module.query.grad = None
+    ref_outs = [
+        UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD(module, ref_blocks, ref_partial, idx)
+        for idx in range(num_loop_layers)
+    ]
+    sum((out * probe).sum() for out, probe in zip(ref_outs, probes, strict=True)).backward()
+    ref_grads = (ref_blocks.grad.clone(), ref_partial.grad.clone(), module.query.grad.clone())
+
+    # Patched full pass: _norm_stacked_states runs once, gradients match, and weakref dies after backward.
+    refs: list[weakref.ReferenceType] = []
+    real_norm_stacked = inkling2_family._norm_stacked_states
+
+    def recording_norm_stacked(norm, b, p):
+        result = real_norm_stacked(norm, b, p)
+        refs.append(weakref.ref(result))
+        return result
+
+    blocks = base_blocks.clone().requires_grad_(True)
+    partial = base_partial.clone().requires_grad_(True)
+    module.query.grad = None
+    with mock.patch.object(inkling2_family, "_norm_stacked_states", side_effect=recording_norm_stacked):
+        outs = [_message_attention_residual_forward(module, blocks, partial, idx) for idx in range(num_loop_layers)]
+    assert len(refs) == 1, f"expected 1 stacked norm for {num_loop_layers} layers, got {len(refs)}"
+    for got, want in zip(outs, ref_outs, strict=True):
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+    loss = sum((out * probe).sum() for out, probe in zip(outs, probes, strict=True))
+    loss.backward()
+    for got, want in zip((blocks.grad, partial.grad, module.query.grad), ref_grads, strict=True):
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+    del outs, loss
+    gc.collect()
+    assert refs[0]() is None, "cached stacked_normed tensor leaked after backward"
+
+    # Partial pass (stops before last looped layer): backward hook still evicts the cache cleanly.
+    refs.clear()
+    blocks_p = base_blocks.clone().requires_grad_(True)
+    partial_p = base_partial.clone().requires_grad_(True)
+    module.query.grad = None
+    with mock.patch.object(inkling2_family, "_norm_stacked_states", side_effect=recording_norm_stacked):
+        part_outs = [_message_attention_residual_forward(module, blocks_p, partial_p, idx) for idx in range(2)]
+    assert len(refs) == 1
+    loss = (part_outs[0] + part_outs[1]).sum()
+    loss.backward()
+    del part_outs, loss
+    gc.collect()
+    assert refs[0]() is None, "partial-pass cached stacked_normed tensor leaked after backward"
+
+    # no_grad pass: deduplicates once and frees on input release even if stopped early.
+    refs.clear()
+    ng_blocks = base_blocks.clone()
+    ng_partial = base_partial.clone()
+    with (
+        torch.no_grad(),
+        mock.patch.object(inkling2_family, "_norm_stacked_states", side_effect=recording_norm_stacked),
+    ):
+        _message_attention_residual_forward(module, ng_blocks, ng_partial, 0)
+        _message_attention_residual_forward(module, ng_blocks, ng_partial, 1)
+    assert len(refs) == 1
+    del ng_blocks, ng_partial
+    gc.collect()
+    assert refs[0]() is None, "no_grad cached stacked_normed tensor leaked after inputs were freed"
+
+
+def test_a_looped_model_forward_norms_message_states_once_per_later_pass():
+    """With ``PASSES == 3``, ``message_input`` runs on passes 2 and 3, so its stacked-state norm runs ``PASSES - 1``
+    times rather than ``(PASSES - 1) * (END - START)``."""
+    model = _tiny()
+    message_norm = model.model.message_input.norm
+    real_norm_stacked = inkling2_family._norm_stacked_states
+    message_norm_calls = 0
+
+    def counting(norm, b, p):
+        nonlocal message_norm_calls
+        if norm is message_norm:
+            message_norm_calls += 1
+        return real_norm_stacked(norm, b, p)
+
+    with mock.patch.object(inkling2_family, "_norm_stacked_states", side_effect=counting):
+        model(input_ids=_input_ids(), use_cache=False).logits.sum().backward()
+    assert message_norm_calls == PASSES - 1
 
 
 def _count_block_calls(model) -> dict[int, int]:

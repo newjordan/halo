@@ -462,9 +462,16 @@ def test_an_export_carries_no_run_scoped_halo_keys(monkeypatch, tmp_path, family
 
 
 def test_the_large_vocab_families_still_default_to_flce(subtests):
-    """Losing the default silently puts GLM-4.7-Flash, DeepSeek-V4 and Zaya back on the full ``[seq, vocab]`` logits
-    plane."""
-    for model_type in ["deepseek_v4", "glm4_moe_lite", "zaya"]:
+    """Losing the default silently puts large-vocab families back on the full ``[seq, vocab]`` logits plane."""
+    for model_type in [
+        "deepseek_v4",
+        "glm4_moe_lite",
+        "inkling2",
+        "inkling2_loop",
+        "inkling2_loop_text",
+        "inkling2_text",
+        "zaya",
+    ]:
         with subtests.test(model_type):
             defaults = dispatch._PER_MODEL_DEFAULTS[model_type]
             assert defaults == {"cross_entropy": False, "fused_linear_cross_entropy": True}

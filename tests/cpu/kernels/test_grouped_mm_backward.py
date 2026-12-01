@@ -46,5 +46,48 @@ def test_int64_offsets_are_normalized_and_grads_keep_input_dtype():
     assert mat_b.grad is not None and mat_b.grad.dtype == torch.bfloat16
 
 
+def _saved_during_forward(mat_a, mat_b, offs):
+    saved: list[int] = []
+
+    def pack(tensor):
+        saved.append(id(tensor))
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        out = grouped_mm(mat_a, mat_b, offs=offs)
+    return out, saved
+
+
+def test_frozen_weight_does_not_save_activations_for_backward():
+    """Frozen-expert LoRA keeps ``mat_b.requires_grad`` off; saving ``mat_a`` would pin every routed activation."""
+    ref_a, ref_b, offs = _inputs()
+    out_ref, saved_both = _saved_during_forward(ref_a, ref_b, offs)
+    out_ref.float().sum().backward()
+    assert id(ref_a) in saved_both and id(ref_b) in saved_both, "premise: hook observes saved operands"
+
+    mat_a, mat_b, offs = _inputs()
+    mat_b.requires_grad_(False)
+    out, saved = _saved_during_forward(mat_a, mat_b, offs)
+    assert id(mat_a) not in saved, "mat_a was saved even though mat_b takes no gradient"
+    assert id(mat_b) in saved
+    out.float().sum().backward()
+    assert mat_b.grad is None
+    assert mat_a.grad is not None and torch.equal(mat_a.grad, ref_a.grad)
+
+
+def test_frozen_activations_do_not_save_weight_for_backward():
+    ref_a, ref_b, offs = _inputs()
+    grouped_mm(ref_a, ref_b, offs=offs).float().sum().backward()
+
+    mat_a, mat_b, offs = _inputs()
+    mat_a.requires_grad_(False)
+    out, saved = _saved_during_forward(mat_a, mat_b, offs)
+    assert id(mat_b) not in saved, "mat_b was saved even though mat_a takes no gradient"
+    assert id(mat_a) in saved
+    out.float().sum().backward()
+    assert mat_a.grad is None
+    assert mat_b.grad is not None and torch.equal(mat_b.grad, ref_b.grad)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
