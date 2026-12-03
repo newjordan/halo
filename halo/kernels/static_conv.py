@@ -1,0 +1,501 @@
+"""Fused Triton causal static depthwise short convolution for Inkling 2 with residual scaling and packed-document
+restart isolation. Runs natively in ``[B, S, H]`` layout with zero transposes, zero fp32 intermediate buffers, and
+skips weight/bias gradient reductions when the convolution parameters are frozen (e.g., LoRA SFT)."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+from torch.autograd.function import once_differentiable
+
+from halo.kernels.dynamic_conv import _normalize_restarts
+from halo.kernels.gradient_mode import run_kernel_function
+
+_BLOCK_S = 64
+_BLOCK_C = 64
+_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _normalize_conv_mask(conv_mask: torch.Tensor | None, batch_size: int, seq_len: int) -> torch.Tensor | None:
+    if conv_mask is None:
+        return None
+    if conv_mask.ndim == 2 and conv_mask.shape == (batch_size, seq_len):
+        return conv_mask.ne(0).to(torch.uint8).contiguous()
+    if conv_mask.ndim == 3 and conv_mask.shape == (batch_size, seq_len, 1):
+        return conv_mask.squeeze(-1).ne(0).to(torch.uint8).contiguous()
+    raise ValueError(f"conv_mask must have shape ({batch_size}, {seq_len})[, 1], got {tuple(conv_mask.shape)}")
+
+
+@triton.jit(do_not_specialize=["batch_size", "seq_len", "hidden", "kernel_size", "restart_stride_b"])
+def _static_conv_fwd_kernel(
+    x_ptr,
+    weight_ptr,
+    bias_ptr,
+    restarts_ptr,
+    mask_ptr,
+    out_ptr,
+    batch_size,
+    seq_len,
+    hidden,
+    kernel_size,
+    restart_stride_b,
+    output_scale,
+    HAS_BIAS: tl.constexpr,
+    HAS_RESTARTS: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    b = tl.program_id(0).to(tl.int64)
+    t_idx = (tl.program_id(1) * BLOCK_S + tl.arange(0, BLOCK_S)).to(tl.int64)
+    c_idx = (tl.program_id(2) * BLOCK_C + tl.arange(0, BLOCK_C)).to(tl.int64)
+    in_t = t_idx < seq_len
+    in_c = c_idx < hidden
+    in_tc = in_t[:, None] & in_c[None, :]
+    restart_base = b * restart_stride_b
+
+    # Residual is unmasked x[b, t, c]; convolution reads conv_mask-masked x[b, t - lag, c].
+    x_self = tl.load(x_ptr + (b * seq_len + t_idx)[:, None] * hidden + c_idx[None, :], mask=in_tc, other=0.0).to(
+        tl.float32
+    )
+    acc = x_self
+    if HAS_BIAS:
+        bias_val = tl.load(bias_ptr + c_idx, mask=in_c, other=0.0).to(tl.float32)
+        acc += bias_val[None, :]
+
+    alive = in_t
+    for lag in range(0, kernel_size):
+        src_t = t_idx - lag
+        valid_t = (src_t >= 0) & alive
+        valid_tc = valid_t[:, None] & in_c[None, :]
+        if lag == 0:
+            x_val = x_self
+        else:
+            x_val = tl.load(
+                x_ptr + (b * seq_len + src_t)[:, None] * hidden + c_idx[None, :],
+                mask=valid_tc,
+                other=0.0,
+            ).to(tl.float32)
+        if HAS_MASK:
+            m_val = tl.load(mask_ptr + b * seq_len + src_t, mask=valid_t, other=0)
+            x_val = tl.where((m_val != 0)[:, None], x_val, 0.0)
+        # Conv1d causal weight[c, K - 1 - lag] multiplies x[t - lag].
+        w_idx = c_idx * kernel_size + (kernel_size - 1 - lag)
+        w_val = tl.load(weight_ptr + w_idx, mask=in_c, other=0.0).to(tl.float32)
+        acc += x_val * w_val[None, :]
+        if HAS_RESTARTS:
+            check_r = (lag < kernel_size - 1) & valid_t
+            is_r = tl.load(restarts_ptr + restart_base + src_t, mask=check_r, other=0)
+            alive = alive & (is_r == 0)
+
+    out_off = (b * seq_len + t_idx)[:, None] * hidden + c_idx[None, :]
+    tl.store(out_ptr + out_off, acc * output_scale, mask=in_tc)
+
+
+@triton.jit(do_not_specialize=["batch_size", "seq_len", "hidden", "kernel_size", "restart_stride_b"])
+def _static_conv_bwd_dx_kernel(
+    grad_out_ptr,
+    weight_ptr,
+    restarts_ptr,
+    mask_ptr,
+    dx_ptr,
+    batch_size,
+    seq_len,
+    hidden,
+    kernel_size,
+    restart_stride_b,
+    output_scale,
+    HAS_RESTARTS: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    b = tl.program_id(0).to(tl.int64)
+    s_idx = (tl.program_id(1) * BLOCK_S + tl.arange(0, BLOCK_S)).to(tl.int64)
+    c_idx = (tl.program_id(2) * BLOCK_C + tl.arange(0, BLOCK_C)).to(tl.int64)
+    in_s = s_idx < seq_len
+    in_c = c_idx < hidden
+    in_sc = in_s[:, None] & in_c[None, :]
+    restart_base = b * restart_stride_b
+
+    g_self = tl.load(
+        grad_out_ptr + (b * seq_len + s_idx)[:, None] * hidden + c_idx[None, :],
+        mask=in_sc,
+        other=0.0,
+    ).to(tl.float32)
+
+    conv_grad = tl.zeros((BLOCK_S, BLOCK_C), dtype=tl.float32)
+    alive = in_s
+    for lag in range(0, kernel_size):
+        dst_t = s_idx + lag
+        in_dst = dst_t < seq_len
+        if HAS_RESTARTS:  # noqa: SIM102
+            if lag > 0:
+                is_r = tl.load(restarts_ptr + restart_base + dst_t, mask=in_dst & alive, other=0)
+                alive = alive & (is_r == 0)
+        valid_t = in_dst & alive
+        valid_tc = valid_t[:, None] & in_c[None, :]
+        if lag == 0:
+            g_val = g_self
+        else:
+            g_val = tl.load(
+                grad_out_ptr + (b * seq_len + dst_t)[:, None] * hidden + c_idx[None, :],
+                mask=valid_tc,
+                other=0.0,
+            ).to(tl.float32)
+        w_idx = c_idx * kernel_size + (kernel_size - 1 - lag)
+        w_val = tl.load(weight_ptr + w_idx, mask=in_c, other=0.0).to(tl.float32)
+        conv_grad += g_val * w_val[None, :]
+
+    if HAS_MASK:
+        m_self = tl.load(mask_ptr + b * seq_len + s_idx, mask=in_s, other=0)
+        conv_grad = tl.where((m_self != 0)[:, None], conv_grad, 0.0)
+
+    dx = (g_self + conv_grad) * output_scale
+    out_off = (b * seq_len + s_idx)[:, None] * hidden + c_idx[None, :]
+    tl.store(dx_ptr + out_off, dx, mask=in_sc)
+
+
+@triton.jit(do_not_specialize=["batch_size", "seq_len", "hidden", "kernel_size", "restart_stride_b"])
+def _static_conv_bwd_dw_partial_kernel(
+    x_ptr,
+    grad_out_ptr,
+    restarts_ptr,
+    mask_ptr,
+    dw_partial_ptr,
+    db_partial_ptr,
+    batch_size,
+    seq_len,
+    hidden,
+    kernel_size,
+    restart_stride_b,
+    output_scale,
+    COMPUTE_BIAS: tl.constexpr,
+    HAS_RESTARTS: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    b = tl.program_id(0).to(tl.int64)
+    s_block = tl.program_id(1).to(tl.int64)
+    n_s_blocks = tl.num_programs(1).to(tl.int64)
+    t_idx = s_block * BLOCK_S + tl.arange(0, BLOCK_S).to(tl.int64)
+    c_idx = (tl.program_id(2) * BLOCK_C + tl.arange(0, BLOCK_C)).to(tl.int64)
+    in_t = t_idx < seq_len
+    in_c = c_idx < hidden
+    in_tc = in_t[:, None] & in_c[None, :]
+    restart_base = b * restart_stride_b
+
+    g_val = (
+        tl.load(grad_out_ptr + (b * seq_len + t_idx)[:, None] * hidden + c_idx[None, :], mask=in_tc, other=0.0).to(
+            tl.float32
+        )
+        * output_scale
+    )
+    partial_idx = b * n_s_blocks + s_block
+    if COMPUTE_BIAS:
+        db = tl.sum(g_val, axis=0)
+        tl.store(db_partial_ptr + partial_idx * hidden + c_idx, db, mask=in_c)
+
+    alive = in_t
+    for lag in range(0, kernel_size):
+        src_t = t_idx - lag
+        valid_t = (src_t >= 0) & alive
+        valid_tc = valid_t[:, None] & in_c[None, :]
+        x_val = tl.load(
+            x_ptr + (b * seq_len + src_t)[:, None] * hidden + c_idx[None, :],
+            mask=valid_tc,
+            other=0.0,
+        ).to(tl.float32)
+        if HAS_MASK:
+            m_val = tl.load(mask_ptr + b * seq_len + src_t, mask=valid_t, other=0)
+            x_val = tl.where((m_val != 0)[:, None], x_val, 0.0)
+        dw = tl.sum(g_val * x_val, axis=0)
+        w_slot = kernel_size - 1 - lag
+        tl.store(dw_partial_ptr + (partial_idx * hidden + c_idx) * kernel_size + w_slot, dw, mask=in_c)
+        if HAS_RESTARTS:
+            check_r = (lag < kernel_size - 1) & valid_t
+            is_r = tl.load(restarts_ptr + restart_base + src_t, mask=check_r, other=0)
+            alive = alive & (is_r == 0)
+
+
+def static_short_conv_eager(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    restarts: torch.Tensor | None = None,
+    conv_mask: torch.Tensor | None = None,
+    output_scale: float = 1.0,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Reference fp32 causal depthwise short convolution with residual, optional bias, mask, and restarts."""
+    out_dtype = x.dtype if output_dtype is None else output_dtype
+    batch_size, seq_len, hidden = x.shape
+    kernel_size = weight.shape[-1]
+    x_f = x.float()
+    w_f = weight.float().reshape(hidden, kernel_size)
+    masked = x_f
+    if conv_mask is not None:
+        m = conv_mask.ne(0).float()
+        if m.ndim == 2:
+            m = m.unsqueeze(-1)
+        masked = masked * m
+    acc = x_f.clone()
+    if bias is not None:
+        acc = acc + bias.float().view(1, 1, hidden)
+
+    restarts_b = None
+    if restarts is not None:
+        restarts_b = restarts.ne(0)
+        if restarts_b.ndim == 1:
+            restarts_b = restarts_b.unsqueeze(0).expand(batch_size, seq_len)
+
+    alive = torch.ones((batch_size, seq_len), dtype=torch.bool, device=x.device)
+    for lag in range(kernel_size):
+        w_lag = w_f[:, kernel_size - 1 - lag].view(1, 1, hidden)
+        if lag == 0:
+            shifted = masked
+            valid = alive
+        else:
+            shifted = torch.zeros_like(masked)
+            shifted[:, lag:, :] = masked[:, :-lag, :]
+            valid = alive.clone()
+            valid[:, :lag] = False
+        acc = acc + shifted * w_lag * valid.unsqueeze(-1).float()
+        if restarts_b is not None and lag < kernel_size - 1:
+            if lag == 0:
+                alive = alive & (~restarts_b)
+            else:
+                r_shift = torch.zeros_like(restarts_b)
+                r_shift[:, lag:] = restarts_b[:, :-lag]
+                alive = alive & (~r_shift)
+    return (acc * output_scale).to(out_dtype)
+
+
+def _launch_static_conv_fwd(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    restarts_u8: torch.Tensor | None,
+    restart_stride_b: int,
+    mask_u8: torch.Tensor | None,
+    output_scale: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    batch_size, seq_len, hidden = x.shape
+    kernel_size = weight.shape[-1]
+    out = torch.empty((batch_size, seq_len, hidden), device=x.device, dtype=out_dtype)
+    if x.numel() == 0:
+        return out
+    grid = (batch_size, triton.cdiv(seq_len, _BLOCK_S), triton.cdiv(hidden, _BLOCK_C))
+    _static_conv_fwd_kernel[grid](
+        x,
+        weight,
+        bias if bias is not None else weight,
+        restarts_u8 if restarts_u8 is not None else x,
+        mask_u8 if mask_u8 is not None else x,
+        out,
+        batch_size,
+        seq_len,
+        hidden,
+        kernel_size,
+        restart_stride_b,
+        output_scale,
+        HAS_BIAS=bias is not None,
+        HAS_RESTARTS=restarts_u8 is not None,
+        HAS_MASK=mask_u8 is not None,
+        BLOCK_S=_BLOCK_S,
+        BLOCK_C=_BLOCK_C,
+    )
+    return out
+
+
+class _FusedStaticShortConv(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        restarts_u8: torch.Tensor | None,
+        restart_stride_b: int,
+        mask_u8: torch.Tensor | None,
+        output_scale: float,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        x_c = x.contiguous()
+        w_c = weight.reshape(weight.shape[0], weight.shape[-1]).contiguous()
+        b_c = bias.contiguous() if bias is not None else None
+        out = _launch_static_conv_fwd(x_c, w_c, b_c, restarts_u8, restart_stride_b, mask_u8, output_scale, out_dtype)
+        if ctx is not None:
+            needs_w = weight.requires_grad
+            needs_b = bias is not None and bias.requires_grad
+            ctx.save_for_backward(
+                x_c if needs_w else None,
+                w_c,
+                restarts_u8,
+                mask_u8,
+            )
+            ctx.weight_shape = weight.shape
+            ctx.weight_dtype = weight.dtype
+            ctx.bias_dtype = bias.dtype if bias is not None else None
+            ctx.x_dtype = x.dtype
+            ctx.has_bias = bias is not None
+            ctx.needs_w = needs_w
+            ctx.needs_b = needs_b
+            ctx.restart_stride_b = restart_stride_b
+            ctx.output_scale = output_scale
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x_c, w_c, restarts_u8, mask_u8 = ctx.saved_tensors
+        grad_c = grad_out.contiguous()
+        batch_size, seq_len, hidden = grad_c.shape
+        kernel_size = w_c.shape[-1]
+
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx = torch.empty((batch_size, seq_len, hidden), device=grad_c.device, dtype=ctx.x_dtype)
+            if grad_c.numel() > 0:
+                grid = (batch_size, triton.cdiv(seq_len, _BLOCK_S), triton.cdiv(hidden, _BLOCK_C))
+                _static_conv_bwd_dx_kernel[grid](
+                    grad_c,
+                    w_c,
+                    restarts_u8 if restarts_u8 is not None else grad_c,
+                    mask_u8 if mask_u8 is not None else grad_c,
+                    dx,
+                    batch_size,
+                    seq_len,
+                    hidden,
+                    kernel_size,
+                    ctx.restart_stride_b,
+                    ctx.output_scale,
+                    HAS_RESTARTS=restarts_u8 is not None,
+                    HAS_MASK=mask_u8 is not None,
+                    BLOCK_S=_BLOCK_S,
+                    BLOCK_C=_BLOCK_C,
+                )
+
+        dw = None
+        db = None
+        need_w = ctx.needs_input_grad[1]
+        need_b = ctx.has_bias and ctx.needs_input_grad[2]
+        if (need_w or need_b) and grad_c.numel() > 0:
+            n_s_blocks = triton.cdiv(seq_len, _BLOCK_S)
+            n_partials = batch_size * n_s_blocks
+            if need_w:
+                dw_partial = torch.empty((n_partials, hidden, kernel_size), device=grad_c.device, dtype=torch.float32)
+                db_partial = (
+                    torch.empty((n_partials, hidden), device=grad_c.device, dtype=torch.float32)
+                    if need_b
+                    else dw_partial
+                )
+                grid = (batch_size, n_s_blocks, triton.cdiv(hidden, _BLOCK_C))
+                _static_conv_bwd_dw_partial_kernel[grid](
+                    x_c,
+                    grad_c,
+                    restarts_u8 if restarts_u8 is not None else grad_c,
+                    mask_u8 if mask_u8 is not None else grad_c,
+                    dw_partial,
+                    db_partial,
+                    batch_size,
+                    seq_len,
+                    hidden,
+                    kernel_size,
+                    ctx.restart_stride_b,
+                    ctx.output_scale,
+                    COMPUTE_BIAS=need_b,
+                    HAS_RESTARTS=restarts_u8 is not None,
+                    HAS_MASK=mask_u8 is not None,
+                    BLOCK_S=_BLOCK_S,
+                    BLOCK_C=_BLOCK_C,
+                )
+                dw = dw_partial.sum(dim=0).reshape(ctx.weight_shape).to(ctx.weight_dtype)
+                if need_b:
+                    db = db_partial.sum(dim=0).to(ctx.bias_dtype)
+            elif need_b:
+                db = (grad_c.float().sum(dim=(0, 1)) * ctx.output_scale).to(ctx.bias_dtype)
+        elif need_w or need_b:
+            if need_w:
+                dw = torch.zeros(ctx.weight_shape, device=grad_c.device, dtype=ctx.weight_dtype)
+            if need_b:
+                db = torch.zeros((hidden,), device=grad_c.device, dtype=ctx.bias_dtype)
+
+        return dx, dw, db, None, None, None, None, None
+
+
+def supports_fused_static_short_conv(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> bool:
+    return (
+        x.is_cuda
+        and weight.is_cuda
+        and x.ndim == 3
+        and x.dtype in _FLOAT_DTYPES
+        and weight.dtype in _FLOAT_DTYPES
+        and (bias is None or (bias.is_cuda and bias.dtype in _FLOAT_DTYPES))
+    )
+
+
+def fused_static_short_conv(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    restarts: torch.Tensor | None = None,
+    conv_mask: torch.Tensor | None = None,
+    output_scale: float = 1.0,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Fused Triton static causal depthwise short convolution on CUDA; eager fallback on CPU."""
+    out_dtype = x.dtype if output_dtype is None else output_dtype
+    if not supports_fused_static_short_conv(x, weight, bias) or torch.compiler.is_compiling():
+        return static_short_conv_eager(
+            x,
+            weight,
+            bias,
+            restarts=restarts,
+            conv_mask=conv_mask,
+            output_scale=output_scale,
+            output_dtype=out_dtype,
+        )
+    batch_size, seq_len, _ = x.shape
+    restarts_u8, restart_stride_b = _normalize_restarts(restarts, batch_size, seq_len)
+    mask_u8 = _normalize_conv_mask(conv_mask, batch_size, seq_len)
+    return run_kernel_function(
+        _FusedStaticShortConv,
+        x,
+        weight,
+        bias,
+        restarts_u8,
+        restart_stride_b,
+        mask_u8,
+        float(output_scale),
+        out_dtype,
+    )
+
+
+def warm_static_short_conv_kernels(
+    device: torch.device,
+    dtype: torch.dtype,
+    weight_dtype: torch.dtype,
+    hidden: int,
+    kernel_size: int,
+    *,
+    has_bias: bool = False,
+) -> None:
+    """Pre-compile the forward and dx backward binaries before the first training step."""
+    x = torch.zeros((1, _BLOCK_S, hidden), device=device, dtype=dtype, requires_grad=True)
+    w = torch.zeros((hidden, 1, kernel_size), device=device, dtype=weight_dtype)
+    b = torch.zeros((hidden,), device=device, dtype=weight_dtype) if has_bias else None
+    restarts = torch.zeros((_BLOCK_S,), device=device, dtype=torch.bool)
+    with torch.inference_mode(False), torch.enable_grad():
+        for r in (None, restarts):
+            out = fused_static_short_conv(x, w, b, restarts=r, output_scale=1.0)
+            torch.autograd.grad(out.sum(), x)

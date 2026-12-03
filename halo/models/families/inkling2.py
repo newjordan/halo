@@ -18,7 +18,19 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.env import env_flag
 from halo.kernels.block_residual import fused_block_attention_residual, warm_block_residual_kernels
 from halo.kernels.dynamic_conv import fused_decomposed_dynamic_short_conv
+from halo.kernels.inkling2_elementwise import (
+    fused_scaled_l2_clip,
+    fused_sigmoid_gate_mul,
+    supports_fused_scaled_l2_clip,
+    supports_fused_sigmoid_gate_mul,
+    warm_inkling2_elementwise_kernels,
+)
 from halo.kernels.message_gate import fused_dual_rms_norm_cat, fused_tanh_message_blend, supports_fused_message_gate
+from halo.kernels.static_conv import (
+    fused_static_short_conv,
+    supports_fused_static_short_conv,
+    warm_static_short_conv_kernels,
+)
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     SINGLE_DOCUMENT_VERSION_ATTR,
@@ -512,13 +524,36 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
+def _has_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
 def _short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
-    one document runs the upstream forward."""
+    """Fused causal static depthwise short convolution on CUDA when uncached (isolating packed documents when
+    ``position_ids`` restarts); on CPU or with a KV cache, falls back to upstream or the masked eager form."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if (
+            cache is None
+            and env_flag("HALO_FUSED_STATIC_CONV", True)
+            and not torch.compiler.is_compiling()
+            and not _has_hooks(self.conv1d)
+            and supports_fused_static_short_conv(hidden_states, self.conv1d.weight, self.conv1d.bias)
+        ):
+            restarts = _document_restarts(self.document_positions) if taps else None
+            return fused_static_short_conv(
+                hidden_states,
+                self.conv1d.weight,
+                self.conv1d.bias,
+                restarts=restarts,
+                conv_mask=conv_mask,
+                output_scale=1.0 / math.sqrt(self.conv_kernel_size + 1),
+                output_dtype=hidden_states.dtype,
+            )
         if not taps:
             return upstream(
                 self,
@@ -540,6 +575,82 @@ def _short_convolution_forward(upstream):
             out = out.index_add(-1, tokens, -leaked.to(out.dtype).unsqueeze(0))
         out = (out.transpose(1, 2) + residual) / math.sqrt(self.conv_kernel_size + 1)
         return out.to(input_dtype)
+
+    return forward
+
+
+def _gated_output_projection_forward(upstream):
+    """Fuse the fp32 sigmoid gate multiply on CUDA while keeping ``gate_proj`` and ``linear`` module hooks intact."""
+
+    def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        if env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True) and not torch.compiler.is_compiling():
+            gate_logits = self.gate_proj(hidden_states)
+            if supports_fused_sigmoid_gate_mul(attn_output, gate_logits):
+                return self.linear(fused_sigmoid_gate_mul(attn_output, gate_logits))
+            attn_output = (attn_output.float() * torch.sigmoid(gate_logits.float())).to(attn_output.dtype)
+            return self.linear(attn_output)
+        return upstream(self, attn_output, hidden_states)
+
+    return forward
+
+
+def _scaled_l2_clip_forward(upstream):
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
+        if (
+            env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
+            and not torch.compiler.is_compiling()
+            and supports_fused_scaled_l2_clip(hidden_states, self.scale)
+        ):
+            return fused_scaled_l2_clip(hidden_states, self.scale, self.threshold)
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _log_scaled_l2_clip_forward(upstream):
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        if (
+            env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
+            and not torch.compiler.is_compiling()
+            and not _has_hooks(self.l2_clip)
+            and not _has_hooks(self.log_scale)
+            and supports_fused_scaled_l2_clip(hidden_states, self.scale, position_ids)
+        ):
+            return fused_scaled_l2_clip(
+                hidden_states,
+                self.scale,
+                self.l2_clip.threshold,
+                position_ids=position_ids,
+                log_scaling_alpha=self.log_scale.log_scaling_alpha,
+                log_scaling_n_floor=self.log_scale.log_scaling_n_floor,
+            )
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _l2_clip_forward(upstream):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
+            and not torch.compiler.is_compiling()
+            and supports_fused_scaled_l2_clip(hidden_states, None)
+        ):
+            return fused_scaled_l2_clip(hidden_states, None, self.threshold)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _unweighted_rms_norm_forward(upstream):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
+            and not torch.compiler.is_compiling()
+            and hidden_states.dtype != torch.float64
+        ):
+            return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, self.eps)
+        return upstream(self, hidden_states)
 
     return forward
 
@@ -631,6 +742,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "relative_position_bias": cls("RelativePositionBias").forward,
         "short_convolution": cls("ShortConvolution").forward,
         "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
+        "gated_output_projection": cls("GatedOutputProjection").forward,
+        "scaled_l2_clip": cls("ScaledL2Clip").forward,
+        "log_scaled_l2_clip": cls("LogScaledL2Clip").forward,
+        "l2_clip": cls("L2Clip").forward,
+        "unweighted_rms_norm": cls("UnweightedRMSNorm").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(
@@ -644,6 +760,21 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     verify_upstream_parameters(upstream["short_convolution"], _CONVOLUTION_PARAMETERS, "_short_convolution_forward")
     verify_upstream_parameters(
         upstream["dynamic_short_convolution"], _CONVOLUTION_PARAMETERS, "_dynamic_short_convolution_forward"
+    )
+    verify_upstream_parameters(
+        upstream["gated_output_projection"],
+        ("self", "attn_output", "hidden_states"),
+        "_gated_output_projection_forward",
+    )
+    verify_upstream_parameters(
+        upstream["scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
+    )
+    verify_upstream_parameters(
+        upstream["log_scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_log_scaled_l2_clip_forward"
+    )
+    verify_upstream_parameters(upstream["l2_clip"], ("self", "hidden_states"), "_l2_clip_forward")
+    verify_upstream_parameters(
+        upstream["unweighted_rms_norm"], ("self", "hidden_states"), "_unweighted_rms_norm_forward"
     )
     verify_upstream_parameters(
         cls("BlockAttentionResidual").forward,
@@ -660,6 +791,13 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
+    patch_layer_forward(
+        cls("GatedOutputProjection"), _gated_output_projection_forward(upstream["gated_output_projection"])
+    )
+    patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward(upstream["scaled_l2_clip"]))
+    patch_layer_forward(cls("LogScaledL2Clip"), _log_scaled_l2_clip_forward(upstream["log_scaled_l2_clip"]))
+    patch_layer_forward(cls("L2Clip"), _l2_clip_forward(upstream["l2_clip"]))
+    patch_layer_forward(cls("UnweightedRMSNorm"), _unweighted_rms_norm_forward(upstream["unweighted_rms_norm"]))
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
@@ -714,10 +852,61 @@ def _warm_frozen_query_residuals(model: nn.Module) -> None:
         warm_block_residual_kernels(*signature, train_queries=False)
 
 
+def _warm_static_short_convs(model: nn.Module) -> None:
+    """Warm static short-convolution binaries at load so step 1 takes no Triton compile stall."""
+    if not env_flag("HALO_FUSED_STATIC_CONV", True) or not torch.cuda.is_available():
+        return
+    signatures = set()
+    conv_classes = (inkling2_modeling.Inkling2ShortConvolution, inkling2_loop_modeling.Inkling2LoopShortConvolution)
+    for text in model.modules():
+        if not isinstance(text, (inkling2_modeling.Inkling2TextModel, inkling2_loop_modeling.Inkling2LoopTextModel)):
+            continue
+        embedding_dtype = text.embed_tokens.weight.dtype
+        dtypes = _forward_dtypes(embedding_dtype)
+        for mod in text.modules():
+            if not isinstance(mod, conv_classes):
+                continue
+            w = mod.conv1d.weight
+            if torch.float64 in (embedding_dtype, w.dtype):
+                continue
+            device = w.device if w.is_cuda else torch.device("cuda", torch.cuda.current_device())
+            for dtype in dtypes:
+                signatures.add((device, dtype, w.dtype, w.shape[0], mod.conv_kernel_size, mod.conv1d.bias is not None))
+    for device, dtype, w_dtype, hidden, ksize, has_bias in sorted(signatures, key=str):
+        warm_static_short_conv_kernels(device, dtype, w_dtype, hidden, ksize, has_bias=has_bias)
+
+
+def _warm_inkling2_elementwise(model: nn.Module) -> None:
+    """Warm gated output multiply and per-head L2-clip kernels at load."""
+    if not env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True) or not torch.cuda.is_available():
+        return
+    scaled_classes = (inkling2_modeling.Inkling2ScaledL2Clip, inkling2_loop_modeling.Inkling2LoopScaledL2Clip)
+    log_classes = (inkling2_modeling.Inkling2LogScaledL2Clip, inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip)
+    groups: dict[tuple[torch.device, torch.dtype, torch.dtype], set[tuple[int, int, bool, bool]]] = {}
+    for text in model.modules():
+        if not isinstance(text, (inkling2_modeling.Inkling2TextModel, inkling2_loop_modeling.Inkling2LoopTextModel)):
+            continue
+        embedding_dtype = text.embed_tokens.weight.dtype
+        dtypes = _forward_dtypes(embedding_dtype)
+        for mod in text.modules():
+            if isinstance(mod, (scaled_classes, log_classes)):
+                s = mod.scale
+                if torch.float64 in (embedding_dtype, s.dtype):
+                    continue
+                device = s.device if s.is_cuda else torch.device("cuda", torch.cuda.current_device())
+                has_log = isinstance(mod, log_classes)
+                for dtype in dtypes:
+                    groups.setdefault((device, dtype, s.dtype), set()).add((s.shape[0], s.shape[1], True, has_log))
+    for (device, dtype, scale_dtype), head_shapes in sorted(groups.items(), key=str):
+        warm_inkling2_elementwise_kernels(device, dtype, scale_dtype, head_shapes)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     register_kernel_warmup(_warm_frozen_query_residuals)
     register_kernel_warmup(_warm_single_rank_message_gates)
+    register_kernel_warmup(_warm_static_short_convs)
+    register_kernel_warmup(_warm_inkling2_elementwise)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

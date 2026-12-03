@@ -102,6 +102,8 @@ def test_single_rank_finalization_warms_message_gate_dtypes(monkeypatch, embeddi
         if isinstance(gate, loop_modeling.Inkling2LoopMessageGate):
             gate.down_proj.float()
     monkeypatch.setenv("HALO_FUSED_BLOCK_RESIDUAL", "0")
+    monkeypatch.setenv("HALO_FUSED_STATIC_CONV", "0")
+    monkeypatch.setenv("HALO_FUSED_INKLING2_ELEMENTWISE", "0")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     with mock.patch.object(inkling2_relative_flex, "warm_message_gate_kernels") as warm:
