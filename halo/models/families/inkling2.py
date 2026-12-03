@@ -15,12 +15,13 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.env import env_flag
-from halo.kernels.block_residual import fused_block_attention_residual
+from halo.kernels.block_residual import fused_block_attention_residual, warm_block_residual_kernels
 from halo.kernels.dynamic_conv import fused_decomposed_dynamic_short_conv
 from halo.kernels.message_gate import fused_dual_rms_norm_cat, fused_tanh_message_blend, supports_fused_message_gate
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -523,8 +524,44 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
 
 
+def _warm_frozen_query_residuals(model: nn.Module) -> None:
+    """Warm the frozen-query backward at load, before PEFT freezes the queries."""
+    if not env_flag("HALO_FUSED_BLOCK_RESIDUAL", True) or not torch.cuda.is_available():
+        return
+    signatures = set()
+    for text in model.modules():
+        if not isinstance(text, (inkling2_modeling.Inkling2TextModel, inkling2_loop_modeling.Inkling2LoopTextModel)):
+            continue
+        embedding_dtype = text.embed_tokens.weight.dtype
+        # Before FSDP wraps fp32 masters, the embedding does not reveal the forward dtype.
+        dtypes = (
+            (torch.float32, torch.bfloat16, torch.float16) if embedding_dtype == torch.float32 else (embedding_dtype,)
+        )
+        residuals = [(text.final_input, False)]
+        if isinstance(text, inkling2_loop_modeling.Inkling2LoopTextModel):
+            residuals.append((text.message_input, False))
+        for layer in text.layers:
+            residuals.extend(((layer.attention_input, False), (layer.mlp_input, True)))
+        for module, fp32_partial in residuals:
+            if module is None:
+                continue
+            plain, eps = _unweighted_rms_norm_eps(module.norm)
+            query = module.query
+            if not plain or torch.float64 in (embedding_dtype, query.dtype):
+                continue
+            device = query.device if query.is_cuda else torch.device("cuda", torch.cuda.current_device())
+            num_queries = query.shape[-2] if query.ndim > 1 else 1
+            for dtype in dtypes:
+                partial_dtype = torch.float32 if fp32_partial else dtype
+                for query_dtype in (query.dtype, dtype):
+                    signatures.add((device, dtype, partial_dtype, query_dtype, query.shape[-1], num_queries, eps))
+    for signature in sorted(signatures, key=str):
+        warm_block_residual_kernels(*signature, train_queries=False)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    register_kernel_warmup(_warm_frozen_query_residuals)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

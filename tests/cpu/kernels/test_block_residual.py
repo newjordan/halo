@@ -10,7 +10,10 @@ import torch
 import torch.nn.functional as F
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
-from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopMessageAttentionResidual
+from transformers.models.inkling2_loop.modeling_inkling2_loop import (
+    Inkling2LoopMessageAttentionResidual,
+    Inkling2LoopTextModel,
+)
 
 from halo.kernels import block_residual
 from halo.kernels.block_residual import _validate_inputs
@@ -192,6 +195,44 @@ def test_validate_inputs_rejects_mismatched_shapes():
         _validate_inputs(torch.randn(2, 4, 2, 16), partial, torch.randn(3, 8))
     with pytest.raises(ValueError, match="must be positive"):
         _validate_inputs(torch.randn(2, 4, 2, 16), partial, torch.randn(0, 16))
+
+
+def test_frozen_queries_dispatch_one_program_per_token_and_hidden_tile():
+    tokens, hidden = 67, 259
+    blocks = torch.zeros(tokens, 2, hidden, requires_grad=True)
+    partial = torch.zeros(tokens, hidden, requires_grad=True)
+    queries = torch.zeros(3, hidden)
+    with mock.patch.multiple(
+        block_residual,
+        _block_residual_fwd_kernel=mock.DEFAULT,
+        _block_residual_bwd_prep_kernel=mock.DEFAULT,
+        _block_residual_bwd_dx_only_kernel=mock.DEFAULT,
+        _block_residual_bwd_dx_dq_kernel=mock.DEFAULT,
+    ) as kernels:
+        out = block_residual.fused_block_attention_residual(blocks, partial, queries)
+        torch.autograd.grad(out, (blocks, partial), torch.ones_like(out))
+        kernels["_block_residual_bwd_dx_only_kernel"].__getitem__.assert_called_once_with((tokens, 3))
+        kernels["_block_residual_bwd_dx_dq_kernel"].__getitem__.assert_not_called()
+
+
+@pytest.mark.parametrize("embedding_dtype", [torch.bfloat16, torch.float32])
+def test_frozen_query_warmup_covers_the_later_pass_and_mlp_dtypes(monkeypatch, embedding_dtype):
+    cfg = Inkling2LoopTextConfig(**TINY_INKLING2_LOOP_TEXT)
+    cfg._attn_implementation = "eager"
+    model = Inkling2LoopTextModel(cfg).to(torch.bfloat16)
+    model.embed_tokens.to(embedding_dtype)
+    model.message_input.float()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    with mock.patch.object(inkling2_family, "warm_block_residual_kernels") as warm:
+        inkling2_family._warm_frozen_query_residuals(model)
+    signatures = {call.args[1:6] for call in warm.call_args_list}
+    for query_dtype in (torch.float32, torch.bfloat16):
+        assert (torch.bfloat16, torch.bfloat16, query_dtype, cfg.hidden_size, 4) in signatures
+    assert (torch.bfloat16, torch.float32, torch.bfloat16, cfg.hidden_size, 1) in signatures
+    if embedding_dtype == torch.float32:
+        assert (torch.float16, torch.float16, torch.float16, cfg.hidden_size, 4) in signatures
+    assert all(call.kwargs == {"train_queries": False} for call in warm.call_args_list)
 
 
 def test_block_and_message_residual_dispatch_on_cuda_and_respect_env_and_hooks(monkeypatch):

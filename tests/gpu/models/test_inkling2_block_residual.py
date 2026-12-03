@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import torch
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
 
+from halo.kernels.block_residual import fused_block_attention_residual
 from halo.models.families.inkling2 import UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD, _block_attention_residual_forward
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
@@ -62,11 +63,45 @@ def check_matches_upstream_in_no_more_memory(num_queries: int) -> None:
     assert toolkit[3] <= upstream[3], f"the toolkit residual peaks at {toolkit[3]:.2f} GiB, upstream {upstream[3]:.2f}"
 
 
+def check_frozen_query_gradients() -> None:
+    generator = torch.Generator(device=DEV).manual_seed(41)
+    # Cross both a hidden tile and a token reduction group, with a tail on each axis.
+    tokens = 67
+    for hidden, n_blocks, num_queries, block_dtype, partial_query_dtype, grad_blocks, grad_partial in (
+        (259, 0, 1, torch.bfloat16, torch.float32, True, True),
+        (259, 3, 4, torch.float32, torch.float32, True, True),
+        (259, 3, 3, torch.bfloat16, torch.float32, True, False),
+        (259, 3, 1, torch.bfloat16, torch.float32, False, True),
+        (2304, 1, 4, torch.bfloat16, torch.bfloat16, True, True),
+    ):
+        bank = torch.randn(tokens, 2 * n_blocks + 1, hidden, dtype=block_dtype, device=DEV, generator=generator)
+        blocks = bank[:, 1::2].requires_grad_(grad_blocks)
+        partial = torch.randn(tokens, hidden, dtype=partial_query_dtype, device=DEV, generator=generator)
+        partial.requires_grad_(grad_partial)
+        queries = torch.randn(num_queries, hidden, dtype=partial_query_dtype, device=DEV, generator=generator)
+        probe = torch.randn(tokens, num_queries, hidden, device=DEV, generator=generator)
+        targets = tuple(x for x in (blocks, partial) if x.requires_grad)
+        frozen = fused_block_attention_residual(blocks, partial, queries)
+        trainable_query = queries.detach().requires_grad_()
+        trainable = fused_block_attention_residual(blocks, partial, trainable_query)
+        frozen_grads = torch.autograd.grad(frozen, targets, probe)
+        *trainable_grads, _ = torch.autograd.grad(trainable, (*targets, trainable_query), probe)
+        for actual, expected in zip(frozen_grads, trainable_grads, strict=True):
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)), (
+                n_blocks,
+                num_queries,
+                block_dtype,
+                grad_blocks,
+                grad_partial,
+            )
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "one_query", lambda: check_matches_upstream_in_no_more_memory(1))
     record_check(checks, "three_queries", lambda: check_matches_upstream_in_no_more_memory(3))
+    record_check(checks, "frozen_query_gradients", check_frozen_query_gradients)
     return {"checks": checks}
 
 

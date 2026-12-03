@@ -366,6 +366,61 @@ def _block_residual_bwd_dx_dq_kernel(
         )
 
 
+@triton.jit(
+    do_not_specialize=["n_blocks", "hidden", "num_queries", "block_row_stride", "block_stride", "first", "stop"]
+)
+def _block_residual_bwd_dx_only_kernel(
+    grad_out_ptr,
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    u_ptr,
+    alpha_ptr,
+    d_block_states_ptr,
+    d_partial_ptr,
+    n_blocks,
+    hidden,
+    num_queries,
+    block_row_stride,
+    block_stride,
+    first,
+    stop,
+    Q_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    q_idx = tl.arange(0, Q_PAD)
+    q_mask = q_idx < num_queries
+    qc_mask = q_mask[:, None] & col_mask[None, :]
+    q_off = q_idx[:, None].to(tl.int64) * hidden + cols[None, :]
+    q_tile = tl.load(queries_ptr + q_off, mask=qc_mask, other=0.0).to(tl.float32)
+    g_tile = tl.load(grad_out_ptr + t * num_queries * hidden + q_off, mask=qc_mask, other=0.0).to(tl.float32)
+
+    # Finished blocks occupy [0, n_blocks); the partial block is at n_blocks.
+    for m in range(first, stop):
+        row = t * (n_blocks + 1) + m
+        off = row * num_queries + q_idx
+        w = tl.load(weights_ptr + off, mask=q_mask, other=0.0)
+        u = tl.load(u_ptr + off, mask=q_mask, other=0.0)
+        r = tl.load(inv_rms_ptr + row)
+        alpha = tl.load(alpha_ptr + row)
+        if m < n_blocks:
+            block_off = t * block_row_stride + m * block_stride + cols
+            x = tl.load(block_states_ptr + block_off, mask=col_mask, other=0.0).to(tl.float32)
+        else:
+            x = tl.load(partial_ptr + t * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+        dx = tl.sum((r * w)[:, None] * g_tile + u[:, None] * q_tile, axis=0) - alpha * x
+        if m < n_blocks:
+            grad_off = (t * n_blocks + m) * hidden + cols
+            tl.store(d_block_states_ptr + grad_off, dx.to(d_block_states_ptr.dtype.element_ty), mask=col_mask)
+        else:
+            tl.store(d_partial_ptr + t * hidden + cols, dx.to(d_partial_ptr.dtype.element_ty), mask=col_mask)
+
+
 class _BlockAttentionResidual(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -460,17 +515,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
         )
         del scores_scratch
 
-        tokens_per_group = max(_MIN_TOKENS_PER_GROUP, triton.cdiv(n_tokens, _MAX_DQ_GROUPS))
-        num_t_groups = triton.cdiv(n_tokens, tokens_per_group)
-        dq_partial = (
-            torch.empty(num_t_groups, num_queries, hidden, device=device, dtype=torch.float32)
-            if compute_dq
-            else weights
-        )
-        d_blocks_arg = d_blocks if write_dblocks else block_flat
-        d_partial_arg = d_partial if write_dpartial else partial_flat
-        grid = (num_t_groups, triton.cdiv(hidden, _BWD_DX_BLOCK_H))
-        _block_residual_bwd_dx_dq_kernel[grid](
+        tensors = (
             grad_flat,
             block_flat,
             partial_flat,
@@ -479,24 +524,37 @@ class _BlockAttentionResidual(torch.autograd.Function):
             inv_rms,
             u,
             alpha,
-            d_blocks_arg,
-            d_partial_arg,
-            dq_partial,
-            n_tokens,
-            n_blocks,
-            hidden,
-            num_queries,
-            block_flat.stride(0),
-            block_flat.stride(1),
-            tokens_per_group,
-            Q_PAD=q_pad,
-            BLOCK_H=_BWD_DX_BLOCK_H,
-            WRITE_DBLOCKS=write_dblocks,
-            WRITE_DPARTIAL=write_dpartial,
-            COMPUTE_DQ=compute_dq,
+            d_blocks if write_dblocks else block_flat,
+            d_partial if write_dpartial else partial_flat,
         )
+        layout = (n_blocks, hidden, num_queries, block_flat.stride(0), block_flat.stride(1))
+        hidden_tiles = triton.cdiv(hidden, _BWD_DX_BLOCK_H)
         if compute_dq:
+            tokens_per_group = max(_MIN_TOKENS_PER_GROUP, triton.cdiv(n_tokens, _MAX_DQ_GROUPS))
+            num_t_groups = triton.cdiv(n_tokens, tokens_per_group)
+            dq_partial = torch.empty(num_t_groups, num_queries, hidden, device=device, dtype=torch.float32)
+            _block_residual_bwd_dx_dq_kernel[(num_t_groups, hidden_tiles)](
+                *tensors,
+                dq_partial,
+                n_tokens,
+                *layout,
+                tokens_per_group,
+                Q_PAD=q_pad,
+                BLOCK_H=_BWD_DX_BLOCK_H,
+                WRITE_DBLOCKS=write_dblocks,
+                WRITE_DPARTIAL=write_dpartial,
+                COMPUTE_DQ=True,
+            )
             d_queries = dq_partial.sum(dim=0).to(queries_contig.dtype)
+        else:
+            _block_residual_bwd_dx_only_kernel[(n_tokens, hidden_tiles)](
+                *tensors,
+                *layout,
+                0 if write_dblocks else n_blocks,
+                n_blocks + int(write_dpartial),
+                Q_PAD=q_pad,
+                BLOCK_H=_BWD_DX_BLOCK_H,
+            )
         return (
             None if d_blocks is None else d_blocks.view(*lead, n_blocks, hidden),
             None if d_partial is None else d_partial.view(*lead, hidden),
