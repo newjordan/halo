@@ -10,6 +10,7 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra.cuda import libdevice
 
 from halo.env import env_flag
+from halo.kernels.gradient_mode import run_kernel_function
 
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _BLEND_BLOCK = 1024
@@ -49,7 +50,8 @@ def supports_fused_message_gate(hidden: torch.Tensor, message: torch.Tensor, out
 def _rms_forward(src, dst, inv_ptr, row, cols, stride, D: tl.constexpr, EPS: tl.constexpr):
     x = tl.load(src + row * stride + cols, cols < D, 0).to(tl.float32)
     inv = tl.rsqrt(tl.sum(x * x, 0) / D + EPS)
-    tl.store(inv_ptr + row, inv)
+    if inv_ptr is not None:
+        tl.store(inv_ptr + row, inv)
     tl.store(dst + row * (2 * D) + cols, x * inv, cols < D)
 
 
@@ -111,8 +113,10 @@ class _DualRmsNormCat(torch.autograd.Function):
         width = hidden.shape[-1]
         rows = hidden.numel() // width
         out = torch.empty((*hidden.shape[:-1], 2 * width), device=hidden.device, dtype=out_dtype)
-        inv_h = torch.empty(rows, device=hidden.device, dtype=torch.float32)
-        inv_m = torch.empty_like(inv_h)
+        inv_h = inv_m = None
+        if ctx is not None:
+            inv_h = torch.empty(rows, device=hidden.device, dtype=torch.float32)
+            inv_m = torch.empty_like(inv_h)
         _dual_rms_forward[(rows,)](
             hidden,
             message,
@@ -125,7 +129,8 @@ class _DualRmsNormCat(torch.autograd.Function):
             eps,
             triton.next_power_of_2(width),
         )
-        ctx.save_for_backward(hidden, message, inv_h, inv_m)
+        if ctx is not None:
+            ctx.save_for_backward(hidden, message, inv_h, inv_m)
         return out
 
     @staticmethod
@@ -169,7 +174,8 @@ class _TanhMessageBlend(torch.autograd.Function):
             _BLEND_BLOCK,
             enable_fp_fusion=False,
         )
-        ctx.save_for_backward(hidden, message, forget_logits, message_logits)
+        if ctx is not None:
+            ctx.save_for_backward(hidden, message, forget_logits, message_logits)
         return out
 
     @staticmethod
@@ -198,7 +204,7 @@ def fused_dual_rms_norm_cat(
     """Concatenate two unweighted fp32 RMSNorms, casting the result to ``out_dtype``."""
     if supports_fused_message_gate(hidden, message, out_dtype):
         resolved_eps = torch.finfo(torch.float32).eps if eps is None else eps
-        return _DualRmsNormCat.apply(hidden, message, resolved_eps, out_dtype)
+        return run_kernel_function(_DualRmsNormCat, hidden, message, resolved_eps, out_dtype)
     norm_h = F.rms_norm(hidden.float(), (hidden.shape[-1],), None, eps)
     norm_m = F.rms_norm(message.float(), (message.shape[-1],), None, eps)
     return torch.cat((norm_h, norm_m), dim=-1).to(out_dtype)
@@ -212,7 +218,7 @@ def fused_tanh_message_blend(
         t.shape == hidden.shape and t.device == hidden.device and t.dtype in _FLOAT_DTYPES and t.is_contiguous()
         for t in (forget_logits, message_logits)
     ):
-        return _TanhMessageBlend.apply(hidden, message, forget_logits, message_logits)
+        return run_kernel_function(_TanhMessageBlend, hidden, message, forget_logits, message_logits)
     return (1 - forget_logits.float().tanh()) * hidden.float() + message_logits.float().tanh() * message.float()
 
 
@@ -230,6 +236,8 @@ def warm_message_gate_kernels(
                 if not supports_fused_message_gate(hidden, message, weight_dtype):
                     return
                 fused_dual_rms_norm_cat(hidden, message, eps, weight_dtype).sum().backward()
+                with torch.no_grad():
+                    fused_dual_rms_norm_cat(hidden, message, eps, weight_dtype)
                 for logits_dtype in dict.fromkeys((dtype, torch.float32)):
                     fg, mg = (
                         torch.zeros(2, width, device=device, dtype=logits_dtype, requires_grad=True) for _ in range(2)

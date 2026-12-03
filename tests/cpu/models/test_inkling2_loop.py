@@ -28,7 +28,9 @@ from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP, froz
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.pipeline_parallel.model_rules import reject_unsupported_pp_structure
 from halo.distributed.tensor_parallel.parallelize_attention import reject_unshardable_tp_model
+from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.lazy_safetensors.conversion import MergeMessageQueries
+from halo.models.attention import inkling2_relative_flex
 from halo.models.attention.layout import attention_layout, attention_layout_from_config
 from halo.models.families import inkling2 as inkling2_family
 from halo.models.families.inkling2 import (
@@ -90,6 +92,32 @@ def test_the_patches_reach_minis_copies():
     assert loop_modeling.Inkling2LoopBlockAttentionResidual.forward is _block_attention_residual_forward
     assert loop_modeling.Inkling2LoopMessageAttentionResidual.forward is _message_attention_residual_forward
     assert loop_modeling.get_relative_distance is not UPSTREAM_LOOP_GET_RELATIVE_DISTANCE
+
+
+@pytest.mark.parametrize("embedding_dtype", [torch.bfloat16, torch.float32])
+def test_single_rank_finalization_warms_message_gate_dtypes(monkeypatch, embedding_dtype):
+    model = _tiny().to(torch.bfloat16)
+    model.model.embed_tokens.to(embedding_dtype)
+    for gate in model.modules():
+        if isinstance(gate, loop_modeling.Inkling2LoopMessageGate):
+            gate.down_proj.float()
+    monkeypatch.setenv("HALO_FUSED_BLOCK_RESIDUAL", "0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    with mock.patch.object(inkling2_relative_flex, "warm_message_gate_kernels") as warm:
+        monkeypatch.setattr(inkling2_family, "get_global_world_size", lambda: 2)
+        finalize_loaded_model(model)
+        warm.assert_not_called()
+        monkeypatch.setattr(inkling2_family, "get_global_world_size", lambda: 1)
+        finalize_loaded_model(model)
+    dtypes = [call.args[-2:] for call in warm.call_args_list]
+    expected = {(torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32)}
+    if embedding_dtype == torch.float32:
+        expected.update(
+            {(torch.float32, torch.float32), (torch.float16, torch.float16), (torch.float16, torch.float32)}
+        )
+    assert set(dtypes) == expected
+    assert len(dtypes) == len(expected)
 
 
 def test_the_message_residual_matches_upstreams_attention():

@@ -18,12 +18,17 @@ from halo.env import env_flag
 from halo.kernels.block_residual import fused_block_attention_residual, warm_block_residual_kernels
 from halo.kernels.dynamic_conv import fused_decomposed_dynamic_short_conv
 from halo.kernels.message_gate import fused_dual_rms_norm_cat, fused_tanh_message_blend, supports_fused_message_gate
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, SINGLE_DOCUMENT_VERSION_ATTR
+from halo.models.attention.inkling2_relative_flex import (
+    INKLING2_RELATIVE_FLEX,
+    SINGLE_DOCUMENT_VERSION_ATTR,
+    warm_inkling2_message_gates,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+from halo.runtime.ranks import get_global_world_size
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
@@ -528,6 +533,23 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
 
 
+def _forward_dtypes(embedding_dtype: torch.dtype) -> tuple[torch.dtype, ...]:
+    # Before FSDP wraps fp32 masters, the embedding does not reveal the forward dtype.
+    return (torch.float32, torch.bfloat16, torch.float16) if embedding_dtype == torch.float32 else (embedding_dtype,)
+
+
+def _warm_single_rank_message_gates(model: nn.Module) -> None:
+    """Warm Mini's gates on one rank. Distributed loads warm them behind the attention warm-up barrier."""
+    if get_global_world_size() > 1 or not env_flag("HALO_FUSED_MESSAGE_GATE", True) or not torch.cuda.is_available():
+        return
+    for text in model.modules():
+        if isinstance(text, inkling2_loop_modeling.Inkling2LoopTextModel):
+            weight = text.embed_tokens.weight
+            device = weight.device if weight.is_cuda else torch.device("cuda", torch.cuda.current_device())
+            for dtype in _forward_dtypes(weight.dtype):
+                warm_inkling2_message_gates(text, device, dtype)
+
+
 def _warm_frozen_query_residuals(model: nn.Module) -> None:
     """Warm the frozen-query backward at load, before PEFT freezes the queries."""
     if not env_flag("HALO_FUSED_BLOCK_RESIDUAL", True) or not torch.cuda.is_available():
@@ -537,10 +559,7 @@ def _warm_frozen_query_residuals(model: nn.Module) -> None:
         if not isinstance(text, (inkling2_modeling.Inkling2TextModel, inkling2_loop_modeling.Inkling2LoopTextModel)):
             continue
         embedding_dtype = text.embed_tokens.weight.dtype
-        # Before FSDP wraps fp32 masters, the embedding does not reveal the forward dtype.
-        dtypes = (
-            (torch.float32, torch.bfloat16, torch.float16) if embedding_dtype == torch.float32 else (embedding_dtype,)
-        )
+        dtypes = _forward_dtypes(embedding_dtype)
         residuals = [(text.final_input, False)]
         if isinstance(text, inkling2_loop_modeling.Inkling2LoopTextModel):
             residuals.append((text.message_input, False))
@@ -566,6 +585,7 @@ def _warm_frozen_query_residuals(model: nn.Module) -> None:
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     register_kernel_warmup(_warm_frozen_query_residuals)
+    register_kernel_warmup(_warm_single_rank_message_gates)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

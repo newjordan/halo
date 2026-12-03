@@ -9,6 +9,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.gradient_mode import run_kernel_function
+
 _BLOCK_S = 64
 _BLOCK_C = 64
 _MAX_BLOCK_D = 128
@@ -419,9 +421,10 @@ class _DynamicShortConv(torch.autograd.Function):
                 BLOCK_S=_BLOCK_S,
                 BLOCK_C=_BLOCK_C,
             )
-        ctx.save_for_backward(x_contig, w_flat, restarts_u8)
-        ctx.orig_weights_shape = orig_weights_shape
-        ctx.restart_stride_b = restart_stride_b
+        if ctx is not None:
+            ctx.save_for_backward(x_contig, w_flat, restarts_u8)
+            ctx.orig_weights_shape = orig_weights_shape
+            ctx.restart_stride_b = restart_stride_b
         return out
 
     @staticmethod
@@ -543,11 +546,12 @@ class _DecomposedDynamicShortConv(torch.autograd.Function):
                 BLOCK_D=block_d,
             )
 
-        ctx.save_for_backward(x_contig, static_contig, dyn_contig, restarts_u8)
-        ctx.restart_stride_b = restart_stride_b
-        ctx.add_self_residual = add_self_residual
-        ctx.output_scale = output_scale
-        ctx.residual_dtype = None if res_contig is None else res_contig.dtype
+        if ctx is not None:
+            ctx.save_for_backward(x_contig, static_contig, dyn_contig, restarts_u8)
+            ctx.restart_stride_b = restart_stride_b
+            ctx.add_self_residual = add_self_residual
+            ctx.output_scale = output_scale
+            ctx.residual_dtype = None if res_contig is None else res_contig.dtype
         return out
 
     @staticmethod
@@ -650,7 +654,7 @@ def fused_dynamic_short_conv(
     """Causal dynamic-tap depthwise convolution on CUDA without ``unfold``/``flip`` expansion: returns fp32
     ``[B, S, H]`` for ``x`` ``[B, S, H]``, ``weights`` ``[B, S, H, K]`` or ``[B, S, num_heads, head_dim, K]``, and
     optional document-start flags ``restarts`` ``[S]`` or ``[B, S]``."""
-    return _DynamicShortConv.apply(x, weights, restarts)
+    return run_kernel_function(_DynamicShortConv, x, weights, restarts)
 
 
 def fused_decomposed_dynamic_short_conv(
@@ -671,8 +675,16 @@ def fused_decomposed_dynamic_short_conv(
         if output_dtype is not None
         else (x.dtype if (residual is not None or add_self_residual) else torch.float32)
     )
-    return _DecomposedDynamicShortConv.apply(
-        x, static_weight, dynamic_weights, restarts, residual, add_self_residual, float(output_scale), resolved_dtype
+    return run_kernel_function(
+        _DecomposedDynamicShortConv,
+        x,
+        static_weight,
+        dynamic_weights,
+        restarts,
+        residual,
+        add_self_residual,
+        float(output_scale),
+        resolved_dtype,
     )
 
 

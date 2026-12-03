@@ -8,6 +8,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
+from halo.kernels.gradient_mode import run_kernel_function
 
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _ROWS = 16
@@ -167,8 +168,9 @@ class _AttentionSinkScaleTranspose(torch.autograd.Function):
             triton.next_power_of_2(width),
             enable_fp_fusion=False,
         )
-        ctx.save_for_backward(out, lse, sinks)
-        ctx.shared = shared
+        if ctx is not None:
+            ctx.save_for_backward(out, lse, sinks)
+            ctx.shared = shared
         return result
 
     @staticmethod
@@ -235,7 +237,7 @@ def fused_attention_sink_scale_transpose(out: torch.Tensor, lse: torch.Tensor, s
         and lse.shape == out.shape[:-1]
         and (shared or sinks.shape == lse.shape)
     ):
-        return _AttentionSinkScaleTranspose.apply(out, lse, sinks, shared)
+        return run_kernel_function(_AttentionSinkScaleTranspose, out, lse, sinks, shared)
     sink_logits = sinks.view(1, heads, 1) if shared else sinks
     share = torch.sigmoid(lse - sink_logits.float())
     return (out.float() * share.unsqueeze(-1)).to(out.dtype).transpose(1, 2).contiguous()

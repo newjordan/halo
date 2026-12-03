@@ -11,6 +11,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.gradient_mode import run_kernel_function
+
 # Hidden-axis tile widths; powers of two as ``tl.arange`` requires.
 _FWD_BLOCK_H = 256
 _BWD_PREP_BLOCK_H = 256
@@ -456,8 +458,9 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 Q_PAD=_q_pad(num_queries),
                 BLOCK_H=_FWD_BLOCK_H,
             )
-        ctx.save_for_backward(block_flat, partial_flat, queries_contig, weights, inv_rms)
-        ctx.lead = lead
+        if ctx is not None:
+            ctx.save_for_backward(block_flat, partial_flat, queries_contig, weights, inv_rms)
+            ctx.lead = lead
         return out.view(*lead, num_queries, hidden)
 
     @staticmethod
@@ -572,7 +575,8 @@ def fused_block_attention_residual(
     """Fused block attention residual on CUDA: returns fp32 ``[*lead, num_queries, hidden]`` matching unweighted
     RMSNorm over ``cat([block_states, partial.unsqueeze(-2)], -2).float()`` followed by scaled dot-product attention
     with ``queries`` ``[num_queries, hidden]``."""
-    return _BlockAttentionResidual.apply(block_states, partial_block_states, queries, _resolve_eps(eps))
+    eps = _resolve_eps(eps)
+    return run_kernel_function(_BlockAttentionResidual, block_states, partial_block_states, queries, eps)
 
 
 def warm_block_residual_kernels(

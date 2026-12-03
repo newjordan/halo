@@ -491,12 +491,14 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
     }
 
 
-def _warm_message_gates(model: torch.nn.Module, device: torch.device, dtype: torch.dtype) -> None:
+def warm_inkling2_message_gates(model: torch.nn.Module, device: torch.device, dtype: torch.dtype) -> None:
+    """Warm Mini's gate kernels for each projection dtype the run can use. Rank-local."""
     signatures = {
-        (gate.down_proj.in_features // 2, gate.norm.eps, gate.down_proj.weight.dtype)
+        (gate.down_proj.in_features // 2, gate.norm.eps, weight_dtype)
         for gate in model.modules()
         if isinstance(gate, inkling2_loop_modeling.Inkling2LoopMessageGate)
         and type(gate.norm) is inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm
+        for weight_dtype in (gate.down_proj.weight.dtype, dtype)
     }
     for width, eps, weight_dtype in sorted(signatures, key=str):
         warm_message_gate_kernels(device, width, eps, dtype, weight_dtype)
@@ -509,7 +511,7 @@ def warm_inkling2_relative_flex_kernels(
     masked batched), and the Mini message gates. Rank-local; the caller fences it."""
     calls = _warmup_calls(model)
     if (device is None and torch.cuda.is_available()) or (device is not None and device.type == "cuda"):
-        _warm_message_gates(model, device or torch.device("cuda", torch.cuda.current_device()), dtype)
+        warm_inkling2_message_gates(model, device or torch.device("cuda", torch.cuda.current_device()), dtype)
     if not calls:
         return
     if device is None:
