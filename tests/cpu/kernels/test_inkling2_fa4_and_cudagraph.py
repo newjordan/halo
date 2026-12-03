@@ -13,6 +13,9 @@ from halo.models.attention.inkling2_fa4_sm100 import _as_bshd, _load_fa4, fa4_en
 
 def test_fa4_env_and_guards(monkeypatch):
     monkeypatch.delenv("HALO_INKLING2_FA4", raising=False)
+    assert fa4_enabled()
+
+    monkeypatch.setenv("HALO_INKLING2_FA4", "0")
     assert not fa4_enabled()
 
     monkeypatch.setenv("HALO_INKLING2_FA4", "1")
@@ -40,6 +43,9 @@ def test_fa4_env_and_guards(monkeypatch):
 
 def test_cudagraph_cache_guards_and_eager_fallback(monkeypatch):
     monkeypatch.delenv("HALO_INKLING2_CUDAGRAPH", raising=False)
+    assert cudagraph_enabled()
+
+    monkeypatch.setenv("HALO_INKLING2_CUDAGRAPH", "0")
     assert not cudagraph_enabled()
 
     cache = StaticLayerGraphCache(max_entries=4, warmup_iters=2)
@@ -47,7 +53,7 @@ def test_cudagraph_cache_guards_and_eager_fallback(monkeypatch):
     x = torch.randn(2, 8, requires_grad=True)
     key = cache.make_key(id(mod), 0, (x,))
 
-    # Off by default -> eager execution with exact gradients.
+    # Disabled -> eager execution with exact gradients.
     y = cache.run_or_capture(key, mod, (x,), lambda t: mod(t))
     y.sum().backward()
     assert cache.num_captured == 0

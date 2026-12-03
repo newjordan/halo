@@ -21,6 +21,9 @@ from halo.kernels.sm100_frozen_moe import (
 def test_mode_env_parsing(monkeypatch):
     monkeypatch.delenv("HALO_SM100_FROZEN_MOE", raising=False)
     monkeypatch.delenv("HALO_SM100_FROZEN_MOE_MODE", raising=False)
+    assert sm100_frozen_moe_mode() == "off"
+
+    monkeypatch.setenv("HALO_SM100_FROZEN_MOE", "1")
     assert sm100_frozen_moe_mode() == "triton_bf16"
 
     monkeypatch.setenv("HALO_SM100_FROZEN_MOE_MODE", "deepgemm_fp8")

@@ -378,6 +378,85 @@ def fused_scaled_l2_clip(
     )
 
 
+@triton.jit(do_not_specialize=["n"])
+def _mixed_add_fwd_kernel(a_ptr, b_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < n
+    a = tl.load(a_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(b_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + idx, a + b, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n"])
+def _mixed_add_bwd_kernel(
+    dout_ptr, da_ptr, db_ptr, n, NEED_DA: tl.constexpr, NEED_DB: tl.constexpr, BLOCK: tl.constexpr
+):
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < n
+    g = tl.load(dout_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+    if NEED_DA:
+        tl.store(da_ptr + idx, g, mask=mask)
+    if NEED_DB:
+        tl.store(db_ptr + idx, g, mask=mask)
+
+
+class _FusedMixedAdd(torch.autograd.Function):
+    """Fused ``(a.float() + b.float()).to(out_dtype)`` with zero saved activations and single-kernel backward."""
+
+    @staticmethod
+    def forward(ctx, a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+        a_c = a.contiguous()
+        b_c = b.contiguous()
+        out = torch.empty(a_c.shape, device=a_c.device, dtype=out_dtype)
+        n = a_c.numel()
+        if n > 0:
+            _mixed_add_fwd_kernel[(triton.cdiv(n, _GATE_BLOCK),)](a_c, b_c, out, n, BLOCK=_GATE_BLOCK)
+        if ctx is not None:
+            ctx.a_dtype = a_c.dtype
+            ctx.b_dtype = b_c.dtype
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        need_da, need_db = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if not (need_da or need_db):
+            return None, None, None
+        dout_c = grad_out.contiguous()
+        da = torch.empty(dout_c.shape, device=dout_c.device, dtype=ctx.a_dtype) if need_da else None
+        db = torch.empty(dout_c.shape, device=dout_c.device, dtype=ctx.b_dtype) if need_db else None
+        n = dout_c.numel()
+        if n > 0:
+            _mixed_add_bwd_kernel[(triton.cdiv(n, _GATE_BLOCK),)](
+                dout_c,
+                da if need_da else dout_c,
+                db if need_db else dout_c,
+                n,
+                NEED_DA=need_da,
+                NEED_DB=need_db,
+                BLOCK=_GATE_BLOCK,
+            )
+        return da, db, None
+
+
+def supports_fused_mixed_add(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> bool:
+    return (
+        a.is_cuda
+        and b.is_cuda
+        and a.shape == b.shape
+        and a.dtype in _FLOAT_DTYPES
+        and b.dtype in _FLOAT_DTYPES
+        and out_dtype in _FLOAT_DTYPES
+    )
+
+
+def fused_mixed_add(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """Fused ``(a.float() + b.float()).to(out_dtype)`` on CUDA; eager fallback on CPU or compile."""
+    if not supports_fused_mixed_add(a, b, out_dtype) or torch.compiler.is_compiling():
+        return (a.float() + b.float()).to(out_dtype)
+    return run_kernel_function(_FusedMixedAdd, a, b, out_dtype)
+
+
 def warm_inkling2_elementwise_kernels(
     device: torch.device,
     dtype: torch.dtype,
@@ -390,6 +469,12 @@ def warm_inkling2_elementwise_kernels(
         g = torch.zeros((1, 8, 64), device=device, dtype=dtype, requires_grad=True)
         out = fused_sigmoid_gate_mul(a, g)
         torch.autograd.grad(out.sum(), (a, g))
+
+        for out_dt in dict.fromkeys((torch.float32, dtype)):
+            ma = torch.zeros((1, 8, 64), device=device, dtype=dtype, requires_grad=True)
+            mb = torch.zeros((1, 8, 64), device=device, dtype=torch.float32, requires_grad=True)
+            torch.autograd.grad(fused_mixed_add(ma, mb, out_dt).sum(), (ma, mb))
+            torch.autograd.grad(fused_mixed_add(ma, ma.clone().detach().requires_grad_(True), out_dt).sum(), (ma,))
 
         pos = torch.arange(8, device=device, dtype=torch.long).unsqueeze(0)
         for num_heads, head_dim, has_scale, has_log in sorted(head_shapes):

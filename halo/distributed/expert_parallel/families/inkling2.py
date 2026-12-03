@@ -121,7 +121,7 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
             recv_counts is None
             and not self.has_frozen_banks
             and self._stores_fused_glu
-            and not self._expert_adapters_enabled
+            and not (self._expert_adapters_enabled and self._expert_lora_attrs)
             and (self._lowp is None or not self._lowp.enabled)
             and isinstance(self._fused_glu_mul, GluCombine)
             and supports_sm100_frozen_moe(tokens.to(output_dtype), self.gate_up_proj, self.down_proj)

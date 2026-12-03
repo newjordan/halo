@@ -17,6 +17,8 @@ from halo.kernels.gradient_mode import run_kernel_function
 _FWD_BLOCK_H = 256
 _BWD_PREP_BLOCK_H = 256
 _BWD_DX_BLOCK_H = 128
+# Single-query (Q == 1, 97/121 Inkling-2-Mini calls) uses 1D vectors with 4x fewer registers -> wider 1024 tiles.
+_Q1_BLOCK_H = 1024
 # Minimum query padding so Q in {1, 2, 3, 4} (Inkling 2 Small & Mini) shares one compiled binary.
 _MIN_Q_PAD = 4
 # Upper bound on token reduction groups for deterministic ``d_queries`` accumulation.
@@ -423,6 +425,211 @@ def _block_residual_bwd_dx_only_kernel(
             tl.store(d_partial_ptr + t * hidden + cols, dx.to(d_partial_ptr.dtype.element_ty), mask=col_mask)
 
 
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride"])
+def _block_residual_fwd_q1_kernel(
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    out_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    eps,
+    scale,
+    BLOCK_H: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    max_score = -float("inf")
+
+    for m in range(0, n_blocks):
+        block_base = t * block_row_stride + m * block_stride
+        sum_sq = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        raw_dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            col_mask = cols < hidden
+            x = tl.load(block_states_ptr + block_base + cols, mask=col_mask, other=0.0).to(tl.float32)
+            q_tile = tl.load(queries_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+            sum_sq += x * x
+            raw_dot += q_tile * x
+        inv_rms = tl.rsqrt(tl.sum(sum_sq, axis=0) / hidden + eps)
+        score = tl.sum(raw_dot, axis=0) * (inv_rms * scale)
+        tl.store(inv_rms_ptr + t * n_total + m, inv_rms)
+        tl.store(weights_ptr + t * n_total + m, score)
+        max_score = tl.maximum(max_score, score)
+
+    partial_base = t * hidden
+    sum_sq = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    raw_dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for start in range(0, hidden, BLOCK_H):
+        cols = start + tl.arange(0, BLOCK_H)
+        col_mask = cols < hidden
+        x = tl.load(partial_ptr + partial_base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        q_tile = tl.load(queries_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+        sum_sq += x * x
+        raw_dot += q_tile * x
+    inv_rms = tl.rsqrt(tl.sum(sum_sq, axis=0) / hidden + eps)
+    score = tl.sum(raw_dot, axis=0) * (inv_rms * scale)
+    tl.store(inv_rms_ptr + t * n_total + n_blocks, inv_rms)
+    tl.store(weights_ptr + t * n_total + n_blocks, score)
+    max_score = tl.maximum(max_score, score)
+
+    sum_exp = 0.0
+    for m in range(0, n_total):
+        w_off = t * n_total + m
+        e_m = tl.exp(tl.load(weights_ptr + w_off) - max_score)
+        sum_exp += e_m
+        tl.store(weights_ptr + w_off, e_m)
+    inv_sum_exp = 1.0 / sum_exp
+    for m in range(0, n_total):
+        w_off = t * n_total + m
+        tl.store(weights_ptr + w_off, tl.load(weights_ptr + w_off) * inv_sum_exp)
+
+    out_base = t * hidden
+    for start in range(0, hidden, BLOCK_H):
+        cols = start + tl.arange(0, BLOCK_H)
+        col_mask = cols < hidden
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for m in range(0, n_blocks):
+            w = tl.load(weights_ptr + t * n_total + m)
+            r = tl.load(inv_rms_ptr + t * n_total + m)
+            x = tl.load(
+                block_states_ptr + t * block_row_stride + m * block_stride + cols, mask=col_mask, other=0.0
+            ).to(tl.float32)
+            acc += (w * r) * x
+        w = tl.load(weights_ptr + t * n_total + n_blocks)
+        r = tl.load(inv_rms_ptr + t * n_total + n_blocks)
+        x = tl.load(partial_ptr + partial_base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        acc += (w * r) * x
+        tl.store(out_ptr + out_base + cols, acc, mask=col_mask)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride"])
+def _block_residual_bwd_prep_q1_kernel(
+    grad_out_ptr,
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    u_ptr,
+    scores_ptr,
+    alpha_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    scale,
+    BLOCK_H: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    grad_base = t * hidden
+    softmax_dot = 0.0
+
+    for m in range(0, n_blocks):
+        block_base = t * block_row_stride + m * block_stride
+        dot_gx = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        dot_qx = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            col_mask = cols < hidden
+            x = tl.load(block_states_ptr + block_base + cols, mask=col_mask, other=0.0).to(tl.float32)
+            g = tl.load(grad_out_ptr + grad_base + cols, mask=col_mask, other=0.0).to(tl.float32)
+            q = tl.load(queries_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+            dot_gx += g * x
+            dot_qx += q * x
+        off = t * n_total + m
+        r = tl.load(inv_rms_ptr + off)
+        w = tl.load(weights_ptr + off)
+        dw = r * tl.sum(dot_gx, axis=0)
+        a = (scale * r) * tl.sum(dot_qx, axis=0)
+        softmax_dot += w * dw
+        tl.store(u_ptr + off, dw)
+        tl.store(scores_ptr + off, a)
+
+    partial_base = t * hidden
+    dot_gx = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    dot_qx = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for start in range(0, hidden, BLOCK_H):
+        cols = start + tl.arange(0, BLOCK_H)
+        col_mask = cols < hidden
+        x = tl.load(partial_ptr + partial_base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        g = tl.load(grad_out_ptr + grad_base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        q = tl.load(queries_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+        dot_gx += g * x
+        dot_qx += q * x
+    off = t * n_total + n_blocks
+    r = tl.load(inv_rms_ptr + off)
+    w = tl.load(weights_ptr + off)
+    dw = r * tl.sum(dot_gx, axis=0)
+    a = (scale * r) * tl.sum(dot_qx, axis=0)
+    softmax_dot += w * dw
+    tl.store(u_ptr + off, dw)
+    tl.store(scores_ptr + off, a)
+
+    for m in range(0, n_total):
+        off = t * n_total + m
+        r = tl.load(inv_rms_ptr + off)
+        w = tl.load(weights_ptr + off)
+        dw = tl.load(u_ptr + off)
+        a = tl.load(scores_ptr + off)
+        da = w * (dw - softmax_dot)
+        tl.store(u_ptr + off, scale * r * da)
+        alpha = (r * r / hidden) * (w * dw + da * a)
+        tl.store(alpha_ptr + off, alpha)
+
+
+@triton.jit(do_not_specialize=["n_blocks", "hidden", "block_row_stride", "block_stride", "first", "stop"])
+def _block_residual_bwd_dx_only_q1_kernel(
+    grad_out_ptr,
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    u_ptr,
+    alpha_ptr,
+    d_block_states_ptr,
+    d_partial_ptr,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    first,
+    stop,
+    BLOCK_H: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    q_tile = tl.load(queries_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    g_tile = tl.load(grad_out_ptr + t * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+
+    for m in range(first, stop):
+        row = t * (n_blocks + 1) + m
+        w = tl.load(weights_ptr + row)
+        u = tl.load(u_ptr + row)
+        r = tl.load(inv_rms_ptr + row)
+        alpha = tl.load(alpha_ptr + row)
+        if m < n_blocks:
+            block_off = t * block_row_stride + m * block_stride + cols
+            x = tl.load(block_states_ptr + block_off, mask=col_mask, other=0.0).to(tl.float32)
+            dx = (r * w) * g_tile + u * q_tile - alpha * x
+            grad_off = (t * n_blocks + m) * hidden + cols
+            tl.store(d_block_states_ptr + grad_off, dx.to(d_block_states_ptr.dtype.element_ty), mask=col_mask)
+        else:
+            x = tl.load(partial_ptr + t * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+            dx = (r * w) * g_tile + u * q_tile - alpha * x
+            tl.store(d_partial_ptr + t * hidden + cols, dx.to(d_partial_ptr.dtype.element_ty), mask=col_mask)
+
+
 class _BlockAttentionResidual(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -440,24 +647,42 @@ class _BlockAttentionResidual(torch.autograd.Function):
         weights = torch.empty(n_tokens, n_blocks + 1, num_queries, device=partial_flat.device, dtype=torch.float32)
         inv_rms = torch.empty(n_tokens, n_blocks + 1, device=partial_flat.device, dtype=torch.float32)
         if n_tokens > 0:
-            _block_residual_fwd_kernel[(n_tokens,)](
-                block_flat,
-                partial_flat,
-                queries_contig,
-                out,
-                weights,
-                inv_rms,
-                n_tokens,
-                n_blocks,
-                hidden,
-                num_queries,
-                block_flat.stride(0),
-                block_flat.stride(1),
-                eps,
-                hidden**-0.5,
-                Q_PAD=_q_pad(num_queries),
-                BLOCK_H=_FWD_BLOCK_H,
-            )
+            if num_queries == 1:
+                _block_residual_fwd_q1_kernel[(n_tokens,)](
+                    block_flat,
+                    partial_flat,
+                    queries_contig,
+                    out,
+                    weights,
+                    inv_rms,
+                    n_tokens,
+                    n_blocks,
+                    hidden,
+                    block_flat.stride(0),
+                    block_flat.stride(1),
+                    eps,
+                    hidden**-0.5,
+                    BLOCK_H=_Q1_BLOCK_H,
+                )
+            else:
+                _block_residual_fwd_kernel[(n_tokens,)](
+                    block_flat,
+                    partial_flat,
+                    queries_contig,
+                    out,
+                    weights,
+                    inv_rms,
+                    n_tokens,
+                    n_blocks,
+                    hidden,
+                    num_queries,
+                    block_flat.stride(0),
+                    block_flat.stride(1),
+                    eps,
+                    hidden**-0.5,
+                    Q_PAD=_q_pad(num_queries),
+                    BLOCK_H=_FWD_BLOCK_H,
+                )
         if ctx is not None:
             ctx.save_for_backward(block_flat, partial_flat, queries_contig, weights, inv_rms)
             ctx.lead = lead
@@ -496,26 +721,46 @@ class _BlockAttentionResidual(torch.autograd.Function):
         u = torch.empty(n_tokens, n_blocks + 1, num_queries, device=device, dtype=torch.float32)
         scores_scratch = torch.empty_like(u)
         alpha = torch.empty(n_tokens, n_blocks + 1, device=device, dtype=torch.float32)
-        _block_residual_bwd_prep_kernel[(n_tokens,)](
-            grad_flat,
-            block_flat,
-            partial_flat,
-            queries_contig,
-            weights,
-            inv_rms,
-            u,
-            scores_scratch,
-            alpha,
-            n_tokens,
-            n_blocks,
-            hidden,
-            num_queries,
-            block_flat.stride(0),
-            block_flat.stride(1),
-            hidden**-0.5,
-            Q_PAD=q_pad,
-            BLOCK_H=_BWD_PREP_BLOCK_H,
-        )
+        if num_queries == 1:
+            _block_residual_bwd_prep_q1_kernel[(n_tokens,)](
+                grad_flat,
+                block_flat,
+                partial_flat,
+                queries_contig,
+                weights,
+                inv_rms,
+                u,
+                scores_scratch,
+                alpha,
+                n_tokens,
+                n_blocks,
+                hidden,
+                block_flat.stride(0),
+                block_flat.stride(1),
+                hidden**-0.5,
+                BLOCK_H=_Q1_BLOCK_H,
+            )
+        else:
+            _block_residual_bwd_prep_kernel[(n_tokens,)](
+                grad_flat,
+                block_flat,
+                partial_flat,
+                queries_contig,
+                weights,
+                inv_rms,
+                u,
+                scores_scratch,
+                alpha,
+                n_tokens,
+                n_blocks,
+                hidden,
+                num_queries,
+                block_flat.stride(0),
+                block_flat.stride(1),
+                hidden**-0.5,
+                Q_PAD=q_pad,
+                BLOCK_H=_BWD_PREP_BLOCK_H,
+            )
         del scores_scratch
 
         tensors = (
@@ -549,6 +794,18 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 COMPUTE_DQ=True,
             )
             d_queries = dq_partial.sum(dim=0).to(queries_contig.dtype)
+        elif num_queries == 1:
+            q1_tiles = triton.cdiv(hidden, _Q1_BLOCK_H)
+            _block_residual_bwd_dx_only_q1_kernel[(n_tokens, q1_tiles)](
+                *tensors,
+                n_blocks,
+                hidden,
+                block_flat.stride(0),
+                block_flat.stride(1),
+                0 if write_dblocks else n_blocks,
+                n_blocks + int(write_dpartial),
+                BLOCK_H=_Q1_BLOCK_H,
+            )
         else:
             _block_residual_bwd_dx_only_kernel[(n_tokens, hidden_tiles)](
                 *tensors,

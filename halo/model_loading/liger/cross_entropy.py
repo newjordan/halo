@@ -96,6 +96,18 @@ class FusedHeadLossUnavailable(ValueError):
     """Liger's fused linear cross-entropy cannot reproduce a model's head path; the message says why."""
 
 
+# Transient logits cap per chunk (~1.6 GiB) so large-vocab heads do not fragment into dozens of tiny chunks.
+_FLCE_TARGET_CHUNK_BYTES = 1600 * 1024 * 1024
+
+
+def _optimal_flce_chunk_mem_const(num_rows: int, vocab_size: int, hidden_size: int, elem_bytes: int) -> int:
+    if num_rows <= 0 or vocab_size <= 0 or hidden_size <= 0:
+        return 1
+    max_chunk_rows = max(256, _FLCE_TARGET_CHUNK_BYTES // max(1, vocab_size * max(1, elem_bytes)))
+    target_chunks = max(1, (num_rows + max_chunk_rows - 1) // max_chunk_rows)
+    return max(1, (vocab_size + target_chunks * hidden_size - 1) // (target_chunks * hidden_size))
+
+
 def fused_head_ce_sum(
     head: nn.Linear,
     transform: HeadTransform,
@@ -115,6 +127,9 @@ def fused_head_ce_sum(
     fused_hidden = transform.scale_hidden(hidden)
     if transform.logit_scale is not None:
         fused_hidden = fused_hidden * transform.logit_scale
+    chunk_mem_const = _optimal_flce_chunk_mem_const(
+        fused_hidden.shape[0], weight.shape[0], weight.shape[1], fused_hidden.element_size()
+    )
     result = liger_fused_linear_cross_entropy(
         fused_hidden,
         weight,
@@ -125,6 +140,7 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
+        chunk_mem_const=chunk_mem_const,
     )
     return result.loss, result.predicted_tokens
 
@@ -207,15 +223,37 @@ def _fused_transformed_causal_lm_loss(
     flat_hidden = shifted_hidden.reshape(-1, shifted_hidden.shape[-1])
     flat_targets = shifted_targets.reshape(-1).to(device=shifted_hidden.device, dtype=torch.long)
 
-    # An empty plane skips Liger, whose chunking divides by its length.
+    valid = flat_targets != LABEL_IGNORE_INDEX
+    valid_count = valid.sum()
+
+    # Compact to supervised rows on CUDA so masked prompt tokens skip the vocab GEMM and CE kernel entirely.
     if flat_targets.numel() == 0:
         loss_sum = head(flat_hidden).sum().float() * 0.0
         predicted = flat_targets.new_empty((0,))
+        score_targets = flat_targets
+        score_valid = valid
+    elif flat_hidden.is_cuda and not torch.compiler.is_compiling():
+        valid_idx = torch.nonzero(valid, as_tuple=True)[0]
+        if valid_idx.numel() == 0:
+            loss_sum = head(flat_hidden[:0]).sum().float() * 0.0
+            predicted = flat_targets.new_empty((0,))
+            score_targets = flat_targets[:0]
+            score_valid = valid[:0]
+        elif valid_idx.numel() < flat_targets.numel():
+            score_targets = flat_targets.index_select(0, valid_idx)
+            loss_sum, predicted = fused_head_ce_sum(
+                head, transform, flat_hidden.index_select(0, valid_idx), score_targets
+            )
+            score_valid = torch.ones_like(score_targets, dtype=torch.bool)
+        else:
+            loss_sum, predicted = fused_head_ce_sum(head, transform, flat_hidden, flat_targets)
+            score_targets = flat_targets
+            score_valid = valid
     else:
         loss_sum, predicted = fused_head_ce_sum(head, transform, flat_hidden, flat_targets)
+        score_targets = flat_targets
+        score_valid = valid
 
-    valid = flat_targets != LABEL_IGNORE_INDEX
-    valid_count = valid.sum()
     num_items_in_batch = kwargs.get("num_items_in_batch")
     if num_items_in_batch is not None:
         denom = (
@@ -229,7 +267,7 @@ def _fused_transformed_causal_lm_loss(
         loss = loss_sum / valid_count.to(loss_sum.dtype).clamp(min=1)
 
     token_accuracy = (
-        ((predicted == flat_targets) & valid).sum().float() / valid_count.clamp(min=1).float()
+        ((predicted == score_targets) & score_valid).sum().float() / valid_count.clamp(min=1).float()
         if kwargs.get("return_token_accuracy", False)
         else None
     )

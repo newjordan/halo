@@ -18,7 +18,11 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.attention_sink_scale import fused_attention_sink_scale_transpose
 from halo.kernels.message_gate import warm_message_gate_kernels
-from halo.models.attention.inkling2_fa4_sm100 import inkling2_fa4_attention, supports_inkling2_fa4
+from halo.models.attention.inkling2_fa4_sm100 import (
+    CompactRelativeBias,
+    inkling2_fa4_attention,
+    supports_inkling2_fa4,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -372,7 +376,7 @@ def inkling2_relative_flex_attention(
     scaling: float,
     dropout: float = 0.0,
     sliding_window: int | None = None,
-    position_bias: torch.Tensor | None = None,
+    position_bias: torch.Tensor | CompactRelativeBias | None = None,
     sinks: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
     **kwargs,
@@ -412,23 +416,50 @@ def inkling2_relative_flex_attention(
             f"{INKLING2_RELATIVE_FLEX} serves Inkling 2's text attention layers, which pass both a relative bias and "
             f"sinks; this call passes one of them."
         )
-    extent = position_bias.shape[-1]
-    if position_bias.shape != (batch, query.shape[1], length, extent):
-        raise ValueError(
-            f"{INKLING2_RELATIVE_FLEX} reads the compact [batch, heads, q_len, rel_extent] relative logits, got "
-            f"{tuple(position_bias.shape)}: the relative-logits patch is not active on this layer."
-        )
+    if isinstance(position_bias, CompactRelativeBias):
+        rel_bhsd, proj = position_bias
+        extent = proj.shape[-1]
+        if rel_bhsd.shape[:3] != (batch, query.shape[1], length):
+            raise ValueError(
+                f"{INKLING2_RELATIVE_FLEX} reads compact [batch, heads, q_len, d_rel] factorized relative states, "
+                f"got {tuple(rel_bhsd.shape)}."
+            )
+    else:
+        extent = position_bias.shape[-1]
+        if position_bias.shape != (batch, query.shape[1], length, extent):
+            raise ValueError(
+                f"{INKLING2_RELATIVE_FLEX} reads the compact [batch, heads, q_len, rel_extent] relative logits, got "
+                f"{tuple(position_bias.shape)}: the relative-logits patch is not active on this layer."
+            )
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
-    certified_single_doc = attention_mask is None and (
-        position_ids is None
-        or (
+    certified_single_doc = False
+    if attention_mask is None:
+        if position_ids is None or (
             position_ids.ndim == 2
-            and position_ids.shape[0] == 1
             and position_ids.shape[1] == length
+            and not position_ids.is_inference()
             and getattr(position_ids, SINGLE_DOCUMENT_VERSION_ATTR, None) == position_ids._version
+        ):
+            certified_single_doc = True
+        elif position_ids.ndim == 2 and position_ids.shape[1] == length:
+            versions = (None if position_ids.is_inference() else position_ids._version, None)
+            layout = _inspect_mask_layout(position_ids, None, batch, length, versions)
+            if layout.no_restart and layout.all_valid:
+                certified_single_doc = True
+                if not position_ids.is_inference():
+                    setattr(position_ids, SINGLE_DOCUMENT_VERSION_ATTR, position_ids._version)
+    elif position_ids is None or (position_ids.ndim == 2 and position_ids.shape[1] == length):
+        pos_check = (
+            position_ids if position_ids is not None else torch.arange(length, device=query.device).unsqueeze(0)
         )
-    )
+        versions = (
+            None if pos_check.is_inference() else pos_check._version,
+            None if attention_mask.is_inference() else attention_mask._version,
+        )
+        layout = _inspect_mask_layout(pos_check, attention_mask, batch, length, versions)
+        if layout.no_restart and layout.all_valid:
+            certified_single_doc = True
     if supports_inkling2_fa4(query, key, value, position_bias, single_document=certified_single_doc):
         return (
             inkling2_fa4_attention(
@@ -442,6 +473,8 @@ def inkling2_relative_flex_attention(
             ),
             None,
         )
+    if isinstance(position_bias, CompactRelativeBias):
+        position_bias = position_bias.rel_bhsd @ position_bias.proj
     if position_ids is None and attention_mask is None:
         block_mask = _causal_block_mask(sliding_window, length, query.device)
     else:

@@ -56,7 +56,7 @@ def _load_triton_kernels():
 
 def sm100_frozen_moe_mode() -> str:
     """Active frozen-expert SM100 backend: ``off`` | ``triton_bf16`` | ``deepgemm_fp8``."""
-    if not env_flag("HALO_SM100_FROZEN_MOE", True):
+    if not env_flag("HALO_SM100_FROZEN_MOE", False):
         return "off"
     mode = (env_str("HALO_SM100_FROZEN_MOE_MODE") or "triton_bf16").strip().lower()
     if mode in ("0", "false", "off", "none"):

@@ -64,21 +64,26 @@ def _dual_rms_forward(h, m, y, inv_h, inv_m, hs, ms, D: tl.constexpr, EPS: tl.co
 
 
 @triton.jit
-def _rms_backward(src, dy, dx, inv_ptr, row, cols, stride, D: tl.constexpr):
+def _rms_backward(src, dy, dx, inv_ptr, row, cols, stride, D: tl.constexpr, ACCUMULATE: tl.constexpr):
     x = tl.load(src + row * stride + cols, cols < D, 0).to(tl.float32)
     grad = tl.load(dy + row * (2 * D) + cols, cols < D, 0).to(tl.float32)
     inv = tl.load(inv_ptr + row)
     norm = x * inv
     correction = tl.sum(grad * norm, 0) / D
-    tl.store(dx + row * D + cols, inv * (grad - norm * correction), cols < D)
+    val = inv * (grad - norm * correction)
+    if ACCUMULATE:
+        val = val + tl.load(dx + row * D + cols, cols < D, 0).to(tl.float32)
+    tl.store(dx + row * D + cols, val, cols < D)
 
 
 @triton.jit(do_not_specialize=["hs", "ms"], do_not_specialize_on_alignment=["h", "m", "dy"])
-def _dual_rms_backward(h, m, dy, dh, dm, inv_h, inv_m, hs, ms, D: tl.constexpr, BLOCK: tl.constexpr):
+def _dual_rms_backward(
+    h, m, dy, dh, dm, inv_h, inv_m, hs, ms, D: tl.constexpr, BLOCK: tl.constexpr, ACCUMULATE: tl.constexpr
+):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
-    _rms_backward(h, dy, dh, inv_h, row, cols, hs, D)
-    _rms_backward(m, dy + D, dm, inv_m, row, cols, ms, D)
+    _rms_backward(h, dy, dh, inv_h, row, cols, hs, D, ACCUMULATE)
+    _rms_backward(m, dy + D, dm, inv_m, row, cols, ms, D, ACCUMULATE)
 
 
 @triton.jit(do_not_specialize=["n", "hs", "ms"], do_not_specialize_on_alignment=["h", "m", "fg", "mg"])
@@ -151,6 +156,7 @@ class _DualRmsNormCat(torch.autograd.Function):
             _row_stride(message),
             width,
             triton.next_power_of_2(width),
+            False,
             enable_fp_fusion=False,
         )
         return dh, dm, None, None
@@ -196,6 +202,188 @@ class _TanhMessageBlend(torch.autograd.Function):
             enable_fp_fusion=False,
         )
         return grads
+
+
+class _FusedRank64MessageGate(torch.autograd.Function):
+    """Fused frozen-weight Inkling-2-Mini message gate saving only rank-``r`` ``gate_hidden`` instead of full-width
+    ``gate_input``, ``forget_logits`` and ``message_logits`` (144x smaller saved gate activations), and fusing the
+    two rank-64 up-projections into one Tensor Core GEMM in ``down_weight.dtype``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        message: torch.Tensor,
+        eps: float,
+        down_weight: torch.Tensor,
+        down_bias: torch.Tensor | None,
+        fg_weight: torch.Tensor,
+        fg_bias: torch.Tensor | None,
+        mg_weight: torch.Tensor,
+        mg_bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        width = hidden.shape[-1]
+        rows = hidden.numel() // width
+        down_dtype = down_weight.dtype
+        gate_input = torch.empty((*hidden.shape[:-1], 2 * width), device=hidden.device, dtype=down_dtype)
+        inv_h = inv_m = None
+        if ctx is not None:
+            inv_h = torch.empty(rows, device=hidden.device, dtype=torch.float32)
+            inv_m = torch.empty_like(inv_h)
+        _dual_rms_forward[(rows,)](
+            hidden,
+            message,
+            gate_input,
+            inv_h,
+            inv_m,
+            _row_stride(hidden),
+            _row_stride(message),
+            width,
+            eps,
+            triton.next_power_of_2(width),
+        )
+        gate_hidden = F.linear(gate_input, down_weight, down_bias)
+        del gate_input
+        # Run tiny rank-64 up-projections in down_dtype (Tensor Cores) directly to contiguous buffers (no cat/copy).
+        up_dtype = down_dtype if down_dtype in (torch.bfloat16, torch.float16) else fg_weight.dtype
+        gh_up = gate_hidden if gate_hidden.dtype == up_dtype else gate_hidden.to(up_dtype)
+        fg_w_u = fg_weight if fg_weight.dtype == up_dtype else fg_weight.to(up_dtype)
+        mg_w_u = mg_weight if mg_weight.dtype == up_dtype else mg_weight.to(up_dtype)
+        fg_b_u = None if fg_bias is None else (fg_bias if fg_bias.dtype == up_dtype else fg_bias.to(up_dtype))
+        mg_b_u = None if mg_bias is None else (mg_bias if mg_bias.dtype == up_dtype else mg_bias.to(up_dtype))
+        fg_logits = F.linear(gh_up, fg_w_u, fg_b_u)
+        mg_logits = F.linear(gh_up, mg_w_u, mg_b_u)
+
+        out = torch.empty_like(hidden, dtype=torch.float32, memory_format=torch.contiguous_format)
+        n = out.numel()
+        _blend_forward[(triton.cdiv(n, _BLEND_BLOCK),)](
+            hidden,
+            message,
+            fg_logits,
+            mg_logits,
+            out,
+            n,
+            _row_stride(hidden),
+            _row_stride(message),
+            width,
+            _BLEND_BLOCK,
+            enable_fp_fusion=False,
+        )
+        del fg_logits, mg_logits
+        if ctx is not None:
+            ctx.save_for_backward(
+                hidden,
+                message,
+                inv_h,
+                inv_m,
+                gh_up,
+                down_weight,
+                fg_weight,
+                fg_bias,
+                mg_weight,
+                mg_bias,
+            )
+            ctx.down_dtype = down_dtype
+            ctx.up_dtype = up_dtype
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad: torch.Tensor):
+        (
+            hidden,
+            message,
+            inv_h,
+            inv_m,
+            gh_up,
+            down_weight,
+            fg_weight,
+            fg_bias,
+            mg_weight,
+            mg_bias,
+        ) = ctx.saved_tensors
+        width = hidden.shape[-1]
+        up_dtype = ctx.up_dtype
+        fg_w_u = fg_weight if fg_weight.dtype == up_dtype else fg_weight.to(up_dtype)
+        mg_w_u = mg_weight if mg_weight.dtype == up_dtype else mg_weight.to(up_dtype)
+        fg_b_u = None if fg_bias is None else (fg_bias if fg_bias.dtype == up_dtype else fg_bias.to(up_dtype))
+        mg_b_u = None if mg_bias is None else (mg_bias if mg_bias.dtype == up_dtype else mg_bias.to(up_dtype))
+        fg_logits = F.linear(gh_up, fg_w_u, fg_b_u)
+        mg_logits = F.linear(gh_up, mg_w_u, mg_b_u)
+
+        dh = torch.empty_like(hidden, memory_format=torch.contiguous_format)
+        dm = torch.empty_like(message, memory_format=torch.contiguous_format)
+        dfg = torch.empty_like(fg_logits, memory_format=torch.contiguous_format)
+        dmg = torch.empty_like(mg_logits, memory_format=torch.contiguous_format)
+        n = grad.numel()
+        _blend_backward[(triton.cdiv(n, _BLEND_BLOCK),)](
+            hidden,
+            message,
+            fg_logits,
+            mg_logits,
+            grad.contiguous(),
+            dh,
+            dm,
+            dfg,
+            dmg,
+            n,
+            _row_stride(hidden),
+            _row_stride(message),
+            width,
+            _BLEND_BLOCK,
+            enable_fp_fusion=False,
+        )
+        del fg_logits, mg_logits
+
+        d_gate_hidden = (dfg @ fg_w_u) + (dmg @ mg_w_u)
+        del dfg, dmg, fg_w_u, mg_w_u
+        d_gate_input = d_gate_hidden.to(ctx.down_dtype) @ down_weight
+        del d_gate_hidden
+
+        _dual_rms_backward[(inv_h.numel(),)](
+            hidden,
+            message,
+            d_gate_input.contiguous(),
+            dh,
+            dm,
+            inv_h,
+            inv_m,
+            _row_stride(hidden),
+            _row_stride(message),
+            width,
+            triton.next_power_of_2(width),
+            True,
+            enable_fp_fusion=False,
+        )
+        del d_gate_input
+        return dh, dm, None, None, None, None, None, None, None
+
+
+def fused_rank64_message_gate(
+    hidden: torch.Tensor,
+    message: torch.Tensor,
+    eps: float | None,
+    down_weight: torch.Tensor,
+    down_bias: torch.Tensor | None,
+    fg_weight: torch.Tensor,
+    fg_bias: torch.Tensor | None,
+    mg_weight: torch.Tensor,
+    mg_bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """Memory-frugal fused message gate for frozen plain-Linear projections (saves rank-``r`` hidden only)."""
+    resolved_eps = torch.finfo(torch.float32).eps if eps is None else eps
+    return run_kernel_function(
+        _FusedRank64MessageGate,
+        hidden,
+        message,
+        resolved_eps,
+        down_weight,
+        down_bias,
+        fg_weight,
+        fg_bias,
+        mg_weight,
+        mg_bias,
+    )
 
 
 def fused_dual_rms_norm_cat(
