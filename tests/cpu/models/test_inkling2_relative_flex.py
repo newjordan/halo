@@ -23,7 +23,7 @@ from halo.models.attention.inkling2_relative_flex import (
     warm_inkling2_relative_flex_kernels,
 )
 from halo.models.attention.selection import _TOOLKIT_ATTENTION_REGISTRARS, resolve_attn_implementation
-from halo.models.families.inkling2 import UPSTREAM_GET_RELATIVE_DISTANCE, apply_inkling2_patches
+from halo.models.families.inkling2 import UPSTREAM_GET_RELATIVE_DISTANCE, apply_inkling2_patches, crossing_taps
 from halo.models.introspection.loops import layer_passes
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, find_moe_family_spec
 from tests.common.composite_rows import composite_model_and_rows
@@ -163,6 +163,14 @@ _MASK_CASES = {
     ),
     "packed row": (_packed_positions((260, 219, 41)), None, None, 1, 1, True),
     "packed row, window": (_packed_positions((260, 219, 41)), None, 300, 1, 1, True),
+    "broadcast padding, different documents": (
+        torch.cat([torch.arange(_MASK_LENGTH).unsqueeze(0), _packed_positions((260, 219, 41))]),
+        _right_padded(1, _MASK_LENGTH),
+        None,
+        2,
+        2,
+        True,
+    ),
     "left padding": (torch.arange(_MASK_LENGTH).unsqueeze(0), _left_padded(2, _MASK_LENGTH), None, 2, 2, True),
     "right padding, window": (
         torch.arange(_MASK_LENGTH).unsqueeze(0),
@@ -196,6 +204,8 @@ def test_the_block_mask_is_the_dense_mask_of_the_documents_window_and_padding(ca
     position_ids, padding_mask, window, batch, expected_mask_batch, analytical = _MASK_CASES[case]
     # Fresh position_ids per test so cached attributes never bleed across cases.
     position_ids = position_ids.clone()
+    if position_ids.shape[0] == 1:
+        crossing_taps(position_ids, 3)
     reference = _dense_reference(position_ids, padding_mask, window, batch, _MASK_LENGTH)
 
     def reference_mod(b, h, q_idx, kv_idx):
@@ -231,15 +241,17 @@ def test_a_row_shorter_than_two_tiles_pads_with_tokens_that_reach_themselves_alo
     assert torch.equal(per_score[length:, length:], torch.eye(padded - length, dtype=torch.bool))
 
 
-def test_a_short_batch_with_right_and_empty_padding_matches_dense_analytically():
+@pytest.mark.parametrize("valid_tokens", [15, 0], ids=["right-and-empty", "all-padding"])
+def test_a_short_batch_with_empty_rows_matches_dense_analytically(valid_tokens):
     length, padded = 40, kernel._MIN_ROW_LENGTH
     padding_mask = torch.ones(2, length, dtype=torch.long)
-    padding_mask[0, 15:] = 0
+    padding_mask[0, valid_tokens:] = 0
     padding_mask[1, :] = 0
     position_ids = torch.arange(length).unsqueeze(0)
+    crossing_taps(position_ids, 3)
     with mock.patch.object(kernel, "_compiled_block_mask", side_effect=AssertionError("expected analytical path")):
         block_mask = kernel._block_mask(position_ids, padding_mask, 12, 2, length)
-    assert block_mask.kv_num_blocks.shape[0] == 2
+    assert block_mask.kv_num_blocks.shape[0] == (2 if valid_tokens else 1)
     per_score = create_mask(block_mask.mask_mod, 2, 1, padded, padded, device="cpu")
     reference = _dense_reference(position_ids, padding_mask, 12, 2, length)
     tail_eye = torch.eye(padded - length, dtype=torch.bool)
@@ -268,6 +280,37 @@ def test_pure_causal_masks_reuse_bounded_cross_step_cache():
     assert len(kernel._causal_block_mask_cache) == kernel._MAX_CAUSAL_MASK_CACHE
 
 
+def test_lag_one_must_have_been_checked_on_the_current_positions_to_skip_layout_inspection():
+    positions = torch.arange(16).unsqueeze(0)
+    crossing_taps(positions, 1)
+    with mock.patch.object(kernel, "_inspect_mask_layout", wraps=kernel._inspect_mask_layout) as inspect:
+        kernel._block_mask(positions, None, None, 2, 16)
+        inspect.assert_called_once()
+        crossing_taps(positions, 2)
+        positions[:, 8] = 0
+        for window in (5, None):
+            mask = kernel._block_mask(positions, None, window, 2, 16)
+            per_score = create_mask(mask.mask_mod, 2, 1, 16, 16, device="cpu")[:, 0]
+            assert torch.equal(per_score, _dense_reference(positions, None, window, 2, 16))
+
+
+def test_implicit_positions_and_no_padding_match_explicit_causal_attention_without_inspection():
+    generator = torch.Generator().manual_seed(3)
+    query, key, value = torch.randn(3, 1, 2, 129, 8, generator=generator).unbind()
+    kwargs = {
+        "scaling": 8**-0.5,
+        "position_bias": torch.randn(1, 2, 129, 16, generator=generator),
+        "sinks": torch.randn(1, 2, 129, 1, generator=generator),
+    }
+    with kernel_on_cpu(), torch.no_grad():
+        expected, _ = kernel.inkling2_relative_flex_attention(
+            None, query, key, value, None, position_ids=torch.arange(129)[None], **kwargs
+        )
+        with mock.patch.object(kernel, "_inspect_mask_layout", side_effect=AssertionError("sync")):
+            actual, _ = kernel.inkling2_relative_flex_attention(None, query, key, value, None, **kwargs)
+    assert torch.equal(actual, expected)
+
+
 def test_a_padded_batch_matches_eager():
     model = _model()
     input_ids = _ids(model, 2, LENGTH)
@@ -282,14 +325,17 @@ def test_a_padded_batch_matches_eager():
     assert _gap(flex[real], eager[real]) < TOLERANCE
 
 
-def test_a_uniform_batch_matches_eager_in_one_broadcast_call_per_layer():
-    model = _model()
+@pytest.mark.parametrize(
+    ("family", "mask"), [("inkling2_text", None), ("inkling2_loop_text", torch.ones(4, LENGTH, dtype=torch.long))]
+)
+def test_a_uniform_batch_matches_eager_in_one_broadcast_call_per_layer(family, mask):
+    model = _model(family=family)
     input_ids = _ids(model, 4, LENGTH)
-    eager = _logits(model, "eager", input_ids)
+    eager = _logits(model, "eager", input_ids, attention_mask=mask)
     calls: list = []
-    with kernel_on_cpu(calls):
-        flex = _logits(model, INKLING2_RELATIVE_FLEX, input_ids)
-    assert len(calls) == model.config.num_hidden_layers, "one batched broadcast call per layer"
+    with kernel_on_cpu(calls), mock.patch.object(kernel, "_inspect_mask_layout", side_effect=AssertionError("sync")):
+        flex = _logits(model, INKLING2_RELATIVE_FLEX, input_ids, attention_mask=mask)
+    assert len(calls) == _layer_calls(model), "one batched broadcast call per layer pass"
     assert _gap(flex, eager) < TOLERANCE
 
 

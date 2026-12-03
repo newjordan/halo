@@ -22,6 +22,7 @@ from halo.kernels.message_gate import warm_message_gate_kernels
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
+SINGLE_DOCUMENT_VERSION_ATTR = "_inkling2_single_document_version"
 
 # Set on the forward's ``position_ids``, so every layer and the checkpoint recompute share the masks and they are freed
 # with the forward.
@@ -87,11 +88,15 @@ def _pad_to_tile(length: int) -> int:
 
 
 def _inspect_mask_layout(
-    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, batch: int, length: int
+    position_ids: torch.Tensor,
+    padding_mask: torch.Tensor | None,
+    batch: int,
+    length: int,
+    versions: tuple[int | None, int | None],
 ) -> _MaskLayout:
     """Summarize ``position_ids`` and ``padding_mask`` in a single host sync, cached on ``position_ids``."""
     cached = getattr(position_ids, _MASK_LAYOUT_ATTR, None)
-    if cached is not None and cached[0] is padding_mask and cached[1] == (batch, length):
+    if cached is not None and cached[0] is padding_mask and cached[1] == (batch, length, versions):
         return cached[2]
 
     with torch.no_grad():
@@ -161,7 +166,7 @@ def _inspect_mask_layout(
         valid_hi=valid_hi,
         valid_bool=valid_bool,
     )
-    setattr(position_ids, _MASK_LAYOUT_ATTR, (padding_mask, (batch, length), layout))
+    setattr(position_ids, _MASK_LAYOUT_ATTR, (padding_mask, (batch, length, versions), layout))
     return layout
 
 
@@ -259,17 +264,25 @@ def _block_mask(
 ) -> BlockMask:
     """One ``BlockMask`` over ``max(length, _MIN_ROW_LENGTH)`` tokens (``B=1`` broadcast when all rows agree,
     ``B=batch`` otherwise); padding tokens past ``length`` reach themselves alone."""
+    version = None if position_ids.is_inference() else position_ids._version
+    if (
+        padding_mask is None
+        and version is not None
+        and version == getattr(position_ids, SINGLE_DOCUMENT_VERSION_ATTR, None)
+    ):
+        return _causal_block_mask(window, length, position_ids.device)
     cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
     if cache is None:
         cache = {}
         setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
     key = (window, batch, length)
+    versions = (version, None if padding_mask is None or padding_mask.is_inference() else padding_mask._version)
     entry = cache.get(key)
-    if entry is not None and entry[0] is padding_mask:
-        return entry[1]
+    if entry is not None and entry[0] is padding_mask and entry[1] == versions:
+        return entry[2]
 
     with torch.no_grad():
-        layout = _inspect_mask_layout(position_ids, padding_mask, batch, length)
+        layout = _inspect_mask_layout(position_ids, padding_mask, batch, length, versions)
         if layout.no_restart and layout.all_valid:
             block_mask = _causal_block_mask(window, length, position_ids.device)
         else:
@@ -319,7 +332,7 @@ def _block_mask(
                     valid = torch.nn.functional.pad(valid, (0, _MIN_ROW_LENGTH - length), value=1)
                 block_mask = _fallback_block_mask(first, valid)
 
-    cache[key] = (padding_mask, block_mask)
+    cache[key] = (padding_mask, versions, block_mask)
     return block_mask
 
 
@@ -404,11 +417,14 @@ def inkling2_relative_flex_attention(
             f"{INKLING2_RELATIVE_FLEX} reads the compact [batch, heads, q_len, rel_extent] relative logits, got "
             f"{tuple(position_bias.shape)}: the relative-logits patch is not active on this layer."
         )
-    if position_ids is None:
-        position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
-    block_mask = _block_mask(position_ids, attention_mask, sliding_window, batch, length)
+    if position_ids is None and attention_mask is None:
+        block_mask = _causal_block_mask(sliding_window, length, query.device)
+    else:
+        if position_ids is None:
+            position_ids = torch.arange(length, device=query.device).unsqueeze(0)
+        block_mask = _block_mask(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
         query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value))

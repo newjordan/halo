@@ -18,7 +18,7 @@ from halo.env import env_flag
 from halo.kernels.block_residual import fused_block_attention_residual, warm_block_residual_kernels
 from halo.kernels.dynamic_conv import fused_decomposed_dynamic_short_conv
 from halo.kernels.message_gate import fused_dual_rms_norm_cat, fused_tanh_message_blend, supports_fused_message_gate
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, SINGLE_DOCUMENT_VERSION_ATTR
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -319,6 +319,7 @@ def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[i
         cache = {}
         setattr(position_ids, _CROSSING_TAPS_ATTR, cache)
     if kernel_size not in cache:
+        version = _tensor_version(position_ids)
         positions = position_ids[0]
         index = torch.arange(positions.shape[0], device=positions.device)
         taps = []
@@ -327,6 +328,9 @@ def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[i
             if tokens.numel():
                 taps.append((lag, tokens))
         cache[kernel_size] = tuple(taps)
+        # A restart after index zero crosses at least the lag-one tap.
+        if not taps and kernel_size > 1 and position_ids.shape[0] == 1 and version is not None:
+            setattr(position_ids, SINGLE_DOCUMENT_VERSION_ATTR, version)
     return cache[kernel_size]
 
 
