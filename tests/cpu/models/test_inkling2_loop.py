@@ -272,6 +272,88 @@ def test_a_checkpointed_backward_recomputes_each_pass_once(reentrant):
     assert gates and all(grad is not None and grad.abs().sum() > 0 for grad in gates), "a later pass took no gradient"
 
 
+@pytest.mark.parametrize("reentrant", [True, False])
+@pytest.mark.parametrize("freeze_queries", [False, True], ids=["trainable_queries", "frozen_queries"])
+def test_checkpointed_message_read_matches_outer_read_and_saves_no_message_tensors(
+    monkeypatch, reentrant, freeze_queries
+):
+    """Deferring ``message_input`` into each checkpointed looped layer matches outer message reads on logits, loss and
+    every parameter gradient while keeping zero ``[B, S, 4, H]`` fp32 message tensors saved across checkpoint frames."""
+    input_ids = _input_ids()
+
+    def run_once(defer: bool):
+        monkeypatch.setenv("HALO_CHECKPOINT_MESSAGE_READ", "1" if defer else "0")
+        model = _tiny()
+        if freeze_queries:
+            model.model.message_input.query.requires_grad_(False)
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+        produced_messages: list[torch.Tensor] = []
+        saved_ids: set[int] = set()
+
+        real_compute = inkling2_family._compute_message_residual
+        real_outer = inkling2_family._message_attention_residual_forward
+
+        def record_compute(*args, **kwargs):
+            out = real_compute(*args, **kwargs)
+            produced_messages.append(out)
+            return out
+
+        def record_outer(*args, **kwargs):
+            out = real_outer(*args, **kwargs)
+            if isinstance(out, torch.Tensor):
+                produced_messages.append(out)
+            return out
+
+        def pack_hook(tensor):
+            saved_ids.add(id(tensor))
+            return tensor
+
+        with (
+            mock.patch.object(inkling2_family, "_compute_message_residual", side_effect=record_compute),
+            mock.patch.object(
+                loop_modeling.Inkling2LoopMessageAttentionResidual,
+                "forward",
+                record_outer,
+            )
+            if not defer
+            else mock.MagicMock(),
+            torch.autograd.graph.saved_tensors_hooks(pack_hook, lambda t: t),
+        ):
+            out = model(input_ids=input_ids, labels=input_ids, use_cache=False)
+        retained_messages = sum(id(t) in saved_ids for t in produced_messages)
+        produced_count = len(produced_messages)
+        out.loss.backward()
+        grads = {name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None}
+        return out.logits.detach(), out.loss.detach(), grads, produced_count, retained_messages
+
+    ref_logits, ref_loss, ref_grads, ref_produced, ref_retained = run_once(False)
+    got_logits, got_loss, got_grads, got_produced, got_retained = run_once(True)
+
+    expected_calls = (PASSES - 1) * (END - START)
+    assert ref_produced == expected_calls and ref_retained == expected_calls
+    assert got_produced == expected_calls and got_retained == 0
+    assert torch.equal(got_logits, ref_logits)
+    assert torch.equal(got_loss, ref_loss)
+    assert got_grads.keys() == ref_grads.keys()
+    for name in sorted(ref_grads):
+        torch.testing.assert_close(got_grads[name], ref_grads[name], rtol=1e-5, atol=1e-6, msg=name)
+
+
+def test_checkpointed_message_read_falls_back_when_message_input_has_hooks(monkeypatch):
+    """A forward hook on ``message_input`` disables deferral cleanly rather than exposing a deferred sentinel."""
+    monkeypatch.setenv("HALO_CHECKPOINT_MESSAGE_READ", "1")
+    model = _tiny()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    seen_tensors = []
+    handle = model.model.message_input.register_forward_hook(lambda _mod, _inp, out: seen_tensors.append(out))
+    try:
+        model(input_ids=_input_ids(), labels=_input_ids(), use_cache=False).loss.backward()
+    finally:
+        handle.remove()
+    assert len(seen_tensors) == (PASSES - 1) * (END - START)
+    assert all(isinstance(t, torch.Tensor) for t in seen_tensors)
+
+
 def test_layer_passes_and_parameter_calls():
     model = _tiny(composite=True)
     assert layer_passes(model.config) == EXPECTED_PASSES

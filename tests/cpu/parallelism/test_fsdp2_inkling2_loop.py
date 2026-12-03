@@ -139,5 +139,35 @@ def test_zero2_units_stop_at_the_loop_bounds_and_train(single_rank_mesh):
         assert torch.allclose(param.grad.full_tensor(), expected[name].grad, rtol=1e-5, atol=1e-7), name
 
 
+@pytest.mark.parametrize("reentrant", [True, False])
+def test_fsdp2_bf16_checkpointed_message_read_matches_outer_read(monkeypatch, single_rank_mesh, reentrant):
+    """Checkpointed deferred message reads stay bit-exact on forward and match gradients under FSDP2 bf16."""
+    input_ids = torch.randint(
+        3, TINY_INKLING2_LOOP_TEXT["vocab_size"], (1, 40), generator=torch.Generator().manual_seed(1)
+    )
+
+    def run_fsdp(defer: bool):
+        monkeypatch.setenv("HALO_CHECKPOINT_MESSAGE_READ", "1" if defer else "0")
+        model = _tiny("inkling2_loop_text")
+        policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=False)
+        apply_fsdp2_per_layer(model, single_rank_mesh, policy, False, IdentityParamSet())
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+        loss = _loss(model, input_ids)
+        loss.backward()
+        grads = {
+            name: param.grad.full_tensor().clone()
+            for name, param in model.named_parameters()
+            if param.grad is not None
+        }
+        return loss.detach(), grads
+
+    ref_loss, ref_grads = run_fsdp(False)
+    got_loss, got_grads = run_fsdp(True)
+    assert torch.equal(got_loss, ref_loss)
+    assert got_grads.keys() == ref_grads.keys()
+    for name in sorted(ref_grads):
+        assert torch.allclose(got_grads[name], ref_grads[name], rtol=1e-2, atol=1e-3), name
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

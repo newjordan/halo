@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import math
 import weakref
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -45,6 +46,29 @@ _RESTARTS_ATTR = "_inkling2_restarts"
 _RESTART_MASK_ATTR = "_inkling2_restart_mask"
 # Single-entry pass cache on ``Inkling2LoopMessageAttentionResidual`` for the shared stacked-state RMSNorm.
 _MESSAGE_NORM_CACHE_ATTR = "_inkling2_message_norm_cache"
+# Scoped flag on ``Inkling2LoopMessageAttentionResidual`` set during checkpointed ``Inkling2LoopTextModel.forward``.
+_DEFER_MESSAGE_READ_ATTR = "_inkling2_defer_message_read"
+_DEFERRED_MESSAGE_NORM_KEY = "_inkling2_deferred_message_norm"
+_LOOP_TEXT_PARAMETERS = (
+    "self",
+    "input_ids",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "inputs_embeds",
+    "use_cache",
+    "kwargs",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _DeferredMessages:
+    """Deferred message-read inputs passed into a checkpointed looped layer so fp32 messages are not saved."""
+
+    norm: nn.Module
+    block_states: torch.Tensor
+    partial_block_states: torch.Tensor
+    queries: torch.Tensor
 
 
 def _unweighted_rms_norm_eps(norm: nn.Module) -> tuple[bool, float | None]:
@@ -235,10 +259,46 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     return (1 - forget_logits.float().tanh()) * hidden_states + message_logits.float().tanh() * message
 
 
+def _is_deferrable_message_residual(module: nn.Module) -> bool:
+    """True when ``module`` runs the plain unweighted message residual with no hooks."""
+    if (
+        type(module).forward is not _message_attention_residual_forward
+        or module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+    ):
+        return False
+    plain, _ = _unweighted_rms_norm_eps(module.norm)
+    return plain
+
+
+def _compute_message_residual(
+    norm: nn.Module,
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+) -> torch.Tensor:
+    use_fused, eps = _fused_block_residual_eps(norm, block_states, partial_block_states, queries)
+    if use_fused:
+        return fused_block_attention_residual(block_states, partial_block_states, queries, eps)
+    stacked_states = _norm_stacked_states(norm, block_states, partial_block_states)
+    hidden_size = stacked_states.shape[-1]
+    queries = queries.float()
+    weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
+    return weights.transpose(-1, -2) @ stacked_states
+
+
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, on the fused Triton kernel on CUDA or the pass-cached matmul path on CPU / fallback."""
     queries = self.query[loop_layer_idx]
+    if (
+        getattr(self, _DEFER_MESSAGE_READ_ATTR, False)
+        and torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+    ):
+        return _DeferredMessages(self.norm, block_states, partial_block_states, queries)
     use_fused, eps = _fused_block_residual_eps(self.norm, block_states, partial_block_states, queries)
     if use_fused:
         return fused_block_attention_residual(block_states, partial_block_states, queries, eps)
@@ -248,6 +308,73 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
+
+
+def _loop_text_model_forward(upstream):
+    """Defer looped-layer message reads into each checkpointed layer so the fp32 ``[B, S, 4, H]`` messages are not
+    retained across all ``(loop_num_passes - 1) * num_loop_layers`` checkpoint boundaries."""
+
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        loop_start = self.config.loop_layer_index_start
+        loop_end = self.config.loop_layer_index_end
+        message_input = self.message_input
+        should_defer = (
+            env_flag("HALO_CHECKPOINT_MESSAGE_READ", True)
+            and self.training
+            and torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and _is_deferrable_message_residual(message_input)
+            and any(layer.gradient_checkpointing and layer.training for layer in self.layers[loop_start:loop_end])
+        )
+        if not should_defer:
+            return upstream(self, *args, **kwargs)
+        previous = getattr(message_input, _DEFER_MESSAGE_READ_ATTR, False)
+        setattr(message_input, _DEFER_MESSAGE_READ_ATTR, True)
+        try:
+            return upstream(self, *args, **kwargs)
+        finally:
+            setattr(message_input, _DEFER_MESSAGE_READ_ATTR, previous)
+
+    forward._inkling2_checkpoint_message_read = True
+    return forward
+
+
+def _loop_decoder_layer_call(layer_cls: type[nn.Module]):
+    """Unpack deferred message-read tensors to positional arguments before ``GradientCheckpointingLayer`` checkpoints
+    the layer, so reentrant checkpointing propagates gradients to the previous pass and message queries alike."""
+
+    def __call__(self, *args, **kwargs):
+        if len(args) >= 3 and isinstance(args[2], _DeferredMessages):
+            deferred = args[2]
+            if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+                args = (
+                    args[0],
+                    args[1],
+                    deferred.block_states,
+                    deferred.partial_block_states,
+                    deferred.queries,
+                    *args[3:],
+                )
+                kwargs[_DEFERRED_MESSAGE_NORM_KEY] = deferred.norm
+            else:
+                messages = _compute_message_residual(
+                    deferred.norm, deferred.block_states, deferred.partial_block_states, deferred.queries
+                )
+                args = (args[0], args[1], messages, *args[3:])
+        elif isinstance(kwargs.get("messages"), _DeferredMessages):
+            deferred = kwargs.pop("messages")
+            if len(args) == 2 and self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+                args = (*args, deferred.block_states, deferred.partial_block_states, deferred.queries)
+                kwargs[_DEFERRED_MESSAGE_NORM_KEY] = deferred.norm
+            else:
+                kwargs["messages"] = _compute_message_residual(
+                    deferred.norm, deferred.block_states, deferred.partial_block_states, deferred.queries
+                )
+        return super(layer_cls, self).__call__(*args, **kwargs)
+
+    __call__._inkling2_deferred_message_call = True
+    return __call__
 
 
 def _relative_distance_forward(upstream):
@@ -294,6 +421,11 @@ def _decoder_layer_forward(upstream):
     @takes_legacy_cache_names
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
+        deferred_norm = kwargs.pop(_DEFERRED_MESSAGE_NORM_KEY, None)
+        if deferred_norm is not None:
+            hidden_states, block_states, prev_block_states, prev_hidden_states, message_queries, *rest = args
+            messages = _compute_message_residual(deferred_norm, prev_block_states, prev_hidden_states, message_queries)
+            args = (hidden_states, block_states, messages, *rest)
         attention = self.self_attn
         attention.relative_position_bias.emits_compact_logits = (
             attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
@@ -604,7 +736,14 @@ def apply_inkling2_patches() -> None:
     if message_residual.forward is not _message_attention_residual_forward:
         patch_layer_forward(message_residual, _message_attention_residual_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
+    loop_text_model = inkling2_loop_modeling.Inkling2LoopTextModel
+    if not getattr(loop_text_model.forward, "_inkling2_checkpoint_message_read", False):
+        verify_upstream_parameters(loop_text_model.forward, _LOOP_TEXT_PARAMETERS, "_loop_text_model_forward")
+        patch_layer_forward(loop_text_model, _loop_text_model_forward(loop_text_model.forward))
     # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
-        setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
+        layer_cls = getattr(inkling2_loop_modeling, f"Inkling2Loop{name}")
+        setattr(layer_cls, FP32_INTERLAYER_RESIDUAL_ATTR, True)
+        if not getattr(layer_cls.__call__, "_inkling2_deferred_message_call", False):
+            layer_cls.__call__ = _loop_decoder_layer_call(layer_cls)
