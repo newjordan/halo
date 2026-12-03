@@ -141,3 +141,7 @@ def test_static_short_conv_triton_kernels_compile_for_sm100():
     for src in (fwd, bwd_dx, bwd_dw):
         compiled = triton_compile(src, target=target)
         assert compiled.asm.get("cubin")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

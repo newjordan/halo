@@ -18,6 +18,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.attention_sink_scale import fused_attention_sink_scale_transpose
 from halo.kernels.message_gate import warm_message_gate_kernels
+from halo.models.attention.inkling2_fa4_sm100 import inkling2_fa4_attention, supports_inkling2_fa4
 
 logger = logging.getLogger(__name__)
 
@@ -419,6 +420,28 @@ def inkling2_relative_flex_attention(
         )
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    certified_single_doc = attention_mask is None and (
+        position_ids is None
+        or (
+            position_ids.ndim == 2
+            and position_ids.shape[0] == 1
+            and position_ids.shape[1] == length
+            and getattr(position_ids, SINGLE_DOCUMENT_VERSION_ATTR, None) == position_ids._version
+        )
+    )
+    if supports_inkling2_fa4(query, key, value, position_bias, single_document=certified_single_doc):
+        return (
+            inkling2_fa4_attention(
+                query,
+                key,
+                value,
+                position_bias,
+                sinks,
+                scaling=scaling,
+                sliding_window=sliding_window,
+            ),
+            None,
+        )
     if position_ids is None and attention_mask is None:
         block_mask = _causal_block_mask(sliding_window, length, query.device)
     else:

@@ -189,3 +189,7 @@ def test_inkling2_elementwise_triton_kernels_compile_for_sm100():
     for src in specs:
         compiled = triton_compile(src, target=target)
         assert compiled.asm.get("cubin")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

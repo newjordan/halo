@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import math
+import threading
 import weakref
 from dataclasses import dataclass
 
@@ -15,9 +16,10 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.env import env_flag
+from halo.env import env_flag, env_float, env_int
 from halo.kernels.block_residual import fused_block_attention_residual, warm_block_residual_kernels
 from halo.kernels.dynamic_conv import fused_decomposed_dynamic_short_conv
+from halo.kernels.inkling2_cudagraph import cudagraph_enabled, get_inkling2_graph_cache
 from halo.kernels.inkling2_elementwise import (
     fused_scaled_l2_clip,
     fused_sigmoid_gate_mul,
@@ -81,6 +83,144 @@ class _DeferredMessages:
     block_states: torch.Tensor
     partial_block_states: torch.Tensor
     queries: torch.Tensor
+
+
+@dataclass(slots=True)
+class _SelectiveGCState:
+    """Per-forward selective activation-checkpointing plan for Inkling-2-Mini."""
+
+    skip_calls: frozenset[int]
+    call_index: int = 0
+
+
+_selective_gc_local = threading.local()
+_SELECTIVE_GC_SAFETY_FACTOR = 1.30
+_SELECTIVE_GC_MIN_RESERVE_BYTES = 32 * 1024**3
+_SELECTIVE_GC_RESERVE_FRACTION = 0.18
+
+
+def _active_selective_gc() -> _SelectiveGCState | None:
+    return getattr(_selective_gc_local, "state", None)
+
+
+def _layer_experts_frozen(layer: nn.Module) -> bool:
+    mlp = getattr(layer, "mlp", None)
+    if mlp is None:
+        return True
+    params = list(mlp.parameters())
+    return not any(p.requires_grad for p in params)
+
+
+def _estimate_layer_saved_bytes(config, num_tokens: int, *, has_messages: bool, experts_frozen: bool) -> int:
+    """Conservative estimate of saved activation bytes for one uncheckpointed Inkling-2-Mini layer call."""
+    hidden = int(getattr(config, "hidden_size", 2304))
+    num_heads = int(getattr(config, "num_attention_heads", 24))
+    num_kv_heads = int(getattr(config, "num_key_value_heads", 8))
+    head_dim = int(getattr(config, "head_dim", 128))
+    rel_extent = int(getattr(config, "rel_extent", 1024))
+    top_k = int(getattr(config, "num_experts_per_tok", 8))
+    intermediate = int(getattr(config, "intermediate_size", 1152))
+
+    # Relative logits [T, H_Q, rel_extent] bf16 + Q/K/V/O + residuals/norms/short-convs.
+    attn_bytes = num_tokens * (
+        num_heads * rel_extent * 2 + (num_heads + 2 * num_kv_heads) * head_dim * 4 + hidden * 24
+    )
+    # Message-gate projections & dual norms on looped passes 2+.
+    msg_bytes = num_tokens * hidden * 20 if has_messages else 0
+    # Frozen experts retain gate_up [T*K, 2*I] + expert_out [T*K, H] (bf16); trainable experts also keep sorted inputs & GLU output.
+    moe_per_tok = top_k * (2 * intermediate * 2 + hidden * 2)
+    if not experts_frozen:
+        moe_per_tok += top_k * (hidden * 2 + intermediate * 2)
+    moe_bytes = num_tokens * moe_per_tok
+    return int((attn_bytes + msg_bytes + moe_bytes) * _SELECTIVE_GC_SAFETY_FACTOR)
+
+
+def _plan_selective_gc_skip_calls(
+    text_model: nn.Module,
+    num_tokens: int,
+    *,
+    budget_bytes: int | None = None,
+) -> frozenset[int]:
+    """Choose which dynamic layer calls (0..47 on Inkling-2-Mini) can skip gradient checkpointing safely within HBM.
+
+    Prioritizes full-attention calls first (highest FLOPs per saved byte), then non-message calls (smaller footprint),
+    then looped message-bearing sliding calls. Returns an empty set when memory is tight, under EP > 1, or under FSDP2.
+    """
+    if num_tokens <= 0 or not env_flag("HALO_INKLING2_SELECTIVE_GC", True):
+        return frozenset()
+    if get_global_world_size() > 1:
+        return frozenset()
+    layers = text_model.layers
+    if not any(getattr(layer, "gradient_checkpointing", False) and layer.training for layer in layers):
+        return frozenset()
+    # Keep EP > 1 and FSDP2 layers on their exact scoped checkpoint schedule.
+    for layer in layers:
+        if hasattr(layer, "_fsdp_state") or getattr(getattr(layer, "mlp", None), "ep_size", 1) > 1:
+            return frozenset()
+
+    config = text_model.config
+    if budget_bytes is None:
+        device = text_model.embed_tokens.weight.device
+        if device.type != "cuda":
+            return frozenset()
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+        cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+        available = free_bytes + cached_free
+        reserve_gib = env_float("HALO_INKLING2_SELECTIVE_GC_RESERVE_GIB", None)
+        if reserve_gib is not None:
+            min_reserve = int(reserve_gib * (1024**3))
+        else:
+            min_reserve = max(_SELECTIVE_GC_MIN_RESERVE_BYTES, int(total_bytes * _SELECTIVE_GC_RESERVE_FRACTION))
+        hidden = int(getattr(config, "hidden_size", 2304))
+        reserve = min_reserve + num_tokens * hidden * 96
+        budget_bytes = max(0, available - reserve)
+
+    if budget_bytes <= 0:
+        return frozenset()
+
+    loop_start = int(config.loop_layer_index_start)
+    loop_end = int(config.loop_layer_index_end)
+    num_passes = int(config.loop_num_passes)
+
+    # Enumerate dynamic layer calls in exact Inkling2LoopTextModel.forward execution order.
+    schedule: list[tuple[int, nn.Module, bool]] = []
+    call_idx = 0
+    for layer in layers[:loop_start]:
+        schedule.append((call_idx, layer, False))
+        call_idx += 1
+    for pass_idx in range(num_passes):
+        for layer in layers[loop_start:loop_end]:
+            schedule.append((call_idx, layer, pass_idx > 0))
+            call_idx += 1
+    for layer in layers[loop_end:]:
+        schedule.append((call_idx, layer, False))
+        call_idx += 1
+
+    candidates: list[tuple[int, int, int, int]] = []
+    for idx, layer, has_messages in schedule:
+        if not (getattr(layer, "gradient_checkpointing", False) and layer.training):
+            continue
+        is_full = getattr(layer, "attention_type", None) == "full_attention"
+        cost = _estimate_layer_saved_bytes(
+            config, num_tokens, has_messages=has_messages, experts_frozen=_layer_experts_frozen(layer)
+        )
+        # Priority: 0 = full attention (highest compute/byte), 1 = no-message sliding, 2 = message-bearing sliding.
+        priority = 0 if is_full else (1 if not has_messages else 2)
+        candidates.append((priority, cost, idx, cost))
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    max_skip_override = env_int("HALO_INKLING2_SELECTIVE_GC_MAX_SKIP", None)
+    max_skip = max_skip_override if max_skip_override is not None else len(candidates)
+
+    chosen: list[int] = []
+    used = 0
+    for _, _, idx, cost in candidates:
+        if len(chosen) >= max_skip:
+            break
+        if used + cost <= budget_bytes:
+            chosen.append(idx)
+            used += cost
+    return frozenset(chosen)
 
 
 def _unweighted_rms_norm_eps(norm: nn.Module) -> tuple[bool, float | None]:
@@ -324,42 +464,72 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
 
 def _loop_text_model_forward(upstream):
     """Defer looped-layer message reads into each checkpointed layer so the fp32 ``[B, S, 4, H]`` messages are not
-    retained across all ``(loop_num_passes - 1) * num_loop_layers`` checkpoint boundaries."""
+    retained across all ``(loop_num_passes - 1) * num_loop_layers`` checkpoint boundaries, and plan budget-aware
+    selective activation checkpointing when abundant HBM headroom exists."""
 
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
         loop_start = self.config.loop_layer_index_start
         loop_end = self.config.loop_layer_index_end
         message_input = self.message_input
+        can_train_opt = self.training and torch.is_grad_enabled() and not torch.compiler.is_compiling()
         should_defer = (
-            env_flag("HALO_CHECKPOINT_MESSAGE_READ", True)
-            and self.training
-            and torch.is_grad_enabled()
-            and not torch.compiler.is_compiling()
+            can_train_opt
+            and env_flag("HALO_CHECKPOINT_MESSAGE_READ", True)
             and _is_deferrable_message_residual(message_input)
             and any(layer.gradient_checkpointing and layer.training for layer in self.layers[loop_start:loop_end])
         )
-        if not should_defer:
+        selective_state: _SelectiveGCState | None = None
+        if can_train_opt and kwargs.get("cache") is None and not kwargs.get("use_cache"):
+            input_ids = args[0] if args else kwargs.get("input_ids")
+            inputs_embeds = kwargs.get("inputs_embeds")
+            ref = inputs_embeds if inputs_embeds is not None else input_ids
+            if isinstance(ref, torch.Tensor) and ref.ndim >= 2:
+                num_tokens = int(ref.shape[0] * ref.shape[1])
+                budget_override = env_int("HALO_INKLING2_SELECTIVE_GC_BUDGET_BYTES", None)
+                skip_calls = _plan_selective_gc_skip_calls(self, num_tokens, budget_bytes=budget_override)
+                if skip_calls:
+                    selective_state = _SelectiveGCState(skip_calls=skip_calls)
+
+        if not should_defer and selective_state is None:
             return upstream(self, *args, **kwargs)
-        previous = getattr(message_input, _DEFER_MESSAGE_READ_ATTR, False)
-        setattr(message_input, _DEFER_MESSAGE_READ_ATTR, True)
+        previous_defer = getattr(message_input, _DEFER_MESSAGE_READ_ATTR, False)
+        previous_gc = _active_selective_gc()
+        if should_defer:
+            setattr(message_input, _DEFER_MESSAGE_READ_ATTR, True)
+        if selective_state is not None:
+            _selective_gc_local.state = selective_state
+            if kwargs.get("cache") is None:
+                kwargs["use_cache"] = False
         try:
             return upstream(self, *args, **kwargs)
         finally:
-            setattr(message_input, _DEFER_MESSAGE_READ_ATTR, previous)
+            if should_defer:
+                setattr(message_input, _DEFER_MESSAGE_READ_ATTR, previous_defer)
+            if selective_state is not None:
+                _selective_gc_local.state = previous_gc
 
     forward._inkling2_checkpoint_message_read = True
     return forward
 
 
 def _loop_decoder_layer_call(layer_cls: type[nn.Module]):
-    """Unpack deferred message-read tensors to positional arguments before ``GradientCheckpointingLayer`` checkpoints
-    the layer, so reentrant checkpointing propagates gradients to the previous pass and message queries alike."""
+    """Coordinate budget-aware selective checkpointing and deferred message-read unpacking before
+    ``GradientCheckpointingLayer`` checkpoints the layer."""
 
     def __call__(self, *args, **kwargs):
+        skip_gc = False
+        gc_state = _active_selective_gc()
+        if gc_state is not None and self.training and torch.is_grad_enabled():
+            call_idx = gc_state.call_index
+            gc_state.call_index = call_idx + 1
+            if call_idx in gc_state.skip_calls and self.gradient_checkpointing:
+                skip_gc = True
+
+        will_checkpoint = self.gradient_checkpointing and not skip_gc and self.training and torch.is_grad_enabled()
         if len(args) >= 3 and isinstance(args[2], _DeferredMessages):
             deferred = args[2]
-            if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            if will_checkpoint:
                 args = (
                     args[0],
                     args[1],
@@ -376,14 +546,34 @@ def _loop_decoder_layer_call(layer_cls: type[nn.Module]):
                 args = (args[0], args[1], messages, *args[3:])
         elif isinstance(kwargs.get("messages"), _DeferredMessages):
             deferred = kwargs.pop("messages")
-            if len(args) == 2 and self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            if len(args) == 2 and will_checkpoint:
                 args = (*args, deferred.block_states, deferred.partial_block_states, deferred.queries)
                 kwargs[_DEFERRED_MESSAGE_NORM_KEY] = deferred.norm
             else:
                 kwargs["messages"] = _compute_message_residual(
                     deferred.norm, deferred.block_states, deferred.partial_block_states, deferred.queries
                 )
-        return super(layer_cls, self).__call__(*args, **kwargs)
+
+        if not skip_gc:
+            return super(layer_cls, self).__call__(*args, **kwargs)
+        prev_gc = self.gradient_checkpointing
+        self.gradient_checkpointing = False
+        try:
+            if (
+                cudagraph_enabled()
+                and gc_state is not None
+                and args
+                and all(isinstance(a, torch.Tensor) and a.is_cuda for a in args)
+                and not _has_hooks(self)
+            ):
+                cache = get_inkling2_graph_cache()
+                key = cache.make_key(id(self), gc_state.call_index - 1, args)
+                return cache.run_or_capture(
+                    key, self, args, lambda *xs: super(layer_cls, self).__call__(*xs, **kwargs)
+                )
+            return super(layer_cls, self).__call__(*args, **kwargs)
+        finally:
+            self.gradient_checkpointing = prev_gc
 
     __call__._inkling2_deferred_message_call = True
     return __call__
@@ -934,5 +1124,7 @@ def apply_inkling2_patches() -> None:
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         layer_cls = getattr(inkling2_loop_modeling, f"Inkling2Loop{name}")
         setattr(layer_cls, FP32_INTERLAYER_RESIDUAL_ATTR, True)
+    for name in ("SlidingDecoderLayer", "FullDecoderLayer", "SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
+        layer_cls = getattr(inkling2_loop_modeling, f"Inkling2Loop{name}")
         if not getattr(layer_cls.__call__, "_inkling2_deferred_message_call", False):
             layer_cls.__call__ = _loop_decoder_layer_call(layer_cls)

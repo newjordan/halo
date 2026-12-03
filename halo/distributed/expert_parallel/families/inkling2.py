@@ -13,6 +13,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTar
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
+from halo.kernels.sm100_frozen_moe import sm100_frozen_moe_forward, supports_sm100_frozen_moe
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's per-expert global scale.
@@ -106,6 +107,37 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
         if not self.has_frozen_banks:
             return super()._expert_intermediate_width()
         return self.build_frozen_bank("down_proj").in_features
+
+    def _compute_experts_grouped(
+        self,
+        tokens: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        output_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None,
+    ) -> torch.Tensor:
+        if (
+            recv_counts is None
+            and not self.has_frozen_banks
+            and self._stores_fused_glu
+            and not self._expert_adapters_enabled
+            and (self._lowp is None or not self._lowp.enabled)
+            and isinstance(self._fused_glu_mul, GluCombine)
+            and supports_sm100_frozen_moe(tokens.to(output_dtype), self.gate_up_proj, self.down_proj)
+        ):
+            return sm100_frozen_moe_forward(
+                tokens,
+                experts,
+                weights,
+                self.gate_up_proj,
+                self.down_proj,
+                self._fused_glu_mul,
+                self.experts_per_rank,
+                output_dtype,
+                recv_counts=recv_counts,
+            )
+        return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
     def _expert_base_proj(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
