@@ -33,8 +33,6 @@ class _GroupedMMFunction(Function):
 
     @staticmethod
     def forward(ctx, mat_a, mat_b, offs):
-        if offs is not None:
-            offs = offs.to(torch.int32)
         ctx.save_for_backward(
             mat_a if mat_b.requires_grad else None,
             mat_b if mat_a.requires_grad else None,
@@ -52,4 +50,9 @@ class _GroupedMMFunction(Function):
 
 
 def grouped_mm(mat_a, mat_b, *, offs=None):
+    if offs is not None:
+        offs = offs.to(torch.int32)
+    # A reentrant checkpoint's first pass has no backward node.
+    if not torch.is_grad_enabled():
+        return F.grouped_mm(mat_a, mat_b, offs=offs)
     return _GroupedMMFunction.apply(mat_a, mat_b, offs)

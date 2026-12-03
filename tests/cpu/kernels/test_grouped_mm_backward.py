@@ -1,10 +1,14 @@
 """The ``halo/kernels/grouped_mm.py`` autograd wrapper, with a CPU reference for the CUDA-only ``F.grouped_mm``.
 The reference enforces the kernel's matching-dtype and int32-offsets contracts, so a leak fails as on device."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.nn.functional
+from torch.utils.checkpoint import checkpoint
 
+from halo.kernels import grouped_mm as grouped_mm_module
 from halo.kernels.grouped_mm import grouped_mm
 
 
@@ -44,6 +48,24 @@ def test_int64_offsets_are_normalized_and_grads_keep_input_dtype():
     out.float().sum().backward()
     assert mat_a.grad is not None and mat_a.grad.dtype == torch.bfloat16
     assert mat_b.grad is not None and mat_b.grad.dtype == torch.bfloat16
+
+
+def test_reentrant_checkpoint_builds_the_custom_backward_only_on_replay():
+    mat_a, mat_b, _ = _inputs()
+    mat_b.requires_grad_(False)
+    offs = torch.tensor([0, 6])  # Expert zero is idle.
+    expected = _reference_grouped_mm(mat_a, mat_b, offs.int())
+    grad = torch.randn_like(expected)
+    (expected_dx,) = torch.autograd.grad(expected, mat_a, grad)
+
+    function = grouped_mm_module._GroupedMMFunction
+    with patch.object(function, "apply", wraps=function.apply) as apply:
+        out = checkpoint(lambda x: grouped_mm(x, mat_b, offs=offs), mat_a, use_reentrant=True)
+        apply.assert_not_called()
+        out.backward(grad)
+        apply.assert_called_once()
+    assert torch.equal(out, expected)
+    assert torch.equal(mat_a.grad, expected_dx)
 
 
 def _saved_during_forward(mat_a, mat_b, offs):
