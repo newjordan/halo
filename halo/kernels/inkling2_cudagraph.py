@@ -1,8 +1,7 @@
 """Static-shape CUDA Graph capture for Inkling-2-Mini uncheckpointed training steps.
 
-Default-on on Blackwell SM100 single-GPU runs (opt-out via ``HALO_INKLING2_CUDAGRAPH=0``): runs step 1 eagerly to warm
-kernels and preserve exact step-1 behavior, captures the full text backbone on step 2 via ``make_graphed_callables``,
-and evicts prior private pools cleanly whenever the batch shape changes."""
+Default-on on Hopper/Blackwell (SM90+) single-GPU runs (opt-out via ``HALO_INKLING2_CUDAGRAPH=0``): captures the full
+text backbone via ``make_graphed_callables`` and evicts prior private pools cleanly whenever the batch shape changes."""
 
 from __future__ import annotations
 
@@ -23,7 +22,7 @@ _DEFAULT_MAX_BACKBONE_GRAPH_TOKENS = 8192
 
 
 def cudagraph_enabled() -> bool:
-    """Whether Inkling 2 static-shape CUDA Graph capture is enabled (default on for SM100, opt-out via ``0``)."""
+    """Whether Inkling 2 static-shape CUDA Graph capture is enabled (default on for SM90+, opt-out via ``0``)."""
     return env_flag("HALO_INKLING2_CUDAGRAPH", True)
 
 

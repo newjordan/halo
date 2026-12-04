@@ -658,7 +658,7 @@ def _loop_text_model_forward(upstream):
                 if skip_calls or mlp_only_calls:
                     selective_state = _SelectiveGCState(skip_calls=skip_calls, mlp_only_gc_calls=mlp_only_calls)
 
-        # Full-backbone CUDA Graph capture on SM100 single-GPU uncheckpointed runs (eliminates ~11.5k Python launches).
+        # Full-backbone CUDA Graph capture on Hopper/Blackwell (SM90+) single-GPU uncheckpointed runs (eliminates ~11.5k launches).
         input_ids_arg = args[0] if args else kwargs.get("input_ids")
         inputs_embeds_arg = kwargs.get("inputs_embeds")
         use_embeds = inputs_embeds_arg is not None
@@ -671,7 +671,7 @@ def _loop_text_model_forward(upstream):
             and 0 < num_tokens <= _DEFAULT_MAX_BACKBONE_GRAPH_TOKENS
             and isinstance(graph_input, torch.Tensor)
             and graph_input.is_cuda
-            and torch.cuda.get_device_capability(graph_input.device)[0] >= 10
+            and torch.cuda.get_device_capability(graph_input.device)[0] >= 9
             and not has_attn_mask
             and not has_pos_ids
             and kwargs.get("cache") is None

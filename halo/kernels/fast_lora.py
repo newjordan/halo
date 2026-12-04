@@ -55,32 +55,30 @@ class _FastFrozenBaseLoRAFunction(torch.autograd.Function):
         if scaling != 0.0:
             out.addmm_(h, b_t.t(), beta=1.0, alpha=scaling)
         if ctx is not None:
-            ctx.save_for_backward(x_2d, h, base_w, lora_a_w, lora_b_w)
+            ctx.save_for_backward(x_2d, h, base_w, a_t, b_t)
             ctx.orig_shape = orig_shape
             ctx.scaling = scaling
+            ctx.lora_a_dtype = lora_a_w.dtype
+            ctx.lora_b_dtype = lora_b_w.dtype
         return out.view(*orig_shape[:-1], base_w.shape[0])
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        x_2d, h, base_w, lora_a_w, lora_b_w = ctx.saved_tensors
+        x_2d, h, base_w, a_t, b_t = ctx.saved_tensors
         dout_2d = grad_out.reshape(-1, grad_out.shape[-1])
-        dtype = dout_2d.dtype
         scaling = ctx.scaling
 
         need_dx = ctx.needs_input_grad[0]
         need_da = ctx.needs_input_grad[3]
         need_db = ctx.needs_input_grad[4]
 
-        a_t = lora_a_w if lora_a_w.dtype == dtype else lora_a_w.to(dtype)
-        b_t = lora_b_w if lora_b_w.dtype == dtype else lora_b_w.to(dtype)
-
         d_lora_b = None
         if need_db:
             db = torch.mm(dout_2d.t(), h)
             if scaling != 1.0:
                 db.mul_(scaling)
-            d_lora_b = db if db.dtype == lora_b_w.dtype else db.to(lora_b_w.dtype)
+            d_lora_b = db if db.dtype == ctx.lora_b_dtype else db.to(ctx.lora_b_dtype)
 
         d_h = None
         if need_dx or need_da:
@@ -92,7 +90,7 @@ class _FastFrozenBaseLoRAFunction(torch.autograd.Function):
         if need_da:
             assert d_h is not None
             da = torch.mm(d_h.t(), x_2d)
-            d_lora_a = da if da.dtype == lora_a_w.dtype else da.to(lora_a_w.dtype)
+            d_lora_a = da if da.dtype == ctx.lora_a_dtype else da.to(ctx.lora_a_dtype)
 
         dx = None
         if need_dx:

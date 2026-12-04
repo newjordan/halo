@@ -125,8 +125,22 @@ def test_message_gate_rms_norm_cast_cuda_fwd_bwd_parity_noncontiguous():
 
     assert y.dtype == torch.bfloat16
     assert (y.float() - y_ref.float()).abs().max().item() <= 3e-2
-    assert (h.grad - h_ref.grad).abs().max().item() <= 5e-3
-    assert (msgs.grad[:, :, 1, :] - msgs_ref.grad[:, :, 1, :]).abs().max().item() <= 5e-3
+    # Single packed ``dfg_dmg @ [fg_w; mg_w]`` GEMM accumulates both gates in fp32 before one bf16 round (avoiding
+    # two separate bf16 rounds in the unpacked reference), so max diff is bounded by ~1 bf16 ULP with tiny rel L2.
+    assert (h.grad - h_ref.grad).abs().max().item() <= 1e-2
+    assert (h.grad - h_ref.grad).norm().item() / h_ref.grad.norm().item() <= 3e-3
+    assert (msgs.grad[:, :, 1, :] - msgs_ref.grad[:, :, 1, :]).abs().max().item() <= 1e-2
+    assert (msgs.grad[:, :, 1, :] - msgs_ref.grad[:, :, 1, :]).norm().item() / msgs_ref.grad[
+        :, :, 1, :
+    ].norm().item() <= 4e-3
+
+    # Verify packed [fg_w; mg_w] weight cache invalidates cleanly when weights mutate in-place.
+    with torch.no_grad():
+        fg_w.add_(0.25)
+        y_mut = fused_rank64_message_gate_rms_norm_cast(
+            h.detach(), m.detach(), 1e-6, down_w, down_b, fg_w, fg_b, mg_w, mg_b, norm_w, 1e-6, torch.bfloat16
+        )
+    assert not torch.equal(y_mut, y_nograd)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -261,8 +275,7 @@ def test_wave2_triton_kernels_compile_for_sm100():
             signature={
                 "hidden_ptr": "*fp32",
                 "message_ptr": "*fp32",
-                "forget_ptr": "*bf16",
-                "gain_ptr": "*bf16",
+                "fg_mg_ptr": "*bf16",
                 "norm_w_ptr": "*bf16",
                 "out_ptr": "*bf16",
                 "rstd_ptr": "*fp32",
@@ -278,15 +291,13 @@ def test_wave2_triton_kernels_compile_for_sm100():
             signature={
                 "hidden_ptr": "*fp32",
                 "message_ptr": "*fp32",
-                "forget_ptr": "*bf16",
-                "gain_ptr": "*bf16",
+                "fg_mg_ptr": "*bf16",
                 "norm_w_ptr": "*bf16",
                 "rstd_ptr": "*fp32",
                 "grad_ptr": "*bf16",
                 "dh_ptr": "*fp32",
                 "dm_ptr": "*fp32",
-                "dfg_ptr": "*bf16",
-                "dmg_ptr": "*bf16",
+                "dfg_dmg_ptr": "*bf16",
                 "hidden_stride": "i32",
                 "message_stride": "i32",
                 "width": "i32",

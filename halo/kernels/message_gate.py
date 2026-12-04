@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import weakref
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -14,6 +16,82 @@ from halo.kernels.gradient_mode import run_kernel_function
 
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _BLEND_BLOCK = 1024
+_MAX_PACKED_UP_CACHE = 256
+# Cache of packed [fg_w; mg_w] and [fg_b; mg_b] in up_dtype keyed by (id(fg_w), id(mg_w), up_dtype, device).
+# Eliminates 768 redundant fp32->bf16 weight/bias casts + 288 GEMM launches + 96 add kernels per Inkling-2-Mini step.
+_packed_up_cache: dict[
+    tuple[int, int, torch.dtype, torch.device],
+    tuple[
+        weakref.ref[torch.Tensor],
+        weakref.ref[torch.Tensor],
+        weakref.ref[torch.Tensor] | None,
+        weakref.ref[torch.Tensor] | None,
+        tuple[int, int, int, int],
+        torch.Tensor,
+        torch.Tensor | None,
+    ],
+] = {}
+
+
+def _get_packed_up_proj(
+    fg_weight: torch.Tensor,
+    fg_bias: torch.Tensor | None,
+    mg_weight: torch.Tensor,
+    mg_bias: torch.Tensor | None,
+    up_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return version-checked packed ``[2*H, r]`` weight and optional ``[2*H]`` bias in ``up_dtype``."""
+    key = (id(fg_weight), id(mg_weight), up_dtype, fg_weight.device)
+    versions = (
+        fg_weight._version,
+        mg_weight._version,
+        fg_bias._version if fg_bias is not None else -1,
+        mg_bias._version if mg_bias is not None else -1,
+    )
+    entry = _packed_up_cache.get(key)
+    if entry is not None:
+        r_fw, r_mw, r_fb, r_mb, cached_ver, packed_w, packed_b = entry
+        if (
+            r_fw() is fg_weight
+            and r_mw() is mg_weight
+            and (r_fb is None if fg_bias is None else r_fb() is fg_bias)
+            and (r_mb is None if mg_bias is None else r_mb() is mg_bias)
+            and cached_ver == versions
+        ):
+            return packed_w, packed_b
+
+    fg_w_u = fg_weight if fg_weight.dtype == up_dtype else fg_weight.to(up_dtype)
+    mg_w_u = mg_weight if mg_weight.dtype == up_dtype else mg_weight.to(up_dtype)
+    packed_w = torch.cat((fg_w_u, mg_w_u), dim=0).contiguous()
+    if fg_bias is None and mg_bias is None:
+        packed_b = None
+    else:
+        width = fg_weight.shape[0]
+        fg_b_u = (
+            torch.zeros(width, device=fg_weight.device, dtype=up_dtype)
+            if fg_bias is None
+            else (fg_bias if fg_bias.dtype == up_dtype else fg_bias.to(up_dtype))
+        )
+        mg_b_u = (
+            torch.zeros(width, device=mg_weight.device, dtype=up_dtype)
+            if mg_bias is None
+            else (mg_bias if mg_bias.dtype == up_dtype else mg_bias.to(up_dtype))
+        )
+        packed_b = torch.cat((fg_b_u, mg_b_u), dim=0).contiguous()
+
+    if not torch.cuda.is_current_stream_capturing():
+        if len(_packed_up_cache) >= _MAX_PACKED_UP_CACHE:
+            _packed_up_cache.clear()
+        _packed_up_cache[key] = (
+            weakref.ref(fg_weight),
+            weakref.ref(mg_weight),
+            weakref.ref(fg_bias) if fg_bias is not None else None,
+            weakref.ref(mg_bias) if mg_bias is not None else None,
+            versions,
+            packed_w,
+            packed_b,
+        )
+    return packed_w, packed_b
 
 
 def _row_stride(tensor: torch.Tensor) -> int:
@@ -390,8 +468,7 @@ def fused_rank64_message_gate(
 def _blend_rms_cast_forward(
     hidden_ptr,
     message_ptr,
-    forget_ptr,
-    gain_ptr,
+    fg_mg_ptr,
     norm_w_ptr,
     out_ptr,
     rstd_ptr,
@@ -405,10 +482,11 @@ def _blend_rms_cast_forward(
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     mask = cols < width
+    fg_mg_base = row * (2 * width)
     h = tl.load(hidden_ptr + row * hidden_stride + cols, mask=mask, other=0.0).to(tl.float32)
     m = tl.load(message_ptr + row * message_stride + cols, mask=mask, other=0.0).to(tl.float32)
-    fg = tl.load(forget_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
-    mg = tl.load(gain_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+    fg = tl.load(fg_mg_ptr + fg_mg_base + cols, mask=mask, other=0.0).to(tl.float32)
+    mg = tl.load(fg_mg_ptr + fg_mg_base + width + cols, mask=mask, other=0.0).to(tl.float32)
     nw = tl.load(norm_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     ft = tl.extra.cuda.libdevice.tanh(fg)
     mt = tl.extra.cuda.libdevice.tanh(mg)
@@ -423,15 +501,13 @@ def _blend_rms_cast_forward(
 def _blend_rms_cast_backward(
     hidden_ptr,
     message_ptr,
-    forget_ptr,
-    gain_ptr,
+    fg_mg_ptr,
     norm_w_ptr,
     rstd_ptr,
     grad_ptr,
     dh_ptr,
     dm_ptr,
-    dfg_ptr,
-    dmg_ptr,
+    dfg_dmg_ptr,
     hidden_stride,
     message_stride,
     width,
@@ -440,10 +516,11 @@ def _blend_rms_cast_backward(
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     mask = cols < width
+    fg_mg_base = row * (2 * width)
     h = tl.load(hidden_ptr + row * hidden_stride + cols, mask=mask, other=0.0).to(tl.float32)
     m = tl.load(message_ptr + row * message_stride + cols, mask=mask, other=0.0).to(tl.float32)
-    fg = tl.load(forget_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
-    mg = tl.load(gain_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+    fg = tl.load(fg_mg_ptr + fg_mg_base + cols, mask=mask, other=0.0).to(tl.float32)
+    mg = tl.load(fg_mg_ptr + fg_mg_base + width + cols, mask=mask, other=0.0).to(tl.float32)
     nw = tl.load(norm_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     dy = tl.load(grad_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
     rstd = tl.load(rstd_ptr + row)
@@ -458,8 +535,8 @@ def _blend_rms_cast_backward(
 
     tl.store(dh_ptr + row * width + cols, dz * one_m_ft, mask=mask)
     tl.store(dm_ptr + row * width + cols, dz * mt, mask=mask)
-    tl.store(dfg_ptr + row * width + cols, -dz * h * (1.0 - ft * ft), mask=mask)
-    tl.store(dmg_ptr + row * width + cols, dz * m * (1.0 - mt * mt), mask=mask)
+    tl.store(dfg_dmg_ptr + fg_mg_base + cols, -dz * h * (1.0 - ft * ft), mask=mask)
+    tl.store(dfg_dmg_ptr + fg_mg_base + width + cols, dz * m * (1.0 - mt * mt), mask=mask)
 
 
 class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
@@ -506,12 +583,8 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
         del gate_input
         up_dtype = down_dtype if down_dtype in (torch.bfloat16, torch.float16) else fg_weight.dtype
         gh_up = gate_hidden if gate_hidden.dtype == up_dtype else gate_hidden.to(up_dtype)
-        fg_w_u = fg_weight if fg_weight.dtype == up_dtype else fg_weight.to(up_dtype)
-        mg_w_u = mg_weight if mg_weight.dtype == up_dtype else mg_weight.to(up_dtype)
-        fg_b_u = None if fg_bias is None else (fg_bias if fg_bias.dtype == up_dtype else fg_bias.to(up_dtype))
-        mg_b_u = None if mg_bias is None else (mg_bias if mg_bias.dtype == up_dtype else mg_bias.to(up_dtype))
-        fg_logits = F.linear(gh_up, fg_w_u, fg_b_u)
-        mg_logits = F.linear(gh_up, mg_w_u, mg_b_u)
+        packed_w, packed_b = _get_packed_up_proj(fg_weight, fg_bias, mg_weight, mg_bias, up_dtype)
+        fg_mg_logits = F.linear(gh_up, packed_w, packed_b)
 
         nw_c = norm_weight.contiguous()
         out = torch.empty(hidden.shape, device=hidden.device, dtype=out_dtype, memory_format=torch.contiguous_format)
@@ -520,8 +593,7 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
         _blend_rms_cast_forward[(rows,)](
             hidden,
             message,
-            fg_logits,
-            mg_logits,
+            fg_mg_logits,
             nw_c,
             out,
             rstd,
@@ -534,7 +606,7 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
             enable_fp_fusion=False,
             num_warps=8 if block >= 2048 else 4,
         )
-        del fg_logits, mg_logits
+        del fg_mg_logits
         if ctx is not None:
             ctx.save_for_backward(
                 hidden,
@@ -575,29 +647,22 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
         rows = inv_h.numel()
         block = triton.next_power_of_2(width)
         up_dtype = ctx.up_dtype
-        fg_w_u = fg_weight if fg_weight.dtype == up_dtype else fg_weight.to(up_dtype)
-        mg_w_u = mg_weight if mg_weight.dtype == up_dtype else mg_weight.to(up_dtype)
-        fg_b_u = None if fg_bias is None else (fg_bias if fg_bias.dtype == up_dtype else fg_bias.to(up_dtype))
-        mg_b_u = None if mg_bias is None else (mg_bias if mg_bias.dtype == up_dtype else mg_bias.to(up_dtype))
-        fg_logits = F.linear(gh_up, fg_w_u, fg_b_u)
-        mg_logits = F.linear(gh_up, mg_w_u, mg_b_u)
+        packed_w, packed_b = _get_packed_up_proj(fg_weight, fg_bias, mg_weight, mg_bias, up_dtype)
+        fg_mg_logits = F.linear(gh_up, packed_w, packed_b)
 
         dh = torch.empty_like(hidden, memory_format=torch.contiguous_format)
         dm = torch.empty_like(message, memory_format=torch.contiguous_format)
-        dfg = torch.empty_like(fg_logits, memory_format=torch.contiguous_format)
-        dmg = torch.empty_like(mg_logits, memory_format=torch.contiguous_format)
+        dfg_dmg = torch.empty_like(fg_mg_logits, memory_format=torch.contiguous_format)
         _blend_rms_cast_backward[(rows,)](
             hidden,
             message,
-            fg_logits,
-            mg_logits,
+            fg_mg_logits,
             nw_c,
             rstd,
             grad.contiguous(),
             dh,
             dm,
-            dfg,
-            dmg,
+            dfg_dmg,
             _row_stride(hidden),
             _row_stride(message),
             width,
@@ -605,10 +670,10 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
             enable_fp_fusion=False,
             num_warps=8 if block >= 2048 else 4,
         )
-        del fg_logits, mg_logits
+        del fg_mg_logits
 
-        d_gate_hidden = (dfg @ fg_w_u) + (dmg @ mg_w_u)
-        del dfg, dmg, fg_w_u, mg_w_u
+        d_gate_hidden = dfg_dmg @ packed_w
+        del dfg_dmg
         d_gate_input = d_gate_hidden.to(ctx.down_dtype) @ down_weight
         del d_gate_hidden
 
