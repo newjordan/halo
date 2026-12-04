@@ -386,6 +386,284 @@ def fused_rank64_message_gate(
     )
 
 
+@triton.jit
+def _blend_rms_cast_forward(
+    hidden_ptr,
+    message_ptr,
+    forget_ptr,
+    gain_ptr,
+    norm_w_ptr,
+    out_ptr,
+    rstd_ptr,
+    hidden_stride,
+    message_stride,
+    width,
+    norm_eps,
+    BLOCK: tl.constexpr,
+    SAVE_RSTD: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < width
+    h = tl.load(hidden_ptr + row * hidden_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    m = tl.load(message_ptr + row * message_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    fg = tl.load(forget_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+    mg = tl.load(gain_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+    nw = tl.load(norm_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    ft = tl.extra.cuda.libdevice.tanh(fg)
+    mt = tl.extra.cuda.libdevice.tanh(mg)
+    z = (1.0 - ft) * h + mt * m
+    rstd = tl.rsqrt(tl.sum(z * z, axis=0) / width + norm_eps)
+    if SAVE_RSTD:
+        tl.store(rstd_ptr + row, rstd)
+    tl.store(out_ptr + row * width + cols, (z * rstd * nw).to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _blend_rms_cast_backward(
+    hidden_ptr,
+    message_ptr,
+    forget_ptr,
+    gain_ptr,
+    norm_w_ptr,
+    rstd_ptr,
+    grad_ptr,
+    dh_ptr,
+    dm_ptr,
+    dfg_ptr,
+    dmg_ptr,
+    hidden_stride,
+    message_stride,
+    width,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < width
+    h = tl.load(hidden_ptr + row * hidden_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    m = tl.load(message_ptr + row * message_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    fg = tl.load(forget_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+    mg = tl.load(gain_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+    nw = tl.load(norm_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    dy = tl.load(grad_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.load(rstd_ptr + row)
+
+    ft = tl.extra.cuda.libdevice.tanh(fg)
+    mt = tl.extra.cuda.libdevice.tanh(mg)
+    one_m_ft = 1.0 - ft
+    z = one_m_ft * h + mt * m
+    dyw = dy * nw
+    c = tl.sum(dyw * z, axis=0) * (rstd * rstd / width)
+    dz = (dyw - z * c) * rstd
+
+    tl.store(dh_ptr + row * width + cols, dz * one_m_ft, mask=mask)
+    tl.store(dm_ptr + row * width + cols, dz * mt, mask=mask)
+    tl.store(dfg_ptr + row * width + cols, -dz * h * (1.0 - ft * ft), mask=mask)
+    tl.store(dmg_ptr + row * width + cols, dz * m * (1.0 - mt * mt), mask=mask)
+
+
+class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
+    """Fused message gate + Gemma-mode RMSNorm + output cast (eliminates fp32 post-gate activation buffer)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        message: torch.Tensor,
+        eps: float,
+        down_weight: torch.Tensor,
+        down_bias: torch.Tensor | None,
+        fg_weight: torch.Tensor,
+        fg_bias: torch.Tensor | None,
+        mg_weight: torch.Tensor,
+        mg_bias: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        width = hidden.shape[-1]
+        rows = hidden.numel() // width
+        down_dtype = down_weight.dtype
+        gate_input = torch.empty((*hidden.shape[:-1], 2 * width), device=hidden.device, dtype=down_dtype)
+        inv_h = inv_m = None
+        if ctx is not None:
+            inv_h = torch.empty(rows, device=hidden.device, dtype=torch.float32)
+            inv_m = torch.empty_like(inv_h)
+        block = triton.next_power_of_2(width)
+        _dual_rms_forward[(rows,)](
+            hidden,
+            message,
+            gate_input,
+            inv_h,
+            inv_m,
+            _row_stride(hidden),
+            _row_stride(message),
+            width,
+            eps,
+            block,
+        )
+        gate_hidden = F.linear(gate_input, down_weight, down_bias)
+        del gate_input
+        up_dtype = down_dtype if down_dtype in (torch.bfloat16, torch.float16) else fg_weight.dtype
+        gh_up = gate_hidden if gate_hidden.dtype == up_dtype else gate_hidden.to(up_dtype)
+        fg_w_u = fg_weight if fg_weight.dtype == up_dtype else fg_weight.to(up_dtype)
+        mg_w_u = mg_weight if mg_weight.dtype == up_dtype else mg_weight.to(up_dtype)
+        fg_b_u = None if fg_bias is None else (fg_bias if fg_bias.dtype == up_dtype else fg_bias.to(up_dtype))
+        mg_b_u = None if mg_bias is None else (mg_bias if mg_bias.dtype == up_dtype else mg_bias.to(up_dtype))
+        fg_logits = F.linear(gh_up, fg_w_u, fg_b_u)
+        mg_logits = F.linear(gh_up, mg_w_u, mg_b_u)
+
+        nw_c = norm_weight.contiguous()
+        out = torch.empty(hidden.shape, device=hidden.device, dtype=out_dtype, memory_format=torch.contiguous_format)
+        save_rstd = ctx is not None
+        rstd = torch.empty(rows, device=hidden.device, dtype=torch.float32) if save_rstd else out
+        _blend_rms_cast_forward[(rows,)](
+            hidden,
+            message,
+            fg_logits,
+            mg_logits,
+            nw_c,
+            out,
+            rstd,
+            _row_stride(hidden),
+            _row_stride(message),
+            width,
+            norm_eps,
+            block,
+            SAVE_RSTD=save_rstd,
+            enable_fp_fusion=False,
+            num_warps=8 if block >= 2048 else 4,
+        )
+        del fg_logits, mg_logits
+        if ctx is not None:
+            ctx.save_for_backward(
+                hidden,
+                message,
+                inv_h,
+                inv_m,
+                rstd,
+                gh_up,
+                down_weight,
+                fg_weight,
+                fg_bias,
+                mg_weight,
+                mg_bias,
+                nw_c,
+            )
+            ctx.down_dtype = down_dtype
+            ctx.up_dtype = up_dtype
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad: torch.Tensor):
+        (
+            hidden,
+            message,
+            inv_h,
+            inv_m,
+            rstd,
+            gh_up,
+            down_weight,
+            fg_weight,
+            fg_bias,
+            mg_weight,
+            mg_bias,
+            nw_c,
+        ) = ctx.saved_tensors
+        width = hidden.shape[-1]
+        rows = inv_h.numel()
+        block = triton.next_power_of_2(width)
+        up_dtype = ctx.up_dtype
+        fg_w_u = fg_weight if fg_weight.dtype == up_dtype else fg_weight.to(up_dtype)
+        mg_w_u = mg_weight if mg_weight.dtype == up_dtype else mg_weight.to(up_dtype)
+        fg_b_u = None if fg_bias is None else (fg_bias if fg_bias.dtype == up_dtype else fg_bias.to(up_dtype))
+        mg_b_u = None if mg_bias is None else (mg_bias if mg_bias.dtype == up_dtype else mg_bias.to(up_dtype))
+        fg_logits = F.linear(gh_up, fg_w_u, fg_b_u)
+        mg_logits = F.linear(gh_up, mg_w_u, mg_b_u)
+
+        dh = torch.empty_like(hidden, memory_format=torch.contiguous_format)
+        dm = torch.empty_like(message, memory_format=torch.contiguous_format)
+        dfg = torch.empty_like(fg_logits, memory_format=torch.contiguous_format)
+        dmg = torch.empty_like(mg_logits, memory_format=torch.contiguous_format)
+        _blend_rms_cast_backward[(rows,)](
+            hidden,
+            message,
+            fg_logits,
+            mg_logits,
+            nw_c,
+            rstd,
+            grad.contiguous(),
+            dh,
+            dm,
+            dfg,
+            dmg,
+            _row_stride(hidden),
+            _row_stride(message),
+            width,
+            block,
+            enable_fp_fusion=False,
+            num_warps=8 if block >= 2048 else 4,
+        )
+        del fg_logits, mg_logits
+
+        d_gate_hidden = (dfg @ fg_w_u) + (dmg @ mg_w_u)
+        del dfg, dmg, fg_w_u, mg_w_u
+        d_gate_input = d_gate_hidden.to(ctx.down_dtype) @ down_weight
+        del d_gate_hidden
+
+        _dual_rms_backward[(rows,)](
+            hidden,
+            message,
+            d_gate_input.contiguous(),
+            dh,
+            dm,
+            inv_h,
+            inv_m,
+            _row_stride(hidden),
+            _row_stride(message),
+            width,
+            block,
+            True,
+            enable_fp_fusion=False,
+        )
+        del d_gate_input
+        return dh, dm, None, None, None, None, None, None, None, None, None, None
+
+
+def fused_rank64_message_gate_rms_norm_cast(
+    hidden: torch.Tensor,
+    message: torch.Tensor,
+    eps: float | None,
+    down_weight: torch.Tensor,
+    down_bias: torch.Tensor | None,
+    fg_weight: torch.Tensor,
+    fg_bias: torch.Tensor | None,
+    mg_weight: torch.Tensor,
+    mg_bias: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Memory-frugal fused message gate + RMSNorm + cast for frozen gate/norm weights."""
+    resolved_eps = torch.finfo(torch.float32).eps if eps is None else eps
+    return run_kernel_function(
+        _FusedRank64MessageGateRmsNormCast,
+        hidden,
+        message,
+        resolved_eps,
+        down_weight,
+        down_bias,
+        fg_weight,
+        fg_bias,
+        mg_weight,
+        mg_bias,
+        norm_weight,
+        float(norm_eps),
+        out_dtype,
+    )
+
+
 def fused_dual_rms_norm_cat(
     hidden: torch.Tensor, message: torch.Tensor, eps: float | None, out_dtype: torch.dtype
 ) -> torch.Tensor:
@@ -431,3 +709,12 @@ def warm_message_gate_kernels(
                         torch.zeros(2, width, device=device, dtype=logits_dtype, requires_grad=True) for _ in range(2)
                     )
                     fused_tanh_message_blend(hidden, message, fg, mg).sum().backward()
+                down_w = torch.zeros(64, 2 * width, device=device, dtype=weight_dtype)
+                fg_w = torch.zeros(width, 64, device=device, dtype=weight_dtype)
+                mg_w = torch.zeros(width, 64, device=device, dtype=weight_dtype)
+                for norm_dtype in dict.fromkeys((dtype, torch.float32)):
+                    norm_w = torch.ones(width, device=device, dtype=norm_dtype)
+                    out_n = fused_rank64_message_gate_rms_norm_cast(
+                        hidden, message, eps, down_w, None, fg_w, None, mg_w, None, norm_w, 1e-6, dtype
+                    )
+                    torch.autograd.grad(out_n.sum(), (hidden, message))

@@ -85,32 +85,54 @@ def test_static_short_conv_isolates_packed_documents():
 
 def test_static_short_conv_triton_kernels_compile_for_sm100():
     target = GPUTarget("cuda", 100, 32)
-    fwd = ASTSource(
+    fwd_sig = {
+        "x_ptr": "*bf16",
+        "weight_ptr": "*bf16",
+        "bias_ptr": "*bf16",
+        "restarts_ptr": "*u8",
+        "mask_ptr": "*u8",
+        "add_residual_ptr": "*bf16",
+        "out_ptr": "*fp32",
+        "batch_size": "i32",
+        "seq_len": "i32",
+        "hidden": "i32",
+        "kernel_size": "i32",
+        "restart_stride_b": "i32",
+        "output_scale": "fp32",
+    }
+    fwd_plain = ASTSource(
         fn=_static_conv_fwd_kernel,
-        signature={
-            "x_ptr": "*bf16",
-            "weight_ptr": "*bf16",
-            "bias_ptr": "*bf16",
-            "restarts_ptr": "*u8",
-            "mask_ptr": "*u8",
-            "out_ptr": "*bf16",
-            "batch_size": "i32",
-            "seq_len": "i32",
-            "hidden": "i32",
-            "kernel_size": "i32",
-            "restart_stride_b": "i32",
-            "output_scale": "fp32",
+        signature={**fwd_sig, "out_ptr": "*bf16"},
+        constexprs={
+            "HAS_BIAS": False,
+            "HAS_RESTARTS": True,
+            "HAS_MASK": False,
+            "HAS_ADD_RESIDUAL": False,
+            "BLOCK_S": 64,
+            "BLOCK_C": 64,
         },
-        constexprs={"HAS_BIAS": False, "HAS_RESTARTS": True, "HAS_MASK": False, "BLOCK_S": 64, "BLOCK_C": 64},
+    )
+    fwd_res = ASTSource(
+        fn=_static_conv_fwd_kernel,
+        signature=fwd_sig,
+        constexprs={
+            "HAS_BIAS": False,
+            "HAS_RESTARTS": False,
+            "HAS_MASK": False,
+            "HAS_ADD_RESIDUAL": True,
+            "BLOCK_S": 64,
+            "BLOCK_C": 64,
+        },
     )
     bwd_dx = ASTSource(
         fn=_static_conv_bwd_dx_kernel,
         signature={
-            "grad_out_ptr": "*bf16",
+            "grad_out_ptr": "*fp32",
             "weight_ptr": "*bf16",
             "restarts_ptr": "*u8",
             "mask_ptr": "*u8",
             "dx_ptr": "*bf16",
+            "d_add_residual_ptr": "*bf16",
             "batch_size": "i32",
             "seq_len": "i32",
             "hidden": "i32",
@@ -118,7 +140,13 @@ def test_static_short_conv_triton_kernels_compile_for_sm100():
             "restart_stride_b": "i32",
             "output_scale": "fp32",
         },
-        constexprs={"HAS_RESTARTS": True, "HAS_MASK": False, "BLOCK_S": 64, "BLOCK_C": 64},
+        constexprs={
+            "HAS_RESTARTS": True,
+            "HAS_MASK": False,
+            "WRITE_D_ADD_RESIDUAL": True,
+            "BLOCK_S": 64,
+            "BLOCK_C": 64,
+        },
     )
     bwd_dw = ASTSource(
         fn=_static_conv_bwd_dw_partial_kernel,
@@ -138,7 +166,7 @@ def test_static_short_conv_triton_kernels_compile_for_sm100():
         },
         constexprs={"COMPUTE_BIAS": False, "HAS_RESTARTS": True, "HAS_MASK": False, "BLOCK_S": 64, "BLOCK_C": 64},
     )
-    for src in (fwd, bwd_dx, bwd_dw):
+    for src in (fwd_plain, fwd_res, bwd_dx, bwd_dw):
         compiled = triton_compile(src, target=target)
         assert compiled.asm.get("cubin")
 

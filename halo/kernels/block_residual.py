@@ -21,6 +21,8 @@ _BWD_DX_BLOCK_H = 128
 _Q1_BLOCK_H = 1024
 # Minimum query padding so Q in {1, 2, 3, 4} (Inkling 2 Small & Mini) shares one compiled binary.
 _MIN_Q_PAD = 4
+# Block-count padding for race-free in-register softmax/reduction (Inkling 2 has <= 13 blocks -> one M_PAD=16 binary).
+_MIN_M_PAD = 16
 # Upper bound on token reduction groups for deterministic ``d_queries`` accumulation.
 _MAX_DQ_GROUPS = 256
 _MIN_TOKENS_PER_GROUP = 64
@@ -32,6 +34,10 @@ def _resolve_eps(eps: float | None) -> float:
 
 def _q_pad(num_queries: int) -> int:
     return max(_MIN_Q_PAD, triton.next_power_of_2(num_queries))
+
+
+def _m_pad(n_total: int) -> int:
+    return max(_MIN_M_PAD, triton.next_power_of_2(n_total))
 
 
 def _validate_inputs(
@@ -87,15 +93,19 @@ def _block_residual_fwd_kernel(
     eps,
     scale,
     Q_PAD: tl.constexpr,
+    M_PAD: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     n_total = n_blocks + 1
     q_idx = tl.arange(0, Q_PAD)
     q_mask = q_idx < num_queries
-    max_score = tl.full((Q_PAD,), float("-inf"), dtype=tl.float32)
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+    scores_mat = tl.full((M_PAD, Q_PAD), float("-inf"), dtype=tl.float32)
+    inv_rms_vec = tl.zeros((M_PAD,), dtype=tl.float32)
 
-    # Pass 1a: finished blocks.
+    # Pass 1a: finished blocks (accumulated purely in registers -> zero inter-warp global RAW hazard).
     for m in range(0, n_blocks):
         block_base = t * block_row_stride + m * block_stride
         sum_sq = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -113,9 +123,9 @@ def _block_residual_fwd_kernel(
             raw_dot += q_tile * x[None, :]
         inv_rms = tl.rsqrt(tl.sum(sum_sq, axis=0) / hidden + eps)
         score = tl.sum(raw_dot, axis=1) * (inv_rms * scale)
-        tl.store(inv_rms_ptr + t * n_total + m, inv_rms)
-        tl.store(weights_ptr + (t * n_total + m) * num_queries + q_idx, score, mask=q_mask)
-        max_score = tl.maximum(max_score, score)
+        is_m = m_idx == m
+        inv_rms_vec = tl.where(is_m, inv_rms, inv_rms_vec)
+        scores_mat = tl.where(is_m[:, None], score[None, :], scores_mat)
 
     # Pass 1b: partial block (index m = n_blocks).
     partial_base = t * hidden
@@ -134,41 +144,39 @@ def _block_residual_fwd_kernel(
         raw_dot += q_tile * x[None, :]
     inv_rms = tl.rsqrt(tl.sum(sum_sq, axis=0) / hidden + eps)
     score = tl.sum(raw_dot, axis=1) * (inv_rms * scale)
-    tl.store(inv_rms_ptr + t * n_total + n_blocks, inv_rms)
-    tl.store(weights_ptr + (t * n_total + n_blocks) * num_queries + q_idx, score, mask=q_mask)
-    max_score = tl.maximum(max_score, score)
+    is_last = m_idx == n_blocks
+    inv_rms_vec = tl.where(is_last, inv_rms, inv_rms_vec)
+    scores_mat = tl.where(is_last[:, None], score[None, :], scores_mat)
 
-    # Softmax over the M = n_blocks + 1 blocks per query, written in place to ``weights_ptr``.
-    sum_exp = tl.zeros((Q_PAD,), dtype=tl.float32)
-    for m in range(0, n_total):
-        w_off = (t * n_total + m) * num_queries + q_idx
-        s_m = tl.load(weights_ptr + w_off, mask=q_mask, other=0.0)
-        e_m = tl.exp(s_m - max_score)
-        sum_exp += e_m
-        tl.store(weights_ptr + w_off, e_m, mask=q_mask)
-    inv_sum_exp = 1.0 / sum_exp
-    for m in range(0, n_total):
-        w_off = (t * n_total + m) * num_queries + q_idx
-        e_m = tl.load(weights_ptr + w_off, mask=q_mask, other=0.0)
-        tl.store(weights_ptr + w_off, e_m * inv_sum_exp, mask=q_mask)
+    # Pure in-register softmax over M = n_blocks + 1 blocks per query; store final outputs ONCE for backward.
+    max_score = tl.max(scores_mat, axis=0)
+    exp_scores = tl.where(m_mask[:, None] & q_mask[None, :], tl.exp(scores_mat - max_score[None, :]), 0.0)
+    denom = tl.where(q_mask, tl.sum(exp_scores, axis=0), 1.0)
+    w_mat = exp_scores / denom[None, :]
+    wr_mat = w_mat * inv_rms_vec[:, None]
 
-    # Pass 2: weighted accumulation directly to fp32 ``out[t, q, h]``.
+    tl.store(inv_rms_ptr + t * n_total + m_idx, inv_rms_vec, mask=m_mask)
+    tl.store(
+        weights_ptr + (t * n_total + m_idx[:, None]) * num_queries + q_idx[None, :],
+        w_mat,
+        mask=m_mask[:, None] & q_mask[None, :],
+    )
+
+    # Pass 2: weighted accumulation directly to fp32 ``out[t, q, h]`` reading ``wr_mat`` from registers.
     out_base = t * num_queries * hidden
     for start in range(0, hidden, BLOCK_H):
         cols = start + tl.arange(0, BLOCK_H)
         col_mask = cols < hidden
         acc = tl.zeros((Q_PAD, BLOCK_H), dtype=tl.float32)
         for m in range(0, n_blocks):
-            w = tl.load(weights_ptr + (t * n_total + m) * num_queries + q_idx, mask=q_mask, other=0.0)
-            r = tl.load(inv_rms_ptr + t * n_total + m)
+            wr = tl.sum(tl.where((m_idx == m)[:, None], wr_mat, 0.0), axis=0)
             x = tl.load(
                 block_states_ptr + t * block_row_stride + m * block_stride + cols, mask=col_mask, other=0.0
             ).to(tl.float32)
-            acc += (w * r)[:, None] * x[None, :]
-        w = tl.load(weights_ptr + (t * n_total + n_blocks) * num_queries + q_idx, mask=q_mask, other=0.0)
-        r = tl.load(inv_rms_ptr + t * n_total + n_blocks)
+            acc += wr[:, None] * x[None, :]
+        wr = tl.sum(tl.where((m_idx == n_blocks)[:, None], wr_mat, 0.0), axis=0)
         x = tl.load(partial_ptr + partial_base + cols, mask=col_mask, other=0.0).to(tl.float32)
-        acc += (w * r)[:, None] * x[None, :]
+        acc += wr[:, None] * x[None, :]
         tl.store(
             out_ptr + out_base + q_idx[:, None].to(tl.int64) * hidden + cols[None, :],
             acc,
@@ -185,7 +193,6 @@ def _block_residual_bwd_prep_kernel(
     weights_ptr,
     inv_rms_ptr,
     u_ptr,
-    scores_ptr,
     alpha_ptr,
     n_tokens,
     n_blocks,
@@ -195,16 +202,26 @@ def _block_residual_bwd_prep_kernel(
     block_stride,
     scale,
     Q_PAD: tl.constexpr,
+    M_PAD: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     # Computes ``u[t, m, q] = scale * r[t, m] * da[t, m, q]`` and the RMSNorm backward scalar
-    # ``alpha[t, m] = (r^2 / H) * sum_q (w * dw + da * a)``.
+    # ``alpha[t, m] = (r^2 / H) * sum_q (w * dw + da * a)`` purely in registers (zero scratch buffer, zero RAW hazard).
     t = tl.program_id(0).to(tl.int64)
     n_total = n_blocks + 1
     q_idx = tl.arange(0, Q_PAD)
     q_mask = q_idx < num_queries
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+    mq_mask = m_mask[:, None] & q_mask[None, :]
     grad_base = t * num_queries * hidden
-    softmax_dot = tl.zeros((Q_PAD,), dtype=tl.float32)
+
+    r_vec = tl.load(inv_rms_ptr + t * n_total + m_idx, mask=m_mask, other=0.0)
+    w_mat = tl.load(
+        weights_ptr + (t * n_total + m_idx[:, None]) * num_queries + q_idx[None, :], mask=mq_mask, other=0.0
+    )
+    dw_mat = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
+    a_mat = tl.zeros((M_PAD, Q_PAD), dtype=tl.float32)
 
     for m in range(0, n_blocks):
         block_base = t * block_row_stride + m * block_stride
@@ -225,14 +242,12 @@ def _block_residual_bwd_prep_kernel(
             ).to(tl.float32)
             dot_gx += g * x[None, :]
             dot_qx += q * x[None, :]
-        r = tl.load(inv_rms_ptr + t * n_total + m)
-        w = tl.load(weights_ptr + (t * n_total + m) * num_queries + q_idx, mask=q_mask, other=0.0)
+        is_m = m_idx == m
+        r = tl.sum(tl.where(is_m, r_vec, 0.0), axis=0)
         dw = r * tl.sum(dot_gx, axis=1)
         a = (scale * r) * tl.sum(dot_qx, axis=1)
-        softmax_dot += w * dw
-        off = (t * n_total + m) * num_queries + q_idx
-        tl.store(u_ptr + off, dw, mask=q_mask)
-        tl.store(scores_ptr + off, a, mask=q_mask)
+        dw_mat = tl.where(is_m[:, None], dw[None, :], dw_mat)
+        a_mat = tl.where(is_m[:, None], a[None, :], a_mat)
 
     partial_base = t * hidden
     dot_gx = tl.zeros((Q_PAD, BLOCK_H), dtype=tl.float32)
@@ -250,25 +265,19 @@ def _block_residual_bwd_prep_kernel(
         )
         dot_gx += g * x[None, :]
         dot_qx += q * x[None, :]
-    r = tl.load(inv_rms_ptr + t * n_total + n_blocks)
-    w = tl.load(weights_ptr + (t * n_total + n_blocks) * num_queries + q_idx, mask=q_mask, other=0.0)
+    is_last = m_idx == n_blocks
+    r = tl.sum(tl.where(is_last, r_vec, 0.0), axis=0)
     dw = r * tl.sum(dot_gx, axis=1)
     a = (scale * r) * tl.sum(dot_qx, axis=1)
-    softmax_dot += w * dw
-    off = (t * n_total + n_blocks) * num_queries + q_idx
-    tl.store(u_ptr + off, dw, mask=q_mask)
-    tl.store(scores_ptr + off, a, mask=q_mask)
+    dw_mat = tl.where(is_last[:, None], dw[None, :], dw_mat)
+    a_mat = tl.where(is_last[:, None], a[None, :], a_mat)
 
-    for m in range(0, n_total):
-        off = (t * n_total + m) * num_queries + q_idx
-        r = tl.load(inv_rms_ptr + t * n_total + m)
-        w = tl.load(weights_ptr + off, mask=q_mask, other=0.0)
-        dw = tl.load(u_ptr + off, mask=q_mask, other=0.0)
-        a = tl.load(scores_ptr + off, mask=q_mask, other=0.0)
-        da = w * (dw - softmax_dot)
-        tl.store(u_ptr + off, scale * r * da, mask=q_mask)
-        alpha = (r * r / hidden) * tl.sum(w * dw + da * a, axis=0)
-        tl.store(alpha_ptr + t * n_total + m, alpha)
+    softmax_dot = tl.sum(w_mat * dw_mat, axis=0)
+    da_mat = w_mat * (dw_mat - softmax_dot[None, :])
+    u_mat = (scale * r_vec[:, None]) * da_mat
+    alpha_vec = (r_vec * r_vec / hidden) * tl.sum(w_mat * dw_mat + da_mat * a_mat, axis=1)
+    tl.store(u_ptr + (t * n_total + m_idx[:, None]) * num_queries + q_idx[None, :], u_mat, mask=mq_mask)
+    tl.store(alpha_ptr + t * n_total + m_idx, alpha_vec, mask=m_mask)
 
 
 @triton.jit(
@@ -440,11 +449,15 @@ def _block_residual_fwd_q1_kernel(
     block_stride,
     eps,
     scale,
+    M_PAD: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     n_total = n_blocks + 1
-    max_score = -float("inf")
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+    scores_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    inv_rms_vec = tl.zeros((M_PAD,), dtype=tl.float32)
 
     for m in range(0, n_blocks):
         block_base = t * block_row_stride + m * block_stride
@@ -459,9 +472,9 @@ def _block_residual_fwd_q1_kernel(
             raw_dot += q_tile * x
         inv_rms = tl.rsqrt(tl.sum(sum_sq, axis=0) / hidden + eps)
         score = tl.sum(raw_dot, axis=0) * (inv_rms * scale)
-        tl.store(inv_rms_ptr + t * n_total + m, inv_rms)
-        tl.store(weights_ptr + t * n_total + m, score)
-        max_score = tl.maximum(max_score, score)
+        is_m = m_idx == m
+        inv_rms_vec = tl.where(is_m, inv_rms, inv_rms_vec)
+        scores_vec = tl.where(is_m, score, scores_vec)
 
     partial_base = t * hidden
     sum_sq = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -475,20 +488,17 @@ def _block_residual_fwd_q1_kernel(
         raw_dot += q_tile * x
     inv_rms = tl.rsqrt(tl.sum(sum_sq, axis=0) / hidden + eps)
     score = tl.sum(raw_dot, axis=0) * (inv_rms * scale)
-    tl.store(inv_rms_ptr + t * n_total + n_blocks, inv_rms)
-    tl.store(weights_ptr + t * n_total + n_blocks, score)
-    max_score = tl.maximum(max_score, score)
+    is_last = m_idx == n_blocks
+    inv_rms_vec = tl.where(is_last, inv_rms, inv_rms_vec)
+    scores_vec = tl.where(is_last, score, scores_vec)
 
-    sum_exp = 0.0
-    for m in range(0, n_total):
-        w_off = t * n_total + m
-        e_m = tl.exp(tl.load(weights_ptr + w_off) - max_score)
-        sum_exp += e_m
-        tl.store(weights_ptr + w_off, e_m)
-    inv_sum_exp = 1.0 / sum_exp
-    for m in range(0, n_total):
-        w_off = t * n_total + m
-        tl.store(weights_ptr + w_off, tl.load(weights_ptr + w_off) * inv_sum_exp)
+    max_score = tl.max(scores_vec, axis=0)
+    exp_scores = tl.where(m_mask, tl.exp(scores_vec - max_score), 0.0)
+    w_vec = exp_scores / tl.sum(exp_scores, axis=0)
+    wr_vec = w_vec * inv_rms_vec
+
+    tl.store(weights_ptr + t * n_total + m_idx, w_vec, mask=m_mask)
+    tl.store(inv_rms_ptr + t * n_total + m_idx, inv_rms_vec, mask=m_mask)
 
     out_base = t * hidden
     for start in range(0, hidden, BLOCK_H):
@@ -496,16 +506,14 @@ def _block_residual_fwd_q1_kernel(
         col_mask = cols < hidden
         acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
         for m in range(0, n_blocks):
-            w = tl.load(weights_ptr + t * n_total + m)
-            r = tl.load(inv_rms_ptr + t * n_total + m)
+            wr = tl.sum(tl.where(m_idx == m, wr_vec, 0.0), axis=0)
             x = tl.load(
                 block_states_ptr + t * block_row_stride + m * block_stride + cols, mask=col_mask, other=0.0
             ).to(tl.float32)
-            acc += (w * r) * x
-        w = tl.load(weights_ptr + t * n_total + n_blocks)
-        r = tl.load(inv_rms_ptr + t * n_total + n_blocks)
+            acc += wr * x
+        wr = tl.sum(tl.where(m_idx == n_blocks, wr_vec, 0.0), axis=0)
         x = tl.load(partial_ptr + partial_base + cols, mask=col_mask, other=0.0).to(tl.float32)
-        acc += (w * r) * x
+        acc += wr * x
         tl.store(out_ptr + out_base + cols, acc, mask=col_mask)
 
 
@@ -518,7 +526,6 @@ def _block_residual_bwd_prep_q1_kernel(
     weights_ptr,
     inv_rms_ptr,
     u_ptr,
-    scores_ptr,
     alpha_ptr,
     n_tokens,
     n_blocks,
@@ -526,12 +533,19 @@ def _block_residual_bwd_prep_q1_kernel(
     block_row_stride,
     block_stride,
     scale,
+    M_PAD: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     n_total = n_blocks + 1
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
     grad_base = t * hidden
-    softmax_dot = 0.0
+
+    r_vec = tl.load(inv_rms_ptr + t * n_total + m_idx, mask=m_mask, other=0.0)
+    w_vec = tl.load(weights_ptr + t * n_total + m_idx, mask=m_mask, other=0.0)
+    dw_vec = tl.zeros((M_PAD,), dtype=tl.float32)
+    a_vec = tl.zeros((M_PAD,), dtype=tl.float32)
 
     for m in range(0, n_blocks):
         block_base = t * block_row_stride + m * block_stride
@@ -545,14 +559,10 @@ def _block_residual_bwd_prep_q1_kernel(
             q = tl.load(queries_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
             dot_gx += g * x
             dot_qx += q * x
-        off = t * n_total + m
-        r = tl.load(inv_rms_ptr + off)
-        w = tl.load(weights_ptr + off)
-        dw = r * tl.sum(dot_gx, axis=0)
-        a = (scale * r) * tl.sum(dot_qx, axis=0)
-        softmax_dot += w * dw
-        tl.store(u_ptr + off, dw)
-        tl.store(scores_ptr + off, a)
+        is_m = m_idx == m
+        r = tl.sum(tl.where(is_m, r_vec, 0.0), axis=0)
+        dw_vec = tl.where(is_m, r * tl.sum(dot_gx, axis=0), dw_vec)
+        a_vec = tl.where(is_m, (scale * r) * tl.sum(dot_qx, axis=0), a_vec)
 
     partial_base = t * hidden
     dot_gx = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -565,25 +575,17 @@ def _block_residual_bwd_prep_q1_kernel(
         q = tl.load(queries_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
         dot_gx += g * x
         dot_qx += q * x
-    off = t * n_total + n_blocks
-    r = tl.load(inv_rms_ptr + off)
-    w = tl.load(weights_ptr + off)
-    dw = r * tl.sum(dot_gx, axis=0)
-    a = (scale * r) * tl.sum(dot_qx, axis=0)
-    softmax_dot += w * dw
-    tl.store(u_ptr + off, dw)
-    tl.store(scores_ptr + off, a)
+    is_last = m_idx == n_blocks
+    r = tl.sum(tl.where(is_last, r_vec, 0.0), axis=0)
+    dw_vec = tl.where(is_last, r * tl.sum(dot_gx, axis=0), dw_vec)
+    a_vec = tl.where(is_last, (scale * r) * tl.sum(dot_qx, axis=0), a_vec)
 
-    for m in range(0, n_total):
-        off = t * n_total + m
-        r = tl.load(inv_rms_ptr + off)
-        w = tl.load(weights_ptr + off)
-        dw = tl.load(u_ptr + off)
-        a = tl.load(scores_ptr + off)
-        da = w * (dw - softmax_dot)
-        tl.store(u_ptr + off, scale * r * da)
-        alpha = (r * r / hidden) * (w * dw + da * a)
-        tl.store(alpha_ptr + off, alpha)
+    softmax_dot = tl.sum(w_vec * dw_vec, axis=0)
+    da_vec = w_vec * (dw_vec - softmax_dot)
+    u_vec = (scale * r_vec) * da_vec
+    alpha_vec = (r_vec * r_vec / hidden) * (w_vec * dw_vec + da_vec * a_vec)
+    tl.store(u_ptr + t * n_total + m_idx, u_vec, mask=m_mask)
+    tl.store(alpha_ptr + t * n_total + m_idx, alpha_vec, mask=m_mask)
 
 
 @triton.jit(do_not_specialize=["n_blocks", "hidden", "block_row_stride", "block_stride", "first", "stop"])
@@ -647,6 +649,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
         weights = torch.empty(n_tokens, n_blocks + 1, num_queries, device=partial_flat.device, dtype=torch.float32)
         inv_rms = torch.empty(n_tokens, n_blocks + 1, device=partial_flat.device, dtype=torch.float32)
         if n_tokens > 0:
+            m_pad = _m_pad(n_blocks + 1)
             if num_queries == 1:
                 _block_residual_fwd_q1_kernel[(n_tokens,)](
                     block_flat,
@@ -662,6 +665,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                     block_flat.stride(1),
                     eps,
                     hidden**-0.5,
+                    M_PAD=m_pad,
                     BLOCK_H=_Q1_BLOCK_H,
                 )
             else:
@@ -681,6 +685,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                     eps,
                     hidden**-0.5,
                     Q_PAD=_q_pad(num_queries),
+                    M_PAD=m_pad,
                     BLOCK_H=_FWD_BLOCK_H,
                 )
         if ctx is not None:
@@ -718,8 +723,8 @@ class _BlockAttentionResidual(torch.autograd.Function):
         grad_flat = grad_out.contiguous().view(n_tokens, num_queries, hidden)
         device = partial_flat.device
         q_pad = _q_pad(num_queries)
+        m_pad = _m_pad(n_blocks + 1)
         u = torch.empty(n_tokens, n_blocks + 1, num_queries, device=device, dtype=torch.float32)
-        scores_scratch = torch.empty_like(u)
         alpha = torch.empty(n_tokens, n_blocks + 1, device=device, dtype=torch.float32)
         if num_queries == 1:
             _block_residual_bwd_prep_q1_kernel[(n_tokens,)](
@@ -730,7 +735,6 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 weights,
                 inv_rms,
                 u,
-                scores_scratch,
                 alpha,
                 n_tokens,
                 n_blocks,
@@ -738,6 +742,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 block_flat.stride(0),
                 block_flat.stride(1),
                 hidden**-0.5,
+                M_PAD=m_pad,
                 BLOCK_H=_Q1_BLOCK_H,
             )
         else:
@@ -749,7 +754,6 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 weights,
                 inv_rms,
                 u,
-                scores_scratch,
                 alpha,
                 n_tokens,
                 n_blocks,
@@ -759,9 +763,9 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 block_flat.stride(1),
                 hidden**-0.5,
                 Q_PAD=q_pad,
+                M_PAD=m_pad,
                 BLOCK_H=_BWD_PREP_BLOCK_H,
             )
-        del scores_scratch
 
         tensors = (
             grad_flat,

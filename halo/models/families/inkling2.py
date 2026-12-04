@@ -28,15 +28,19 @@ from halo.kernels.inkling2_cudagraph import (
 )
 from halo.kernels.inkling2_elementwise import (
     fused_mixed_add,
+    fused_rms_norm_cast,
     fused_scaled_l2_clip,
     fused_sigmoid_gate_mul,
+    supports_fused_rms_norm_cast,
     supports_fused_scaled_l2_clip,
     supports_fused_sigmoid_gate_mul,
     warm_inkling2_elementwise_kernels,
 )
+from halo.kernels.inkling2_router import warm_inkling2_router_kernels
 from halo.kernels.message_gate import (
     fused_dual_rms_norm_cat,
     fused_rank64_message_gate,
+    fused_rank64_message_gate_rms_norm_cast,
     fused_tanh_message_blend,
     supports_fused_message_gate,
 )
@@ -150,8 +154,9 @@ def _estimate_layer_part_bytes(
     attn_bytes = num_tokens * (
         num_heads * rel_dim * 2 + (num_heads + 2 * num_kv_heads) * head_dim * 5 + hidden * shell_factor
     )
-    # Looped passes 2+: fp32 messages [4, H] + 4 memory-frugal rank-64 gates (saved hidden/message/rank-64 only).
-    msg_bytes = num_tokens * (hidden * 24) if has_messages else 0
+    # Looped passes 2+: fp32 messages [4, H]; fused gate+RMSNorm+cast drops all 4 fp32 post-gate buffers (16*H B/tok).
+    fused_msg_norm = env_flag("HALO_FUSED_MESSAGE_GATE", True) and env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
+    msg_bytes = num_tokens * (hidden * (12 if fused_msg_norm else 24)) if has_messages else 0
     # Frozen experts retain gate_up [T*K, 2*I] + expert_out [T*K, H] + routing maps; trainable also keep inputs & GLU.
     moe_per_tok = top_k * (2 * intermediate * 2 + hidden * 2) + hidden * 4
     if not experts_frozen:
@@ -733,10 +738,10 @@ def _loop_text_model_forward(upstream):
 
 def _ensure_mlp_selective_gc_wrapper(layer: nn.Module) -> None:
     """Wrap ``layer.mlp.forward`` once so sub-layer MoE-only GC checkpoints only ``mlp`` when flagged."""
-    mlp = getattr(layer, "mlp", None)
-    if mlp is None or getattr(mlp.forward, "_inkling2_mlp_gc_wrapped", False):
+    module = getattr(layer, "mlp", None)
+    if module is None or getattr(module.forward, "_inkling2_mlp_gc_wrapped", False):
         return
-    orig_forward = mlp.forward
+    orig_forward = module.forward
 
     @functools.wraps(orig_forward)
     def wrapped_forward(*args, **kwargs):
@@ -745,7 +750,7 @@ def _ensure_mlp_selective_gc_wrapper(layer: nn.Module) -> None:
         return orig_forward(*args, **kwargs)
 
     wrapped_forward._inkling2_mlp_gc_wrapped = True
-    mlp.forward = wrapped_forward
+    module.forward = wrapped_forward
 
 
 def _loop_decoder_layer_call(layer_cls: type[nn.Module]):
@@ -851,6 +856,108 @@ def _relative_position_bias_forward(upstream):
     return forward
 
 
+def _apply_weighted_rms_norm_cast(norm: nn.Module, x: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """Fused RMSNorm + cast when ``norm`` is an unhooked frozen weighted RMSNorm; else ``norm(x).to(out_dtype)``."""
+    if (
+        env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
+        and not torch.compiler.is_compiling()
+        and not _has_hooks(norm)
+        and hasattr(norm, "weight")
+        and isinstance(norm.weight, torch.Tensor)
+        and supports_fused_rms_norm_cast(x, norm.weight, out_dtype)
+    ):
+        eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
+        if isinstance(eps, (int, float)):
+            return fused_rms_norm_cast(x, norm.weight, float(eps), out_dtype)
+    return norm(x).to(out_dtype)
+
+
+def _apply_message_gate_rms_norm_cast(
+    gate: nn.Module, norm: nn.Module, hidden_states: torch.Tensor, message: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """Fuse ``norm(gate(hidden_states, message)).to(out_dtype)`` to drop the intermediate fp32 post-gate buffer."""
+    if (
+        env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
+        and not torch.compiler.is_compiling()
+        and not _has_hooks(gate)
+        and not _has_hooks(norm)
+        and hasattr(norm, "weight")
+        and isinstance(norm.weight, torch.Tensor)
+        and supports_fused_rms_norm_cast(hidden_states, norm.weight, out_dtype)
+    ):
+        dtype = gate.down_proj.weight.dtype
+        plain_norm, gate_eps = _unweighted_rms_norm_eps(gate.norm)
+        norm_eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
+        if (
+            plain_norm
+            and isinstance(norm_eps, (int, float))
+            and torch.float64 not in (gate.forget_gate_proj.weight.dtype, gate.message_gate_proj.weight.dtype)
+            and supports_fused_message_gate(hidden_states, message, dtype)
+            and _is_plain_frozen_linear(gate.down_proj)
+            and _is_plain_frozen_linear(gate.forget_gate_proj)
+            and _is_plain_frozen_linear(gate.message_gate_proj)
+        ):
+            return fused_rank64_message_gate_rms_norm_cast(
+                hidden_states,
+                message,
+                gate_eps,
+                gate.down_proj.weight,
+                gate.down_proj.bias,
+                gate.forget_gate_proj.weight,
+                gate.forget_gate_proj.bias,
+                gate.message_gate_proj.weight,
+                gate.message_gate_proj.bias,
+                norm.weight,
+                float(norm_eps),
+                out_dtype,
+            )
+    return _apply_weighted_rms_norm_cast(norm, gate(hidden_states, message), out_dtype)
+
+
+def _apply_post_sublayer_conv_add(
+    conv: nn.Module,
+    hidden_states: torch.Tensor,
+    add_residual: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    *,
+    cache,
+    conv_mask,
+    cache_offset: int = 0,
+    position_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fuse ``post_attention_convolution`` / ``post_mlp_convolution`` with the trailing mixed-precision residual add."""
+    if (
+        cache is None
+        and env_flag("HALO_FUSED_STATIC_CONV", True)
+        and not torch.compiler.is_compiling()
+        and not _has_hooks(conv)
+        and not _has_hooks(conv.conv1d)
+        and supports_fused_static_short_conv(hidden_states, conv.conv1d.weight, conv.conv1d.bias, add_residual)
+    ):
+        taps = _layer_crossing_taps(conv, hidden_states)
+        restarts = _document_restarts(conv.document_positions) if taps else None
+        return fused_static_short_conv(
+            hidden_states,
+            conv.conv1d.weight,
+            conv.conv1d.bias,
+            restarts=restarts,
+            conv_mask=conv_mask,
+            output_scale=1.0 / math.sqrt(conv.conv_kernel_size + 1),
+            output_dtype=out_dtype,
+            add_residual=add_residual,
+        )
+    conv_out = conv(
+        hidden_states,
+        cache=cache,
+        conv_mask=conv_mask,
+        cache_offset=cache_offset,
+        position_ids=position_ids,
+    )
+    if add_residual is None:
+        return conv_out.to(out_dtype)
+    return fused_mixed_add(add_residual, conv_out, out_dtype)
+
+
 def _decoder_layer_forward(upstream):
     """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
     short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
@@ -895,13 +1002,19 @@ def _decoder_layer_forward(upstream):
                 block_residual = hidden_states
                 hidden_states = self.attention_input(block_states, hidden_states)[0]
                 if messages is None:
-                    qkv_in = self.input_layernorm(hidden_states).to(dtype)
+                    qkv_in = _apply_weighted_rms_norm_cast(self.input_layernorm, hidden_states, dtype)
                     q_in = k_in = v_in = qkv_in
                 else:
                     query_message, key_message, value_message, mlp_message = messages.unbind(-2)
-                    q_in = self.input_layernorm(self.q_message_gate(hidden_states, query_message)).to(dtype)
-                    k_in = self.input_layernorm(self.k_message_gate(hidden_states, key_message)).to(dtype)
-                    v_in = self.input_layernorm(self.v_message_gate(hidden_states, value_message)).to(dtype)
+                    q_in = _apply_message_gate_rms_norm_cast(
+                        self.q_message_gate, self.input_layernorm, hidden_states, query_message, dtype
+                    )
+                    k_in = _apply_message_gate_rms_norm_cast(
+                        self.k_message_gate, self.input_layernorm, hidden_states, key_message, dtype
+                    )
+                    v_in = _apply_message_gate_rms_norm_cast(
+                        self.v_message_gate, self.input_layernorm, hidden_states, value_message, dtype
+                    )
                 attn_kwargs = {k: v for k, v in kwargs.items() if k != "messages"}
                 hidden_states, _ = self.self_attn(
                     hidden_states=q_in,
@@ -909,30 +1022,37 @@ def _decoder_layer_forward(upstream):
                     value_hidden_states=v_in,
                     **attn_kwargs,
                 )
-                hidden_states = self.post_attention_convolution(
+                hidden_states = _apply_post_sublayer_conv_add(
+                    self.post_attention_convolution,
                     hidden_states,
+                    None if self.is_block_boundary else block_residual,
+                    torch.float32,
                     cache=kwargs.get("cache"),
                     conv_mask=kwargs.get("conv_mask"),
                     cache_offset=kwargs.get("cache_offset", 0),
                     position_ids=kwargs.get("position_ids"),
                 )
+                residual = hidden_states
                 if self.is_block_boundary:
-                    residual = hidden_states = hidden_states.float()
                     block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
-                else:
-                    residual = hidden_states = fused_mixed_add(block_residual, hidden_states, torch.float32)
                 hidden_states = self.mlp_input(block_states, hidden_states)[0]
                 if messages is not None:
-                    hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
-                hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
-                hidden_states = self.post_mlp_convolution(
+                    mlp_in = _apply_message_gate_rms_norm_cast(
+                        self.mlp_message_gate, self.post_attention_layernorm, hidden_states, mlp_message, dtype
+                    )
+                else:
+                    mlp_in = _apply_weighted_rms_norm_cast(self.post_attention_layernorm, hidden_states, dtype)
+                hidden_states = self.mlp(mlp_in)
+                return _apply_post_sublayer_conv_add(
+                    self.post_mlp_convolution,
                     hidden_states,
+                    residual,
+                    dtype,
                     cache=kwargs.get("cache"),
                     conv_mask=kwargs.get("conv_mask"),
                     cache_offset=kwargs.get("cache_offset", 0),
                     position_ids=kwargs.get("position_ids"),
                 )
-                return fused_mixed_add(residual, hidden_states, dtype)
             if (
                 isinstance(self, inkling2_loop_modeling.Inkling2LoopSlidingDecoderLayer)
                 and env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
@@ -948,29 +1068,148 @@ def _decoder_layer_forward(upstream):
                 if self.attention_input is not None:
                     hidden_states = self.attention_input(block_states, hidden_states)[0]
                 hidden_states, _ = self.self_attn(
-                    hidden_states=self.input_layernorm(hidden_states).to(dtype),
+                    hidden_states=_apply_weighted_rms_norm_cast(self.input_layernorm, hidden_states, dtype),
                     **kwargs,
                 )
-                hidden_states = self.post_attention_convolution(
+                hidden_states = _apply_post_sublayer_conv_add(
+                    self.post_attention_convolution,
                     hidden_states,
+                    None if self.is_block_boundary else block_residual,
+                    torch.float32,
                     cache=kwargs.get("cache"),
                     conv_mask=kwargs.get("conv_mask"),
                     position_ids=kwargs.get("position_ids"),
                 )
+                residual = hidden_states
                 if self.is_block_boundary:
-                    residual = hidden_states = hidden_states.float()
                     block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
-                else:
-                    residual = hidden_states = fused_mixed_add(block_residual, hidden_states, torch.float32)
                 hidden_states = self.mlp_input(block_states, hidden_states)[0]
-                hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
-                hidden_states = self.post_mlp_convolution(
+                hidden_states = self.mlp(
+                    _apply_weighted_rms_norm_cast(self.post_attention_layernorm, hidden_states, dtype)
+                )
+                return _apply_post_sublayer_conv_add(
+                    self.post_mlp_convolution,
                     hidden_states,
+                    residual,
+                    dtype,
                     cache=kwargs.get("cache"),
                     conv_mask=kwargs.get("conv_mask"),
                     position_ids=kwargs.get("position_ids"),
                 )
-                return fused_mixed_add(residual, hidden_states, dtype)
+            if (
+                isinstance(self, inkling2_loop_modeling.Inkling2LoopFullLoopDecoderLayer)
+                and env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
+                and not torch.compiler.is_compiling()
+                and len(args) >= 2
+                and isinstance(args[0], torch.Tensor)
+                and args[0].is_cuda
+            ):
+                hidden_states = args[0]
+                block_states = args[1]
+                messages = args[2] if len(args) >= 3 else kwargs.get("messages")
+                dtype = hidden_states.dtype
+                block_residual = hidden_states
+                q_h, k_h, v_h = self.attention_input(block_states, hidden_states)
+                if messages is not None:
+                    query_message, key_message, value_message, mlp_message = messages.unbind(-2)
+                    q_in = _apply_message_gate_rms_norm_cast(
+                        self.q_message_gate, self.q_input_layernorm, q_h, query_message, dtype
+                    )
+                    k_in = _apply_message_gate_rms_norm_cast(
+                        self.k_message_gate, self.k_input_layernorm, k_h, key_message, dtype
+                    )
+                    v_in = _apply_message_gate_rms_norm_cast(
+                        self.v_message_gate, self.v_input_layernorm, v_h, value_message, dtype
+                    )
+                else:
+                    q_in = _apply_weighted_rms_norm_cast(self.q_input_layernorm, q_h, dtype)
+                    k_in = _apply_weighted_rms_norm_cast(self.k_input_layernorm, k_h, dtype)
+                    v_in = _apply_weighted_rms_norm_cast(self.v_input_layernorm, v_h, dtype)
+                attn_kwargs = {k: v for k, v in kwargs.items() if k != "messages"}
+                hidden_states, _ = self.self_attn(
+                    hidden_states=q_in,
+                    key_hidden_states=k_in,
+                    value_hidden_states=v_in,
+                    **attn_kwargs,
+                )
+                hidden_states = _apply_post_sublayer_conv_add(
+                    self.post_attention_convolution,
+                    hidden_states,
+                    None if self.is_block_boundary else block_residual,
+                    torch.float32,
+                    cache=kwargs.get("cache"),
+                    conv_mask=kwargs.get("conv_mask"),
+                    cache_offset=kwargs.get("cache_offset", 0),
+                    position_ids=kwargs.get("position_ids"),
+                )
+                residual = hidden_states
+                if self.is_block_boundary:
+                    block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+                hidden_states = self.mlp_input(block_states, hidden_states)[0]
+                if messages is not None:
+                    mlp_in = _apply_message_gate_rms_norm_cast(
+                        self.mlp_message_gate, self.post_attention_layernorm, hidden_states, mlp_message, dtype
+                    )
+                else:
+                    mlp_in = _apply_weighted_rms_norm_cast(self.post_attention_layernorm, hidden_states, dtype)
+                hidden_states = self.mlp(mlp_in)
+                return _apply_post_sublayer_conv_add(
+                    self.post_mlp_convolution,
+                    hidden_states,
+                    residual,
+                    dtype,
+                    cache=kwargs.get("cache"),
+                    conv_mask=kwargs.get("conv_mask"),
+                    cache_offset=kwargs.get("cache_offset", 0),
+                    position_ids=kwargs.get("position_ids"),
+                )
+            if (
+                isinstance(self, inkling2_loop_modeling.Inkling2LoopFullDecoderLayer)
+                and env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
+                and not torch.compiler.is_compiling()
+                and len(args) >= 2
+                and isinstance(args[0], torch.Tensor)
+                and args[0].is_cuda
+            ):
+                hidden_states = args[0]
+                block_states = args[1]
+                dtype = hidden_states.dtype
+                block_residual = hidden_states
+                if self.attention_input is None:
+                    q_h = k_h = v_h = hidden_states
+                else:
+                    q_h, k_h, v_h = self.attention_input(block_states, hidden_states)
+                hidden_states, _ = self.self_attn(
+                    hidden_states=_apply_weighted_rms_norm_cast(self.q_input_layernorm, q_h, dtype),
+                    key_hidden_states=_apply_weighted_rms_norm_cast(self.k_input_layernorm, k_h, dtype),
+                    value_hidden_states=_apply_weighted_rms_norm_cast(self.v_input_layernorm, v_h, dtype),
+                    **kwargs,
+                )
+                hidden_states = _apply_post_sublayer_conv_add(
+                    self.post_attention_convolution,
+                    hidden_states,
+                    None if self.is_block_boundary else block_residual,
+                    torch.float32,
+                    cache=kwargs.get("cache"),
+                    conv_mask=kwargs.get("conv_mask"),
+                    position_ids=kwargs.get("position_ids"),
+                )
+                residual = hidden_states
+                if self.is_block_boundary:
+                    block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+                hidden_states = self.mlp_input(block_states, hidden_states)[0]
+                hidden_states = self.mlp(
+                    _apply_weighted_rms_norm_cast(self.post_attention_layernorm, hidden_states, dtype)
+                )
+                return _apply_post_sublayer_conv_add(
+                    self.post_mlp_convolution,
+                    hidden_states,
+                    residual,
+                    dtype,
+                    cache=kwargs.get("cache"),
+                    conv_mask=kwargs.get("conv_mask"),
+                    position_ids=kwargs.get("position_ids"),
+                )
             return upstream(self, *args, **kwargs)
         finally:
             for convolution in convolutions:
@@ -1396,17 +1635,24 @@ def _warm_static_short_convs(model: nn.Module) -> None:
 
 
 def _warm_inkling2_elementwise(model: nn.Module) -> None:
-    """Warm gated output multiply and per-head L2-clip kernels at load."""
+    """Warm gated output multiply, RMSNorm+cast, and per-head L2-clip kernels at load."""
     if not env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True) or not torch.cuda.is_available():
         return
     scaled_classes = (inkling2_modeling.Inkling2ScaledL2Clip, inkling2_loop_modeling.Inkling2LoopScaledL2Clip)
     log_classes = (inkling2_modeling.Inkling2LogScaledL2Clip, inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip)
     groups: dict[tuple[torch.device, torch.dtype, torch.dtype], set[tuple[int, int, bool, bool]]] = {}
+    rms_groups: dict[tuple[torch.device, torch.dtype], set[tuple[int, torch.dtype]]] = {}
     for text in model.modules():
         if not isinstance(text, (inkling2_modeling.Inkling2TextModel, inkling2_loop_modeling.Inkling2LoopTextModel)):
             continue
         embedding_dtype = text.embed_tokens.weight.dtype
         dtypes = _forward_dtypes(embedding_dtype)
+        hidden = int(getattr(text.config, "hidden_size", text.embed_tokens.weight.shape[-1]))
+        emb_w = text.embed_tokens.weight
+        device_emb = emb_w.device if emb_w.is_cuda else torch.device("cuda", torch.cuda.current_device())
+        for dtype in dtypes:
+            rms_groups.setdefault((device_emb, dtype), set()).add((hidden, dtype))
+            rms_groups.setdefault((device_emb, dtype), set()).add((hidden, torch.float32))
         for mod in text.modules():
             if isinstance(mod, (scaled_classes, log_classes)):
                 s = mod.scale
@@ -1417,16 +1663,42 @@ def _warm_inkling2_elementwise(model: nn.Module) -> None:
                 for dtype in dtypes:
                     groups.setdefault((device, dtype, s.dtype), set()).add((s.shape[0], s.shape[1], True, has_log))
     for (device, dtype, scale_dtype), head_shapes in sorted(groups.items(), key=str):
-        warm_inkling2_elementwise_kernels(device, dtype, scale_dtype, head_shapes)
+        warm_inkling2_elementwise_kernels(
+            device, dtype, scale_dtype, head_shapes, rms_widths=rms_groups.get((device, dtype))
+        )
+
+
+def _warm_inkling2_routers(model: nn.Module) -> None:
+    """Pre-compile the single-kernel Triton Inkling 2 router before step 1."""
+    if not env_flag("HALO_FUSED_INKLING2_ROUTER", True) or not torch.cuda.is_available():
+        return
+    signatures = set()
+    for text in model.modules():
+        if not isinstance(text, (inkling2_modeling.Inkling2TextModel, inkling2_loop_modeling.Inkling2LoopTextModel)):
+            continue
+        emb_w = text.embed_tokens.weight
+        embedding_dtype = emb_w.dtype
+        dtypes = _forward_dtypes(embedding_dtype)
+        cfg = text.config
+        hidden = int(getattr(cfg, "hidden_size", 2304))
+        num_experts = int(getattr(cfg, "num_local_experts", 128))
+        top_k = int(getattr(cfg, "num_experts_per_tok", 8))
+        device = emb_w.device if emb_w.is_cuda else torch.device("cuda", torch.cuda.current_device())
+        for dtype in dtypes:
+            if dtype in (torch.bfloat16, torch.float16):
+                signatures.add((device, dtype, dtype, hidden, num_experts, top_k))
+    for sig in sorted(signatures, key=str):
+        warm_inkling2_router_kernels(*sig)
 
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
-    apply_fast_lora_patch()
+    apply_fast_lora_patch(patch_layer_forward)
     register_kernel_warmup(_warm_frozen_query_residuals)
     register_kernel_warmup(_warm_single_rank_message_gates)
     register_kernel_warmup(_warm_static_short_convs)
     register_kernel_warmup(_warm_inkling2_elementwise)
+    register_kernel_warmup(_warm_inkling2_routers)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

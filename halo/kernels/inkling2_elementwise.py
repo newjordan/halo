@@ -457,13 +457,142 @@ def fused_mixed_add(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) ->
     return run_kernel_function(_FusedMixedAdd, a, b, out_dtype)
 
 
+@triton.jit(do_not_specialize=["n_rows", "eps"])
+def _rms_norm_cast_fwd_kernel(
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    rstd_ptr,
+    n_rows,
+    eps,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    SAVE_RSTD: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H
+    x = tl.load(x_ptr + row * H + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    var = tl.sum(x * x, axis=0) / H
+    rstd = tl.rsqrt(var + eps)
+    if SAVE_RSTD:
+        tl.store(rstd_ptr + row, rstd)
+    tl.store(y_ptr + row * H + cols, (x * rstd * w).to(y_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _rms_norm_cast_bwd_dx_kernel(
+    x_ptr,
+    w_ptr,
+    rstd_ptr,
+    dy_ptr,
+    dx_ptr,
+    n_rows,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H
+    x = tl.load(x_ptr + row * H + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    dy = tl.load(dy_ptr + row * H + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.load(rstd_ptr + row)
+    dyw = dy * w
+    c = tl.sum(dyw * x, axis=0) * (rstd * rstd / H)
+    dx = (dyw - x * c) * rstd
+    tl.store(dx_ptr + row * H + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+
+
+class _FusedRMSNormCast(torch.autograd.Function):
+    """Fused Gemma-mode RMSNorm + dtype cast ``(rms_norm(x.float()) * w.float()).to(out_dtype)`` for frozen ``w``."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
+        orig_shape = x.shape
+        hidden = orig_shape[-1]
+        x_2d = x.contiguous().view(-1, hidden)
+        w_c = weight.contiguous()
+        n_rows = x_2d.shape[0]
+        y = torch.empty((n_rows, hidden), device=x.device, dtype=out_dtype)
+        save_rstd = ctx is not None
+        rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32) if save_rstd else y
+        block_h = triton.next_power_of_2(hidden)
+        if n_rows > 0:
+            _rms_norm_cast_fwd_kernel[(n_rows,)](
+                x_2d,
+                w_c,
+                y,
+                rstd,
+                n_rows,
+                eps,
+                H=hidden,
+                BLOCK_H=block_h,
+                SAVE_RSTD=save_rstd,
+                num_warps=8 if block_h >= 2048 else 4,
+            )
+        if ctx is not None:
+            ctx.save_for_backward(x_2d, w_c, rstd)
+            ctx.orig_shape = orig_shape
+        return y.view(orig_shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        x_2d, w_c, rstd = ctx.saved_tensors
+        hidden = x_2d.shape[-1]
+        n_rows = x_2d.shape[0]
+        dy_2d = grad_out.contiguous().view(-1, hidden)
+        dx = torch.empty_like(x_2d)
+        block_h = triton.next_power_of_2(hidden)
+        if n_rows > 0:
+            _rms_norm_cast_bwd_dx_kernel[(n_rows,)](
+                x_2d,
+                w_c,
+                rstd,
+                dy_2d,
+                dx,
+                n_rows,
+                H=hidden,
+                BLOCK_H=block_h,
+                num_warps=8 if block_h >= 2048 else 4,
+            )
+        return dx.view(ctx.orig_shape), None, None, None
+
+
+def supports_fused_rms_norm_cast(x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype) -> bool:
+    return (
+        x.is_cuda
+        and weight.is_cuda
+        and not weight.requires_grad
+        and x.ndim >= 2
+        and weight.ndim == 1
+        and weight.shape[0] == x.shape[-1]
+        and 0 < x.shape[-1] <= 8192
+        and x.dtype in _FLOAT_DTYPES
+        and weight.dtype in _FLOAT_DTYPES
+        and out_dtype in _FLOAT_DTYPES
+    )
+
+
+def fused_rms_norm_cast(x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
+    """Fused RMSNorm + cast ``F.rms_norm(x.float(), (H,), weight.float(), eps).to(out_dtype)`` for frozen ``weight``."""
+    if not supports_fused_rms_norm_cast(x, weight, out_dtype) or torch.compiler.is_compiling():
+        return torch.nn.functional.rms_norm(x.float(), (x.shape[-1],), weight.float(), eps).to(out_dtype)
+    return run_kernel_function(_FusedRMSNormCast, x, weight, float(eps), out_dtype)
+
+
 def warm_inkling2_elementwise_kernels(
     device: torch.device,
     dtype: torch.dtype,
     scale_dtype: torch.dtype,
     head_shapes: set[tuple[int, int, bool, bool]],
+    rms_widths: set[tuple[int, torch.dtype]] | None = None,
 ) -> None:
-    """Pre-compile sigmoid gate mul and L2-clip forward/backward kernels before step 1."""
+    """Pre-compile sigmoid gate mul, mixed add, RMSNorm+cast, and L2-clip kernels before step 1."""
     with torch.inference_mode(False), torch.enable_grad():
         a = torch.zeros((1, 8, 64), device=device, dtype=dtype, requires_grad=True)
         g = torch.zeros((1, 8, 64), device=device, dtype=dtype, requires_grad=True)
@@ -475,6 +604,14 @@ def warm_inkling2_elementwise_kernels(
             mb = torch.zeros((1, 8, 64), device=device, dtype=torch.float32, requires_grad=True)
             torch.autograd.grad(fused_mixed_add(ma, mb, out_dt).sum(), (ma, mb))
             torch.autograd.grad(fused_mixed_add(ma, ma.clone().detach().requires_grad_(True), out_dt).sum(), (ma,))
+
+        if rms_widths:
+            for width, w_dtype in sorted(rms_widths, key=str):
+                rx = torch.zeros((1, 8, width), device=device, dtype=torch.float32, requires_grad=True)
+                rw = torch.ones((width,), device=device, dtype=w_dtype)
+                torch.autograd.grad(fused_rms_norm_cast(rx, rw, 1e-6, dtype).sum(), rx)
+                rx2 = torch.zeros((1, 8, width), device=device, dtype=dtype, requires_grad=True)
+                torch.autograd.grad(fused_rms_norm_cast(rx2, rw, 1e-6, dtype).sum(), rx2)
 
         pos = torch.arange(8, device=device, dtype=torch.long).unsqueeze(0)
         for num_heads, head_dim, has_scale, has_log in sorted(head_shapes):

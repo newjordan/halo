@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.fused_glu import GluCombine
+from halo.kernels.inkling2_router import fused_inkling2_topk_router, supports_fused_inkling2_router
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
 from halo.kernels.sm100_frozen_moe import sm100_frozen_moe_forward, supports_sm100_frozen_moe
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
@@ -51,6 +52,35 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
         dtype."""
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(self._router_input(flat).float(), self.gate.weight.float())
+
+    def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single-kernel Triton sigmoid+bias+top-k+renorm router with sparse-K backward when frozen and unhooked."""
+        if (
+            self._forced_topk_indices is None
+            and self._transient_balancing_bias(flat) is None
+            and not self.gate._forward_hooks
+            and not self.gate._forward_pre_hooks
+            and not self.gate._backward_hooks
+            and not self.gate._backward_pre_hooks
+        ):
+            target = self._native_balancing_target()
+            bias = getattr(*target) if target is not None else None
+            if bias is not None and supports_fused_inkling2_router(
+                flat,
+                self.gate.weight,
+                bias,
+                top_k=self.top_k,
+                n_group=self.n_group,
+                norm_topk_prob=self.norm_topk_prob,
+            ):
+                return fused_inkling2_topk_router(
+                    flat,
+                    self.gate.weight,
+                    bias,
+                    top_k=self.top_k,
+                    route_scale=self.routed_scaling_factor,
+                )
+        return super()._route_hidden_states(flat, **kwargs)
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         """Latch :meth:`GluCombine.softcapped_silu` with the block's gate and up softcaps; attribute reads fail loud

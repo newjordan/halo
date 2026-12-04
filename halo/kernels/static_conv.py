@@ -34,6 +34,7 @@ def _static_conv_fwd_kernel(
     bias_ptr,
     restarts_ptr,
     mask_ptr,
+    add_residual_ptr,
     out_ptr,
     batch_size,
     seq_len,
@@ -44,6 +45,7 @@ def _static_conv_fwd_kernel(
     HAS_BIAS: tl.constexpr,
     HAS_RESTARTS: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    HAS_ADD_RESIDUAL: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
@@ -90,7 +92,12 @@ def _static_conv_fwd_kernel(
             alive = alive & (is_r == 0)
 
     out_off = (b * seq_len + t_idx)[:, None] * hidden + c_idx[None, :]
-    tl.store(out_ptr + out_off, acc * output_scale, mask=in_tc)
+    if HAS_ADD_RESIDUAL:
+        conv_out = (acc * output_scale).to(x_ptr.dtype.element_ty).to(tl.float32)
+        res_val = tl.load(add_residual_ptr + out_off, mask=in_tc, other=0.0).to(tl.float32)
+        tl.store(out_ptr + out_off, conv_out + res_val, mask=in_tc)
+    else:
+        tl.store(out_ptr + out_off, acc * output_scale, mask=in_tc)
 
 
 @triton.jit(do_not_specialize=["batch_size", "seq_len", "hidden", "kernel_size", "restart_stride_b"])
@@ -100,6 +107,7 @@ def _static_conv_bwd_dx_kernel(
     restarts_ptr,
     mask_ptr,
     dx_ptr,
+    d_add_residual_ptr,
     batch_size,
     seq_len,
     hidden,
@@ -108,6 +116,7 @@ def _static_conv_bwd_dx_kernel(
     output_scale,
     HAS_RESTARTS: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    WRITE_D_ADD_RESIDUAL: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
@@ -118,12 +127,11 @@ def _static_conv_bwd_dx_kernel(
     in_c = c_idx < hidden
     in_sc = in_s[:, None] & in_c[None, :]
     restart_base = b * restart_stride_b
+    out_off = (b * seq_len + s_idx)[:, None] * hidden + c_idx[None, :]
 
-    g_self = tl.load(
-        grad_out_ptr + (b * seq_len + s_idx)[:, None] * hidden + c_idx[None, :],
-        mask=in_sc,
-        other=0.0,
-    ).to(tl.float32)
+    g_self = tl.load(grad_out_ptr + out_off, mask=in_sc, other=0.0).to(tl.float32)
+    if WRITE_D_ADD_RESIDUAL:
+        tl.store(d_add_residual_ptr + out_off, g_self, mask=in_sc)
 
     conv_grad = tl.zeros((BLOCK_S, BLOCK_C), dtype=tl.float32)
     alive = in_s
@@ -153,7 +161,6 @@ def _static_conv_bwd_dx_kernel(
         conv_grad = tl.where((m_self != 0)[:, None], conv_grad, 0.0)
 
     dx = (g_self + conv_grad) * output_scale
-    out_off = (b * seq_len + s_idx)[:, None] * hidden + c_idx[None, :]
     tl.store(dx_ptr + out_off, dx, mask=in_sc)
 
 
@@ -229,6 +236,7 @@ def static_short_conv_eager(
     conv_mask: torch.Tensor | None = None,
     output_scale: float = 1.0,
     output_dtype: torch.dtype | None = None,
+    add_residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Reference fp32 causal depthwise short convolution with residual, optional bias, mask, and restarts."""
     out_dtype = x.dtype if output_dtype is None else output_dtype
@@ -271,6 +279,9 @@ def static_short_conv_eager(
                 r_shift = torch.zeros_like(restarts_b)
                 r_shift[:, lag:] = restarts_b[:, :-lag]
                 alive = alive & (~r_shift)
+    if add_residual is not None:
+        conv_out = (acc * output_scale).to(x.dtype)
+        return (add_residual.float() + conv_out.float()).to(out_dtype)
     return (acc * output_scale).to(out_dtype)
 
 
@@ -281,6 +292,7 @@ def _launch_static_conv_fwd(
     restarts_u8: torch.Tensor | None,
     restart_stride_b: int,
     mask_u8: torch.Tensor | None,
+    add_residual: torch.Tensor | None,
     output_scale: float,
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
@@ -296,6 +308,7 @@ def _launch_static_conv_fwd(
         bias if bias is not None else weight,
         restarts_u8 if restarts_u8 is not None else x,
         mask_u8 if mask_u8 is not None else x,
+        add_residual if add_residual is not None else x,
         out,
         batch_size,
         seq_len,
@@ -306,6 +319,7 @@ def _launch_static_conv_fwd(
         HAS_BIAS=bias is not None,
         HAS_RESTARTS=restarts_u8 is not None,
         HAS_MASK=mask_u8 is not None,
+        HAS_ADD_RESIDUAL=add_residual is not None,
         BLOCK_S=_BLOCK_S,
         BLOCK_C=_BLOCK_C,
     )
@@ -319,6 +333,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
         x: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
+        add_residual: torch.Tensor | None,
         restarts_u8: torch.Tensor | None,
         restart_stride_b: int,
         mask_u8: torch.Tensor | None,
@@ -328,7 +343,10 @@ class _FusedStaticShortConv(torch.autograd.Function):
         x_c = x.contiguous()
         w_c = weight.reshape(weight.shape[0], weight.shape[-1]).contiguous()
         b_c = bias.contiguous() if bias is not None else None
-        out = _launch_static_conv_fwd(x_c, w_c, b_c, restarts_u8, restart_stride_b, mask_u8, output_scale, out_dtype)
+        res_c = add_residual.contiguous() if add_residual is not None else None
+        out = _launch_static_conv_fwd(
+            x_c, w_c, b_c, restarts_u8, restart_stride_b, mask_u8, res_c, output_scale, out_dtype
+        )
         if ctx is not None:
             needs_w = weight.requires_grad
             needs_b = bias is not None and bias.requires_grad
@@ -342,6 +360,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
             ctx.weight_dtype = weight.dtype
             ctx.bias_dtype = bias.dtype if bias is not None else None
             ctx.x_dtype = x.dtype
+            ctx.add_res_dtype = res_c.dtype if res_c is not None else None
             ctx.has_bias = bias is not None
             ctx.needs_w = needs_w
             ctx.needs_b = needs_b
@@ -357,8 +376,21 @@ class _FusedStaticShortConv(torch.autograd.Function):
         batch_size, seq_len, hidden = grad_c.shape
         kernel_size = w_c.shape[-1]
 
+        need_dx = ctx.needs_input_grad[0]
+        need_dres = ctx.add_res_dtype is not None and ctx.needs_input_grad[3]
+        d_res = None
+        write_dres_in_kernel = False
+        if need_dres:
+            if ctx.add_res_dtype == grad_c.dtype:
+                d_res = grad_c
+            elif need_dx:
+                d_res = torch.empty((batch_size, seq_len, hidden), device=grad_c.device, dtype=ctx.add_res_dtype)
+                write_dres_in_kernel = True
+            else:
+                d_res = grad_c.to(ctx.add_res_dtype)
+
         dx = None
-        if ctx.needs_input_grad[0]:
+        if need_dx:
             dx = torch.empty((batch_size, seq_len, hidden), device=grad_c.device, dtype=ctx.x_dtype)
             if grad_c.numel() > 0:
                 grid = (batch_size, triton.cdiv(seq_len, _BLOCK_S), triton.cdiv(hidden, _BLOCK_C))
@@ -368,6 +400,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
                     restarts_u8 if restarts_u8 is not None else grad_c,
                     mask_u8 if mask_u8 is not None else grad_c,
                     dx,
+                    d_res if write_dres_in_kernel else dx,
                     batch_size,
                     seq_len,
                     hidden,
@@ -376,6 +409,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
                     ctx.output_scale,
                     HAS_RESTARTS=restarts_u8 is not None,
                     HAS_MASK=mask_u8 is not None,
+                    WRITE_D_ADD_RESIDUAL=write_dres_in_kernel,
                     BLOCK_S=_BLOCK_S,
                     BLOCK_C=_BLOCK_C,
                 )
@@ -425,13 +459,14 @@ class _FusedStaticShortConv(torch.autograd.Function):
             if need_b:
                 db = torch.zeros((hidden,), device=grad_c.device, dtype=ctx.bias_dtype)
 
-        return dx, dw, db, None, None, None, None, None
+        return dx, dw, db, d_res, None, None, None, None, None
 
 
 def supports_fused_static_short_conv(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
+    add_residual: torch.Tensor | None = None,
 ) -> bool:
     return (
         x.is_cuda
@@ -440,6 +475,10 @@ def supports_fused_static_short_conv(
         and x.dtype in _FLOAT_DTYPES
         and weight.dtype in _FLOAT_DTYPES
         and (bias is None or (bias.is_cuda and bias.dtype in _FLOAT_DTYPES))
+        and (
+            add_residual is None
+            or (add_residual.is_cuda and add_residual.shape == x.shape and add_residual.dtype in _FLOAT_DTYPES)
+        )
     )
 
 
@@ -452,10 +491,11 @@ def fused_static_short_conv(
     conv_mask: torch.Tensor | None = None,
     output_scale: float = 1.0,
     output_dtype: torch.dtype | None = None,
+    add_residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Fused Triton static causal depthwise short convolution on CUDA; eager fallback on CPU."""
+    """Fused Triton static causal depthwise short convolution (+ optional residual add/cast) on CUDA."""
     out_dtype = x.dtype if output_dtype is None else output_dtype
-    if not supports_fused_static_short_conv(x, weight, bias) or torch.compiler.is_compiling():
+    if not supports_fused_static_short_conv(x, weight, bias, add_residual) or torch.compiler.is_compiling():
         return static_short_conv_eager(
             x,
             weight,
@@ -464,6 +504,7 @@ def fused_static_short_conv(
             conv_mask=conv_mask,
             output_scale=output_scale,
             output_dtype=out_dtype,
+            add_residual=add_residual,
         )
     batch_size, seq_len, _ = x.shape
     restarts_u8, restart_stride_b = _normalize_restarts(restarts, batch_size, seq_len)
@@ -473,6 +514,7 @@ def fused_static_short_conv(
         x,
         weight,
         bias,
+        add_residual,
         restarts_u8,
         restart_stride_b,
         mask_u8,
@@ -490,12 +532,24 @@ def warm_static_short_conv_kernels(
     *,
     has_bias: bool = False,
 ) -> None:
-    """Pre-compile the forward and dx backward binaries before the first training step."""
+    """Pre-compile the forward and dx backward binaries (with and without fused residual add) before step 1."""
     x = torch.zeros((1, _BLOCK_S, hidden), device=device, dtype=dtype, requires_grad=True)
     w = torch.zeros((hidden, 1, kernel_size), device=device, dtype=weight_dtype)
     b = torch.zeros((hidden,), device=device, dtype=weight_dtype) if has_bias else None
     restarts = torch.zeros((_BLOCK_S,), device=device, dtype=torch.bool)
+    res_same = torch.zeros((1, _BLOCK_S, hidden), device=device, dtype=dtype, requires_grad=True)
+    res_fp32 = torch.zeros((1, _BLOCK_S, hidden), device=device, dtype=torch.float32, requires_grad=True)
     with torch.inference_mode(False), torch.enable_grad():
         for r in (None, restarts):
             out = fused_static_short_conv(x, w, b, restarts=r, output_scale=1.0)
             torch.autograd.grad(out.sum(), x)
+            out_f32 = fused_static_short_conv(x, w, b, restarts=r, output_scale=1.0, output_dtype=torch.float32)
+            torch.autograd.grad(out_f32.sum(), x)
+            out_pa = fused_static_short_conv(
+                x, w, b, restarts=r, output_scale=1.0, output_dtype=torch.float32, add_residual=res_same
+            )
+            torch.autograd.grad(out_pa.sum(), (x, res_same))
+            out_pm = fused_static_short_conv(
+                x, w, b, restarts=r, output_scale=1.0, output_dtype=dtype, add_residual=res_fp32
+            )
+            torch.autograd.grad(out_pm.sum(), (x, res_fp32))

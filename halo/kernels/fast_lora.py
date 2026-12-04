@@ -145,7 +145,7 @@ def _can_use_fast_lora(module, x: torch.Tensor, adapter_names: Any, variant_kwar
     return True, active
 
 
-def apply_fast_lora_patch() -> None:
+def apply_fast_lora_patch(patch_fn: Any = None) -> None:
     """Patch PEFT ``lora.Linear.forward`` once so frozen-base bf16/fp16 LoRA runs Tensor Core GEMMs without fp32
     input casts."""
     global _peft_patched
@@ -186,5 +186,7 @@ def apply_fast_lora_patch() -> None:
         return orig_forward(self, x, *args, **kwargs)
 
     fast_forward._halo_fast_lora = True
-    LoraLinear.forward = fast_forward
+    if patch_fn is None:
+        return
+    patch_fn(LoraLinear, fast_forward)
     _peft_patched = True

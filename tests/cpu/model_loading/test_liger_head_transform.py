@@ -62,10 +62,20 @@ def _torch_fused_loss(hidden_states, lm_head_weight, labels, hidden_size, shift_
 
 
 def _torch_fused_linear_cross_entropy(
-    input, weight, target, bias=None, *, ignore_index, reduction, softcap, accum_dtype, return_predicted_tokens
+    input,
+    weight,
+    target,
+    bias=None,
+    *,
+    ignore_index,
+    reduction,
+    softcap,
+    accum_dtype,
+    return_predicted_tokens,
+    chunk_mem_const: int = 1,
 ):
     """``liger_fused_linear_cross_entropy``'s contract in plain torch."""
-    assert accum_dtype is torch.float32 and return_predicted_tokens
+    assert accum_dtype is torch.float32 and return_predicted_tokens and chunk_mem_const >= 1
     logits = F.linear(input, weight, bias).float()
     if softcap is not None:
         logits = softcap * torch.tanh(logits / softcap)

@@ -82,7 +82,9 @@ def _record_passes(model: torch.nn.Module) -> dict[str, list]:
 
 # Inkling 2's attention residuals sum each layer's gradient into every earlier block; a reentrant backward runs one
 # nested backward per layer, which orders those sums differently, so its gradients agree to rounding, not bitwise.
+# Inkling-2-Mini also defers looped message reads into each checkpoint frame, reordering that sum under non-reentrant.
 _ROUNDING_UNDER_REENTRANT = {"inkling2_text", "inkling2_loop_text"}
+_ROUNDING_UNDER_NON_REENTRANT = {"inkling2_loop_text"}
 
 
 def _calls(model: torch.nn.Module) -> dict[str, int]:
@@ -143,7 +145,11 @@ def test_the_recompute_replays_the_forwards_dispatch_and_combine(name, mode):
         # Each call's recompute runs in that call's own scope.
         assert sorted(id(scope) for scope, _ in replays) == sorted(id(scope) for scope, _ in originals), path
         assert len({id(scope) for scope, _ in originals}) == calls[path], path
-    _assert_same_gradients(model, reference, exact=not (name in _ROUNDING_UNDER_REENTRANT and mode == "reentrant"))
+    exact = not (
+        (name in _ROUNDING_UNDER_REENTRANT and mode == "reentrant")
+        or (name in _ROUNDING_UNDER_NON_REENTRANT and mode == "non_reentrant")
+    )
+    _assert_same_gradients(model, reference, exact=exact)
 
 
 @pytest.mark.parametrize("mode", CHECKPOINT_MODES)
@@ -186,7 +192,11 @@ def test_microbatches_in_flight_replay_their_own_frames(name, mode):
     calls = _calls(model)
     for path, ops in _ops_by_layer(model, log).items():
         _assert_replayed(ops, path, calls[path], microbatches=2)
-    _assert_same_gradients(model, reference, exact=not (name in _ROUNDING_UNDER_REENTRANT and mode == "reentrant"))
+    exact = not (
+        (name in _ROUNDING_UNDER_REENTRANT and mode == "reentrant")
+        or (name in _ROUNDING_UNDER_NON_REENTRANT and mode == "non_reentrant")
+    )
+    _assert_same_gradients(model, reference, exact=exact)
 
 
 @pytest.mark.parametrize("mode", CHECKPOINT_MODES)
