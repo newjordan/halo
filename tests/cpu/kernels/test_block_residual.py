@@ -211,7 +211,8 @@ def test_frozen_queries_dispatch_one_program_per_token_and_hidden_tile():
     ) as kernels:
         out = block_residual.fused_block_attention_residual(blocks, partial, queries)
         torch.autograd.grad(out, (blocks, partial), torch.ones_like(out))
-        kernels["_block_residual_bwd_dx_only_kernel"].__getitem__.assert_called_once_with((tokens, 3))
+        expected_tiles = (hidden + block_residual._BWD_DX_BLOCK_H - 1) // block_residual._BWD_DX_BLOCK_H
+        kernels["_block_residual_bwd_dx_only_kernel"].__getitem__.assert_called_once_with((tokens, expected_tiles))
         kernels["_block_residual_bwd_dx_dq_kernel"].__getitem__.assert_not_called()
 
 

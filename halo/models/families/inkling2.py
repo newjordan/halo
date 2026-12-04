@@ -44,6 +44,7 @@ from halo.kernels.message_gate import (
     fused_tanh_message_blend,
     supports_fused_message_gate,
 )
+from halo.kernels.sm100_frozen_moe import prepare_sm100_frozen_fp8_weights
 from halo.kernels.static_conv import (
     fused_static_short_conv,
     supports_fused_static_short_conv,
@@ -113,10 +114,13 @@ class _SelectiveGCState:
 
 _selective_gc_local = threading.local()
 _mlp_gc_local = threading.local()
-_selective_gc_plan_cache: dict[tuple[int, int, str, int, bool, bool], tuple[frozenset[int], frozenset[int]]] = {}
+_selective_gc_plan_cache: dict[tuple[int, int, str, int, bool, bool, bool], tuple[frozenset[int], frozenset[int]]] = {}
 _SELECTIVE_GC_SAFETY_FACTOR = 1.12
 _SELECTIVE_GC_MIN_RESERVE_BYTES = 15 * 1024**3
 _SELECTIVE_GC_RESERVE_FRACTION = 0.09
+# When SM100 FP8 PSUM frozen experts eliminate transient BF16 MoE buffers (~3.8 GiB), a tighter reserve is safe.
+_SELECTIVE_GC_FP8_MIN_RESERVE_BYTES = 12 * 1024**3
+_SELECTIVE_GC_FP8_RESERVE_FRACTION = 0.065
 
 
 def _active_selective_gc() -> _SelectiveGCState | None:
@@ -207,6 +211,9 @@ def _plan_selective_gc_schedule(
         and getattr(config, "_attn_implementation", None) == INKLING2_RELATIVE_FLEX
         and torch.cuda.get_device_capability(device)[0] >= 10
     )
+    has_sm100_fp8_frozen = any(
+        getattr(getattr(layer, "mlp", None), "_sm100_fp8_w1", None) is not None for layer in layers
+    )
     max_skip_override = env_int("HALO_INKLING2_SELECTIVE_GC_MAX_SKIP", None)
     cache_key = None
     if budget_bytes is None and device.type == "cuda":
@@ -217,6 +224,7 @@ def _plan_selective_gc_schedule(
             max_skip_override if max_skip_override is not None else -1,
             factorized_bias,
             use_mlp_only_tier,
+            has_sm100_fp8_frozen,
         )
         cached = _selective_gc_plan_cache.get(cache_key)
         if cached is not None:
@@ -227,6 +235,10 @@ def _plan_selective_gc_schedule(
         reserve_gib = env_float("HALO_INKLING2_SELECTIVE_GC_RESERVE_GIB", None)
         if reserve_gib is not None:
             min_reserve = int(reserve_gib * (1024**3))
+        elif has_sm100_fp8_frozen:
+            min_reserve = max(
+                _SELECTIVE_GC_FP8_MIN_RESERVE_BYTES, int(total_bytes * _SELECTIVE_GC_FP8_RESERVE_FRACTION)
+            )
         else:
             min_reserve = max(_SELECTIVE_GC_MIN_RESERVE_BYTES, int(total_bytes * _SELECTIVE_GC_RESERVE_FRACTION))
         hidden = int(getattr(config, "hidden_size", 2304))
@@ -293,11 +305,12 @@ def _plan_selective_gc_schedule(
             if used + attn_cost <= budget_bytes:
                 attn_kept.append((idx, attn_cost, moe_cost))
                 used += attn_cost
-        # Phase 2: upgrade attention-kept calls to full skip (also skip MoE GC) while budget allows.
+        # Phase 2: once ALL layers have uncheckpointed attention, upgrade calls to full skip (also skip MoE GC).
         full_set: set[int] = set()
         mlp_only_set: set[int] = set()
+        can_promote_full = len(attn_kept) == len(candidates)
         for idx, _, moe_cost in attn_kept:
-            if used + moe_cost <= budget_bytes:
+            if can_promote_full and used + moe_cost <= budget_bytes:
                 full_set.add(idx)
                 used += moe_cost
             else:
@@ -646,6 +659,8 @@ def _loop_text_model_forward(upstream):
         total_dynamic_calls = len(self.layers) + (int(self.config.loop_num_passes) - 1) * (loop_end - loop_start)
         num_tokens = 0
         if can_train_opt and kwargs.get("cache") is None and not kwargs.get("use_cache"):
+            if prepare_sm100_frozen_fp8_weights(self, world_size=get_global_world_size()) > 0:
+                _selective_gc_plan_cache.clear()
             input_ids = args[0] if args else kwargs.get("input_ids")
             inputs_embeds = kwargs.get("inputs_embeds")
             ref = inputs_embeds if inputs_embeds is not None else input_ids

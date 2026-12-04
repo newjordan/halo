@@ -107,6 +107,9 @@ def fused_sigmoid_gate_mul(attn_output: torch.Tensor, gate_logits: torch.Tensor)
     return run_kernel_function(_FusedSigmoidGateMul, attn_output, gate_logits)
 
 
+_L2_ROWS_PER_CTA = 16
+
+
 @triton.jit(do_not_specialize=["n_rows", "pos_stride_b", "seq_len"])
 def _scaled_l2_clip_fwd_kernel(
     x_ptr,
@@ -122,36 +125,39 @@ def _scaled_l2_clip_fwd_kernel(
     log_n_floor,
     H: tl.constexpr,
     D: tl.constexpr,
+    BLOCK_R: tl.constexpr,
     BLOCK_D: tl.constexpr,
     HAS_SCALE: tl.constexpr,
     HAS_LOG_SCALE: tl.constexpr,
     SAVE_NORM: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
     cols = tl.arange(0, BLOCK_D)
-    mask = cols < D
-    base = (row * H + head) * D
-    x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    row_mask = rows < n_rows
+    col_mask = cols < D
+    mask = row_mask[:, None] & col_mask[None, :]
+    offsets = (rows[:, None] * H + head) * D + cols[None, :]
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     if HAS_SCALE:
-        s = tl.load(scale_ptr + head * D + cols, mask=mask, other=0.0).to(tl.float32)
-        y = x * s
+        s = tl.load(scale_ptr + head * D + cols, mask=col_mask, other=0.0).to(tl.float32)
+        y = x * s[None, :]
     else:
         y = x
-    norm = tl.sqrt(tl.sum(y * y, axis=0))
+    norm = tl.sqrt(tl.sum(y * y, axis=1))
     if SAVE_NORM:
-        tl.store(norm_ptr + row * H + head, norm)
+        tl.store(norm_ptr + rows * H + head, norm, mask=row_mask)
     clip = tl.minimum(threshold / (norm + _L2_EPS_CONST), 1.0)
-    out = y * clip
+    out = y * clip[:, None]
     if HAS_LOG_SCALE:
-        b = row // seq_len
-        t = row % seq_len
-        pos = tl.load(pos_ptr + b * pos_stride_b + t).to(tl.float32)
+        b = rows // seq_len
+        t = rows % seq_len
+        pos = tl.load(pos_ptr + b * pos_stride_b + t, mask=row_mask, other=0).to(tl.float32)
         ratio = tl.maximum((pos + 1.0) / log_n_floor, 1.0)
         tau = 1.0 + log_alpha * tl.log(ratio)
         # Preserve intermediate output dtype rounding between l2_clip and log_scale for parity.
-        out = out.to(out_ptr.dtype.element_ty).to(tl.float32) * tau
-    tl.store(out_ptr + base + cols, out, mask=mask)
+        out = out.to(out_ptr.dtype.element_ty).to(tl.float32) * tau[:, None]
+    tl.store(out_ptr + offsets, out, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows", "pos_stride_b", "seq_len"])
@@ -171,46 +177,49 @@ def _scaled_l2_clip_bwd_kernel(
     log_n_floor,
     H: tl.constexpr,
     D: tl.constexpr,
+    BLOCK_R: tl.constexpr,
     BLOCK_D: tl.constexpr,
     HAS_SCALE: tl.constexpr,
     HAS_LOG_SCALE: tl.constexpr,
     NEED_DX: tl.constexpr,
     NEED_DSCALE: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
+    r_block = tl.program_id(0).to(tl.int64)
+    rows = r_block * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
     cols = tl.arange(0, BLOCK_D)
-    mask = cols < D
-    base = (row * H + head) * D
-    x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
-    dout = tl.load(dout_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+    row_mask = rows < n_rows
+    col_mask = cols < D
+    mask = row_mask[:, None] & col_mask[None, :]
+    offsets = (rows[:, None] * H + head) * D + cols[None, :]
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    dout = tl.load(dout_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     if HAS_LOG_SCALE:
-        b = row // seq_len
-        t = row % seq_len
-        pos = tl.load(pos_ptr + b * pos_stride_b + t).to(tl.float32)
+        b = rows // seq_len
+        t = rows % seq_len
+        pos = tl.load(pos_ptr + b * pos_stride_b + t, mask=row_mask, other=0).to(tl.float32)
         ratio = tl.maximum((pos + 1.0) / log_n_floor, 1.0)
         tau = 1.0 + log_alpha * tl.log(ratio)
-        dout = dout * tau
+        dout = dout * tau[:, None]
     if HAS_SCALE:
-        s = tl.load(scale_ptr + head * D + cols, mask=mask, other=0.0).to(tl.float32)
-        y = x * s
+        s = tl.load(scale_ptr + head * D + cols, mask=col_mask, other=0.0).to(tl.float32)
+        y = x * s[None, :]
     else:
-        s = 1.0
         y = x
-    norm = tl.load(norm_ptr + row * H + head)
+    norm = tl.load(norm_ptr + rows * H + head, mask=row_mask, other=0.0)
     denom = norm + _L2_EPS_CONST
     ratio = threshold / denom
-    if ratio < 1.0:
-        dot = tl.sum(dout * y, axis=0)
-        inv_dr = tl.where(norm > 0.0, 1.0 / (denom * norm), 0.0)
-        dy = ratio * (dout - (dot * inv_dr) * y)
-    else:
-        dy = dout
+    clipped = ratio < 1.0
+    dot = tl.sum(dout * y, axis=1)
+    inv_dr = tl.where(norm > 0.0, 1.0 / (denom * norm), 0.0)
+    dy_clip = ratio[:, None] * (dout - (dot * inv_dr)[:, None] * y)
+    dy = tl.where(clipped[:, None], dy_clip, dout)
     if NEED_DX:
-        dx = dy * s if HAS_SCALE else dy
-        tl.store(dx_ptr + base + cols, dx, mask=mask)
+        dx = dy * s[None, :] if HAS_SCALE else dy
+        tl.store(dx_ptr + offsets, dx, mask=mask)
     if NEED_DSCALE:
-        tl.store(dscale_partial_ptr + base + cols, dy * x, mask=mask)
+        ds = tl.sum(dy * x, axis=0)
+        tl.store(dscale_partial_ptr + (r_block * H + head) * D + cols, ds, mask=col_mask)
 
 
 def scaled_l2_clip_eager(
@@ -255,8 +264,9 @@ class _FusedScaledL2Clip(torch.autograd.Function):
         save_norm = ctx is not None
         norm = torch.empty((n_rows, num_heads), device=x_c.device, dtype=torch.float32) if save_norm else None
         block_d = max(16, triton.next_power_of_2(head_dim))
+        block_r = min(_L2_ROWS_PER_CTA, max(1, 2048 // block_d))
         if n_rows > 0:
-            _scaled_l2_clip_fwd_kernel[(n_rows, num_heads)](
+            _scaled_l2_clip_fwd_kernel[(triton.cdiv(n_rows, block_r), num_heads)](
                 x_c,
                 s_c if s_c is not None else x_c,
                 p_c if p_c is not None else x_c,
@@ -270,10 +280,12 @@ class _FusedScaledL2Clip(torch.autograd.Function):
                 log_n_floor,
                 H=num_heads,
                 D=head_dim,
+                BLOCK_R=block_r,
                 BLOCK_D=block_d,
                 HAS_SCALE=s_c is not None,
                 HAS_LOG_SCALE=p_c is not None,
                 SAVE_NORM=save_norm,
+                num_warps=4,
             )
         if ctx is not None:
             ctx.save_for_backward(x_c, s_c, p_c, norm)
@@ -293,12 +305,16 @@ class _FusedScaledL2Clip(torch.autograd.Function):
         need_dx = ctx.needs_input_grad[0]
         need_dscale = s_c is not None and ctx.needs_input_grad[1]
         dx = torch.empty_like(x_c) if need_dx else None
-        dscale_partial = (
-            torch.empty((n_rows, num_heads, head_dim), device=x_c.device, dtype=torch.float32) if need_dscale else None
-        )
         block_d = max(16, triton.next_power_of_2(head_dim))
+        block_r = min(_L2_ROWS_PER_CTA, max(1, 2048 // block_d))
+        n_r_blocks = triton.cdiv(n_rows, block_r)
+        dscale_partial = (
+            torch.empty((n_r_blocks, num_heads, head_dim), device=x_c.device, dtype=torch.float32)
+            if need_dscale
+            else None
+        )
         if n_rows > 0 and (need_dx or need_dscale):
-            _scaled_l2_clip_bwd_kernel[(n_rows, num_heads)](
+            _scaled_l2_clip_bwd_kernel[(n_r_blocks, num_heads)](
                 x_c,
                 s_c if s_c is not None else x_c,
                 p_c if p_c is not None else x_c,
@@ -314,11 +330,13 @@ class _FusedScaledL2Clip(torch.autograd.Function):
                 ctx.log_n_floor,
                 H=num_heads,
                 D=head_dim,
+                BLOCK_R=block_r,
                 BLOCK_D=block_d,
                 HAS_SCALE=s_c is not None,
                 HAS_LOG_SCALE=p_c is not None,
                 NEED_DX=need_dx,
                 NEED_DSCALE=need_dscale,
+                num_warps=4,
             )
         dscale = dscale_partial.sum(dim=0).to(s_c.dtype) if need_dscale else None
         return dx, dscale, None, None, None, None

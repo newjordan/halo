@@ -13,6 +13,7 @@ from halo.kernels.gradient_mode import run_kernel_function
 
 _BLOCK_S = 64
 _BLOCK_C = 64
+_DECOMP_BLOCK_S = 32
 _MAX_BLOCK_D = 128
 
 
@@ -167,9 +168,7 @@ def _dynamic_conv_bwd_dw_kernel(
             alive = alive & (is_r == 0)
 
 
-@triton.jit(
-    do_not_specialize=["batch_size", "seq_len", "num_heads", "head_dim", "hidden", "kernel_size", "restart_stride_b"]
-)
+@triton.jit(do_not_specialize=["batch_size", "seq_len", "num_heads", "head_dim", "hidden", "restart_stride_b"])
 def _decomposed_conv_fwd_kernel(
     x_ptr,
     static_w_ptr,
@@ -182,9 +181,9 @@ def _decomposed_conv_fwd_kernel(
     num_heads,
     head_dim,
     hidden,
-    kernel_size,
     restart_stride_b,
     output_scale,
+    KERNEL_SIZE: tl.constexpr,
     HAS_RESTARTS: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
     ADD_SELF_RESIDUAL: tl.constexpr,
@@ -202,31 +201,31 @@ def _decomposed_conv_fwd_kernel(
     c_idx = h * head_dim + d_idx
     alive = in_t
     restart_base = b * restart_stride_b
-    acc = tl.zeros((BLOCK_S, BLOCK_D), dtype=tl.float32)
+    out_off = (b * seq_len + t_idx)[:, None] * hidden + c_idx[None, :]
+    x_self = tl.load(x_ptr + out_off, mask=in_td, other=0.0).to(tl.float32)
+    acc = x_self if ADD_SELF_RESIDUAL else tl.zeros((BLOCK_S, BLOCK_D), dtype=tl.float32)
 
-    for lag in range(0, kernel_size):
+    for lag in tl.static_range(0, KERNEL_SIZE):
         src_t = t_idx - lag
         valid_t = (src_t >= 0) & alive
-        x_val = tl.load(
-            x_ptr + (b * seq_len + src_t)[:, None] * hidden + c_idx[None, :],
-            mask=valid_t[:, None] & in_d[None, :],
-            other=0.0,
-        ).to(tl.float32)
+        if lag == 0:
+            x_val = x_self
+        else:
+            x_val = tl.load(
+                x_ptr + (b * seq_len + src_t)[:, None] * hidden + c_idx[None, :],
+                mask=valid_t[:, None] & in_d[None, :],
+                other=0.0,
+            ).to(tl.float32)
         w_stat = tl.load(static_w_ptr + lag * hidden + c_idx, mask=in_d, other=0.0).to(tl.float32)
         w_dyn = tl.load(
-            dyn_w_ptr + ((b * seq_len + t_idx) * num_heads + h) * kernel_size + lag, mask=valid_t, other=0.0
+            dyn_w_ptr + ((b * seq_len + t_idx) * num_heads + h) * KERNEL_SIZE + lag, mask=valid_t, other=0.0
         ).to(tl.float32)
         acc += (w_stat[None, :] + w_dyn[:, None]) * x_val
-        if HAS_RESTARTS:
-            check_r = (lag < kernel_size - 1) & valid_t
-            is_r = tl.load(restarts_ptr + restart_base + src_t, mask=check_r, other=0)
+        if HAS_RESTARTS and lag < KERNEL_SIZE - 1:
+            is_r = tl.load(restarts_ptr + restart_base + src_t, mask=valid_t, other=0)
             alive = alive & (is_r == 0)
 
-    out_off = (b * seq_len + t_idx)[:, None] * hidden + c_idx[None, :]
-    if ADD_SELF_RESIDUAL:
-        res = tl.load(x_ptr + out_off, mask=in_td, other=0.0).to(tl.float32)
-        acc = (acc + res) * output_scale
-    elif HAS_RESIDUAL:
+    if HAS_RESIDUAL:
         res = tl.load(residual_ptr + out_off, mask=in_td, other=0.0).to(tl.float32)
         acc = (acc + res) * output_scale
     else:
@@ -234,9 +233,7 @@ def _decomposed_conv_fwd_kernel(
     tl.store(out_ptr + out_off, acc.to(out_ptr.dtype.element_ty), mask=in_td)
 
 
-@triton.jit(
-    do_not_specialize=["batch_size", "seq_len", "num_heads", "head_dim", "hidden", "kernel_size", "restart_stride_b"]
-)
+@triton.jit(do_not_specialize=["batch_size", "seq_len", "num_heads", "head_dim", "hidden", "restart_stride_b"])
 def _decomposed_conv_bwd_dx_kernel(
     grad_out_ptr,
     static_w_ptr,
@@ -248,9 +245,9 @@ def _decomposed_conv_bwd_dx_kernel(
     num_heads,
     head_dim,
     hidden,
-    kernel_size,
     restart_stride_b,
     output_scale,
+    KERNEL_SIZE: tl.constexpr,
     HAS_RESTARTS: tl.constexpr,
     ADD_SELF_RESIDUAL: tl.constexpr,
     BLOCK_S: tl.constexpr,
@@ -267,33 +264,34 @@ def _decomposed_conv_bwd_dx_kernel(
     c_idx = h * head_dim + d_idx
     alive = in_s
     restart_base = b * restart_stride_b
-    acc = tl.zeros((BLOCK_S, BLOCK_D), dtype=tl.float32)
+    dx_off = (b * seq_len + s_idx)[:, None] * hidden + c_idx[None, :]
+    g_self = tl.load(grad_out_ptr + dx_off, mask=in_sd, other=0.0).to(tl.float32) * output_scale
+    acc = g_self if ADD_SELF_RESIDUAL else tl.zeros((BLOCK_S, BLOCK_D), dtype=tl.float32)
 
-    for lag in range(0, kernel_size):
+    for lag in tl.static_range(0, KERNEL_SIZE):
         dst_t = s_idx + lag
-        if HAS_RESTARTS:
-            check_r = (lag > 0) & (dst_t < seq_len) & alive
+        if HAS_RESTARTS and lag > 0:
+            check_r = (dst_t < seq_len) & alive
             is_r = tl.load(restarts_ptr + restart_base + dst_t, mask=check_r, other=0)
             alive = alive & (is_r == 0)
         valid_t = (dst_t < seq_len) & alive
-        g_val = (
-            tl.load(
-                grad_out_ptr + (b * seq_len + dst_t)[:, None] * hidden + c_idx[None, :],
-                mask=valid_t[:, None] & in_d[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            * output_scale
-        )
+        if lag == 0:
+            g_val = g_self
+        else:
+            g_val = (
+                tl.load(
+                    grad_out_ptr + (b * seq_len + dst_t)[:, None] * hidden + c_idx[None, :],
+                    mask=valid_t[:, None] & in_d[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                * output_scale
+            )
         w_stat = tl.load(static_w_ptr + lag * hidden + c_idx, mask=in_d, other=0.0).to(tl.float32)
         w_dyn = tl.load(
-            dyn_w_ptr + ((b * seq_len + dst_t) * num_heads + h) * kernel_size + lag, mask=valid_t, other=0.0
+            dyn_w_ptr + ((b * seq_len + dst_t) * num_heads + h) * KERNEL_SIZE + lag, mask=valid_t, other=0.0
         ).to(tl.float32)
         acc += (w_stat[None, :] + w_dyn[:, None]) * g_val
 
-    dx_off = (b * seq_len + s_idx)[:, None] * hidden + c_idx[None, :]
-    if ADD_SELF_RESIDUAL:
-        g_self = tl.load(grad_out_ptr + dx_off, mask=in_sd, other=0.0).to(tl.float32) * output_scale
-        acc += g_self
     tl.store(dx_ptr + dx_off, acc.to(dx_ptr.dtype.element_ty), mask=in_sd)
 
 
@@ -523,7 +521,7 @@ class _DecomposedDynamicShortConv(torch.autograd.Function):
 
         if batch_size > 0 and seq_len > 0 and hidden > 0:
             block_d = _block_d(head_dim)
-            grid = (batch_size * num_heads, triton.cdiv(seq_len, _BLOCK_S), triton.cdiv(head_dim, block_d))
+            grid = (batch_size * num_heads, triton.cdiv(seq_len, _DECOMP_BLOCK_S), triton.cdiv(head_dim, block_d))
             _decomposed_conv_fwd_kernel[grid](
                 x_contig,
                 static_contig,
@@ -536,14 +534,15 @@ class _DecomposedDynamicShortConv(torch.autograd.Function):
                 num_heads,
                 head_dim,
                 hidden,
-                kernel_size,
                 restart_stride_b,
                 output_scale,
+                KERNEL_SIZE=kernel_size,
                 HAS_RESTARTS=restarts_u8 is not None,
                 HAS_RESIDUAL=res_contig is not None,
                 ADD_SELF_RESIDUAL=add_self_residual,
-                BLOCK_S=_BLOCK_S,
+                BLOCK_S=_DECOMP_BLOCK_S,
                 BLOCK_D=block_d,
+                num_warps=4,
             )
 
         if ctx is not None:
@@ -585,7 +584,7 @@ class _DecomposedDynamicShortConv(torch.autograd.Function):
         block_d = _block_d(head_dim)
 
         if needs_dx:
-            grid_dx = (batch_size * num_heads, triton.cdiv(seq_len, _BLOCK_S), triton.cdiv(head_dim, block_d))
+            grid_dx = (batch_size * num_heads, triton.cdiv(seq_len, _DECOMP_BLOCK_S), triton.cdiv(head_dim, block_d))
             _decomposed_conv_bwd_dx_kernel[grid_dx](
                 grad_contig,
                 static_contig,
@@ -597,13 +596,14 @@ class _DecomposedDynamicShortConv(torch.autograd.Function):
                 num_heads,
                 head_dim,
                 hidden,
-                kernel_size,
                 ctx.restart_stride_b,
                 ctx.output_scale,
+                KERNEL_SIZE=kernel_size,
                 HAS_RESTARTS=has_restarts,
                 ADD_SELF_RESIDUAL=ctx.add_self_residual,
-                BLOCK_S=_BLOCK_S,
+                BLOCK_S=_DECOMP_BLOCK_S,
                 BLOCK_D=block_d,
+                num_warps=4,
             )
 
         if needs_dstatic or needs_ddyn:

@@ -152,6 +152,7 @@ def test_inkling2_elementwise_triton_kernels_compile_for_sm100():
             constexprs={
                 "H": 24,
                 "D": 128,
+                "BLOCK_R": 16,
                 "BLOCK_D": 128,
                 "HAS_SCALE": True,
                 "HAS_LOG_SCALE": True,
@@ -178,6 +179,7 @@ def test_inkling2_elementwise_triton_kernels_compile_for_sm100():
             constexprs={
                 "H": 24,
                 "D": 128,
+                "BLOCK_R": 16,
                 "BLOCK_D": 128,
                 "HAS_SCALE": True,
                 "HAS_LOG_SCALE": True,

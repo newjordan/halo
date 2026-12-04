@@ -123,12 +123,15 @@ class StaticLayerGraphCache:
             gc.collect()
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
-            graphed = torch.cuda.make_graphed_callables(
-                wrapper,
-                sample_args,
-                num_warmup_iters=self.warmup_iters,
-                allow_unused_input=True,
-            )
+            autocast_active = torch.is_autocast_enabled("cuda")
+            autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_active else None
+            with torch.amp.autocast("cuda", enabled=autocast_active, dtype=autocast_dtype, cache_enabled=False):
+                graphed = torch.cuda.make_graphed_callables(
+                    wrapper,
+                    sample_args,
+                    num_warmup_iters=self.warmup_iters,
+                    allow_unused_input=True,
+                )
             self._capturing = False
             for p in trainable_params:
                 p.grad = None

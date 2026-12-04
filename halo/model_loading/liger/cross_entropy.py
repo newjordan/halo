@@ -16,6 +16,7 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from transformers.loss import loss_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.softcap_flce import align64_softcap_flce_sum, supports_align64_softcap_flce
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -115,18 +116,30 @@ def fused_head_ce_sum(
     targets: torch.Tensor,
     *,
     frozen_head: bool = False,
+    return_predicted_tokens: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The fp32 cross-entropy summed over the rows of ``hidden`` under ``transform.project(head, hidden)``, and each
     supervised row's argmax (``-1`` when ignored), through Liger's fused linear cross-entropy: a loop over row chunks,
     each a head GEMM and a Triton cross-entropy kernel that writes the gradients in the forward, so no ``[N, V]`` logits
     plane exists. A logit scale needs a bias-free head; the softcap runs in the cross-entropy kernel. ``frozen_head``
     leaves the head out of the graph, as Liger keys the weight gradient on the weight's ``requires_grad``."""
-    weight, bias = transform.kept_rows(head.weight, head.bias)
-    if frozen_head:
-        weight, bias = weight.detach(), None if bias is None else bias.detach()
     fused_hidden = transform.scale_hidden(hidden)
     if transform.logit_scale is not None:
         fused_hidden = fused_hidden * transform.logit_scale
+    if supports_align64_softcap_flce(fused_hidden, head.weight, head.bias, transform.vocab_size):
+        weight_full = head.weight.detach() if frozen_head else head.weight
+        return align64_softcap_flce_sum(
+            fused_hidden,
+            weight_full,
+            targets,
+            valid_vocab=transform.vocab_size,
+            softcap=transform.softcap,
+            ignore_index=LABEL_IGNORE_INDEX,
+            return_predicted_tokens=return_predicted_tokens,
+        )
+    weight, bias = transform.kept_rows(head.weight, head.bias)
+    if frozen_head:
+        weight, bias = weight.detach(), None if bias is None else bias.detach()
     chunk_mem_const = _optimal_flce_chunk_mem_const(
         fused_hidden.shape[0], weight.shape[0], weight.shape[1], fused_hidden.element_size()
     )
@@ -226,6 +239,7 @@ def _fused_transformed_causal_lm_loss(
     valid = flat_targets != LABEL_IGNORE_INDEX
     valid_count = valid.sum()
 
+    want_accuracy = bool(kwargs.get("return_token_accuracy", False))
     # Compact to supervised rows on CUDA so masked prompt tokens skip the vocab GEMM and CE kernel entirely.
     if flat_targets.numel() == 0:
         loss_sum = head(flat_hidden).sum().float() * 0.0
@@ -242,15 +256,23 @@ def _fused_transformed_causal_lm_loss(
         elif valid_idx.numel() < flat_targets.numel():
             score_targets = flat_targets.index_select(0, valid_idx)
             loss_sum, predicted = fused_head_ce_sum(
-                head, transform, flat_hidden.index_select(0, valid_idx), score_targets
+                head,
+                transform,
+                flat_hidden.index_select(0, valid_idx),
+                score_targets,
+                return_predicted_tokens=want_accuracy,
             )
             score_valid = torch.ones_like(score_targets, dtype=torch.bool)
         else:
-            loss_sum, predicted = fused_head_ce_sum(head, transform, flat_hidden, flat_targets)
+            loss_sum, predicted = fused_head_ce_sum(
+                head, transform, flat_hidden, flat_targets, return_predicted_tokens=want_accuracy
+            )
             score_targets = flat_targets
             score_valid = valid
     else:
-        loss_sum, predicted = fused_head_ce_sum(head, transform, flat_hidden, flat_targets)
+        loss_sum, predicted = fused_head_ce_sum(
+            head, transform, flat_hidden, flat_targets, return_predicted_tokens=want_accuracy
+        )
         score_targets = flat_targets
         score_valid = valid
 

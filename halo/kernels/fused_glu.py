@@ -103,8 +103,13 @@ def softcapped_silu_mul_eager(
 
 def _glu_launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
     """Keyed on the width alone, so the EP layer's small-token warmup compiles the binary a full dispatch runs. Tuned
-    on the Gemma 4 and Qwen/GLM expert widths."""
-    block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
+    on the Gemma 4, Inkling 2 (width=1152 = 9*128), and Qwen/GLM expert widths."""
+    if width <= 1024:
+        block_m, rows = 1024, 4
+    elif width % 512 != 0 and width % 128 == 0:
+        block_m, rows = 128, 16
+    else:
+        block_m, rows = 512, 8
     return (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m)), {"BLOCK_M": block_m, "ROWS": rows}
 
 

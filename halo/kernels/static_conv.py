@@ -12,8 +12,8 @@ from torch.autograd.function import once_differentiable
 from halo.kernels.dynamic_conv import _normalize_restarts
 from halo.kernels.gradient_mode import run_kernel_function
 
-_BLOCK_S = 64
-_BLOCK_C = 64
+_BLOCK_S = 32
+_BLOCK_C = 128
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -27,7 +27,7 @@ def _normalize_conv_mask(conv_mask: torch.Tensor | None, batch_size: int, seq_le
     raise ValueError(f"conv_mask must have shape ({batch_size}, {seq_len})[, 1], got {tuple(conv_mask.shape)}")
 
 
-@triton.jit(do_not_specialize=["batch_size", "seq_len", "hidden", "kernel_size", "restart_stride_b"])
+@triton.jit(do_not_specialize=["batch_size", "seq_len", "hidden", "restart_stride_b"])
 def _static_conv_fwd_kernel(
     x_ptr,
     weight_ptr,
@@ -39,9 +39,9 @@ def _static_conv_fwd_kernel(
     batch_size,
     seq_len,
     hidden,
-    kernel_size,
     restart_stride_b,
     output_scale,
+    KERNEL_SIZE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HAS_RESTARTS: tl.constexpr,
     HAS_MASK: tl.constexpr,
@@ -67,7 +67,7 @@ def _static_conv_fwd_kernel(
         acc += bias_val[None, :]
 
     alive = in_t
-    for lag in range(0, kernel_size):
+    for lag in tl.static_range(0, KERNEL_SIZE):
         src_t = t_idx - lag
         valid_t = (src_t >= 0) & alive
         valid_tc = valid_t[:, None] & in_c[None, :]
@@ -83,12 +83,11 @@ def _static_conv_fwd_kernel(
             m_val = tl.load(mask_ptr + b * seq_len + src_t, mask=valid_t, other=0)
             x_val = tl.where((m_val != 0)[:, None], x_val, 0.0)
         # Conv1d causal weight[c, K - 1 - lag] multiplies x[t - lag].
-        w_idx = c_idx * kernel_size + (kernel_size - 1 - lag)
+        w_idx = c_idx * KERNEL_SIZE + (KERNEL_SIZE - 1 - lag)
         w_val = tl.load(weight_ptr + w_idx, mask=in_c, other=0.0).to(tl.float32)
         acc += x_val * w_val[None, :]
-        if HAS_RESTARTS:
-            check_r = (lag < kernel_size - 1) & valid_t
-            is_r = tl.load(restarts_ptr + restart_base + src_t, mask=check_r, other=0)
+        if HAS_RESTARTS and lag < KERNEL_SIZE - 1:
+            is_r = tl.load(restarts_ptr + restart_base + src_t, mask=valid_t, other=0)
             alive = alive & (is_r == 0)
 
     out_off = (b * seq_len + t_idx)[:, None] * hidden + c_idx[None, :]
@@ -100,7 +99,7 @@ def _static_conv_fwd_kernel(
         tl.store(out_ptr + out_off, acc * output_scale, mask=in_tc)
 
 
-@triton.jit(do_not_specialize=["batch_size", "seq_len", "hidden", "kernel_size", "restart_stride_b"])
+@triton.jit(do_not_specialize=["batch_size", "seq_len", "hidden", "restart_stride_b"])
 def _static_conv_bwd_dx_kernel(
     grad_out_ptr,
     weight_ptr,
@@ -111,9 +110,9 @@ def _static_conv_bwd_dx_kernel(
     batch_size,
     seq_len,
     hidden,
-    kernel_size,
     restart_stride_b,
     output_scale,
+    KERNEL_SIZE: tl.constexpr,
     HAS_RESTARTS: tl.constexpr,
     HAS_MASK: tl.constexpr,
     WRITE_D_ADD_RESIDUAL: tl.constexpr,
@@ -135,13 +134,12 @@ def _static_conv_bwd_dx_kernel(
 
     conv_grad = tl.zeros((BLOCK_S, BLOCK_C), dtype=tl.float32)
     alive = in_s
-    for lag in range(0, kernel_size):
+    for lag in tl.static_range(0, KERNEL_SIZE):
         dst_t = s_idx + lag
         in_dst = dst_t < seq_len
-        if HAS_RESTARTS:  # noqa: SIM102
-            if lag > 0:
-                is_r = tl.load(restarts_ptr + restart_base + dst_t, mask=in_dst & alive, other=0)
-                alive = alive & (is_r == 0)
+        if HAS_RESTARTS and lag > 0:
+            is_r = tl.load(restarts_ptr + restart_base + dst_t, mask=in_dst & alive, other=0)
+            alive = alive & (is_r == 0)
         valid_t = in_dst & alive
         valid_tc = valid_t[:, None] & in_c[None, :]
         if lag == 0:
@@ -152,7 +150,7 @@ def _static_conv_bwd_dx_kernel(
                 mask=valid_tc,
                 other=0.0,
             ).to(tl.float32)
-        w_idx = c_idx * kernel_size + (kernel_size - 1 - lag)
+        w_idx = c_idx * KERNEL_SIZE + (KERNEL_SIZE - 1 - lag)
         w_val = tl.load(weight_ptr + w_idx, mask=in_c, other=0.0).to(tl.float32)
         conv_grad += g_val * w_val[None, :]
 
@@ -313,15 +311,16 @@ def _launch_static_conv_fwd(
         batch_size,
         seq_len,
         hidden,
-        kernel_size,
         restart_stride_b,
         output_scale,
+        KERNEL_SIZE=kernel_size,
         HAS_BIAS=bias is not None,
         HAS_RESTARTS=restarts_u8 is not None,
         HAS_MASK=mask_u8 is not None,
         HAS_ADD_RESIDUAL=add_residual is not None,
         BLOCK_S=_BLOCK_S,
         BLOCK_C=_BLOCK_C,
+        num_warps=4,
     )
     return out
 
@@ -404,14 +403,15 @@ class _FusedStaticShortConv(torch.autograd.Function):
                     batch_size,
                     seq_len,
                     hidden,
-                    kernel_size,
                     ctx.restart_stride_b,
                     ctx.output_scale,
+                    KERNEL_SIZE=kernel_size,
                     HAS_RESTARTS=restarts_u8 is not None,
                     HAS_MASK=mask_u8 is not None,
                     WRITE_D_ADD_RESIDUAL=write_dres_in_kernel,
                     BLOCK_S=_BLOCK_S,
                     BLOCK_C=_BLOCK_C,
+                    num_warps=4,
                 )
 
         dw = None

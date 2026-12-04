@@ -138,6 +138,43 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
             return super()._expert_intermediate_width()
         return self.build_frozen_bank("down_proj").in_features
 
+    _sm100_fp8_warmed_keys: set[tuple[int, int, int, int, torch.dtype, torch.device]] = set()
+
+    def _warm_expert_gemm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
+        """Warm the SM100 FP8 PSUM frozen path (instead of BF16 grouped_mm) when FP8 banks replaced BF16 storage."""
+        w1_fp8 = getattr(self, "_sm100_fp8_w1", None)
+        w2_fp8 = getattr(self, "_sm100_fp8_w2", None)
+        if w1_fp8 is not None and w2_fp8 is not None:
+            key = (self.experts_per_rank, hidden, self._expert_intermediate_width(), self.top_k, dtype, device)
+            if (
+                key not in EPInkling2MoELayer._sm100_fp8_warmed_keys
+                and not torch.cuda.is_current_stream_capturing()
+                and isinstance(self._fused_glu_mul, GluCombine)
+            ):
+                EPInkling2MoELayer._sm100_fp8_warmed_keys.add(key)
+                tokens = torch.zeros((self.top_k, hidden), device=device, dtype=dtype, requires_grad=True)
+                experts = (
+                    torch.arange(self.top_k * self.top_k, device=device, dtype=torch.long) % self.experts_per_rank
+                ).view(self.top_k, self.top_k)
+                weights = torch.full(
+                    (self.top_k, self.top_k), 1.0 / self.top_k, device=device, dtype=dtype, requires_grad=True
+                )
+                out = sm100_frozen_moe_forward(
+                    tokens,
+                    experts,
+                    weights,
+                    self.gate_up_proj,
+                    self.down_proj,
+                    self._fused_glu_mul,
+                    self.experts_per_rank,
+                    dtype,
+                    w1_fp8=w1_fp8,
+                    w2_fp8=w2_fp8,
+                )
+                torch.autograd.grad(out.sum(), (tokens, weights), allow_unused=True)
+            return
+        super()._warm_expert_gemm(device, dtype, hidden)
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -166,6 +203,8 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
                 self.experts_per_rank,
                 output_dtype,
                 recv_counts=recv_counts,
+                w1_fp8=getattr(self, "_sm100_fp8_w1", None),
+                w2_fp8=getattr(self, "_sm100_fp8_w2", None),
             )
         return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 

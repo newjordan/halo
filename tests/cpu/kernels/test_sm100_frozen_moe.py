@@ -1,16 +1,40 @@
 #!/usr/bin/env python
 """Unit tests for the Blackwell SM100 frozen-expert MoE engine (``halo/kernels/sm100_frozen_moe.py``):
-mode parsing, scatter-slot inversion & coalesced top-k reduction parity, fallback behavior on CPU /
-trainable experts / expert LoRA, and offline SM100 Triton CUBIN compilation."""
+mode parsing, scatter-slot inversion & coalesced top-k reduction parity, zero-sync GPU PSUM layout & fused
+GLU/unpermute/gather-FP8 cast parity on CUDA, fallback guards, and offline SM100 Triton CUBIN compilation."""
 
 from __future__ import annotations
 
 import pytest
 import torch
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+from triton.compiler import compile as triton_compile
 
+from halo.kernels.fused_glu import GluCombine
+from halo.kernels.lowp.deepgemm_cast_triton import GRADIENT_AMAX_FLOOR, REFERENCE_AMAX_FLOOR, TILE, cast_rows_to_fp8
+from halo.kernels.lowp.quantization import E4M3_MAX
 from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.kernels.sm100_frozen_moe import (
+    _PSUM_ALIGN,
+    _PSUM_DW_H,
+    _PSUM_GLU_ROWS,
+    _PSUM_UNPERM_H,
+    _build_psum_meta_kernel,
+    _fused_softcapped_glu_bwd_cast_fp8_psum,
+    _fused_softcapped_glu_cast_fp8_psum,
+    _map_inv_to_psum_kernel,
     _offs_to_slice_sizes,
+    _reduce_topk_psum_kernel,
+    _scatter_psum_src_kernel,
+    _softcapped_glu_bwd_cast_fp8_psum_kernel,
+    _softcapped_glu_cast_fp8_psum_kernel,
+    _weighted_gather_cast_fp8_psum_kernel,
+    _weighted_unpermute_psum_bwd_dw_kernel,
+    _weighted_unpermute_psum_fwd,
+    _weighted_unpermute_psum_fwd_kernel,
+    build_psum_layout_gpu,
     build_scatter_slot_idx,
     reduce_topk_rows,
     sm100_frozen_moe_mode,
@@ -21,9 +45,10 @@ from halo.kernels.sm100_frozen_moe import (
 def test_mode_env_parsing(monkeypatch):
     monkeypatch.delenv("HALO_SM100_FROZEN_MOE", raising=False)
     monkeypatch.delenv("HALO_SM100_FROZEN_MOE_MODE", raising=False)
-    assert sm100_frozen_moe_mode() == "off"
+    assert sm100_frozen_moe_mode() == "deepgemm_fp8"
 
     monkeypatch.setenv("HALO_SM100_FROZEN_MOE", "1")
+    monkeypatch.setenv("HALO_SM100_FROZEN_MOE_MODE", "triton_bf16")
     assert sm100_frozen_moe_mode() == "triton_bf16"
 
     monkeypatch.setenv("HALO_SM100_FROZEN_MOE_MODE", "deepgemm_fp8")
@@ -50,19 +75,16 @@ def test_scatter_slot_idx_and_reduce_topk_parity():
     n_sorted = sorted_token_idx.shape[0]
     assert n_sorted == num_tokens * top_k
 
-    # Check slice sizes sum to n_sorted and match bincount.
     sizes = _offs_to_slice_sizes(offs)
     assert sizes.sum().item() == n_sorted
     expected_counts = torch.bincount(experts.reshape(-1), minlength=num_experts).to(torch.int32)
     torch.testing.assert_close(sizes, expected_counts)
 
-    # Check scatter_slot_idx is exact bijection inverting inv_map and matches sorted_token_idx.
     scatter_slot_idx = build_scatter_slot_idx(inv_map, n_sorted)
     assert scatter_slot_idx.dtype == torch.int32
     assert torch.equal(scatter_slot_idx.sort().values, torch.arange(n_sorted, dtype=torch.int32))
     torch.testing.assert_close((scatter_slot_idx // top_k).long(), sorted_token_idx)
 
-    # Check coalesced fp32 top-k reduction matches weighted index_add reference.
     expert_out = torch.randn(n_sorted, hidden, dtype=torch.bfloat16)
     weighted = expert_out * sorted_weights.unsqueeze(-1)
     scattered = torch.empty_like(weighted)
@@ -78,10 +100,299 @@ def test_supports_sm100_frozen_moe_guards():
     tokens = torch.randn(4, 128, dtype=torch.bfloat16)
     w1 = torch.randn(4, 128, 256, dtype=torch.bfloat16)
     w2 = torch.randn(4, 128, 128, dtype=torch.bfloat16)
-    # CPU tensors must return False cleanly.
     assert not supports_sm100_frozen_moe(tokens, w1, w2, mode="triton_bf16")
     assert not supports_sm100_frozen_moe(tokens, w1, w2, mode="deepgemm_fp8")
     assert not supports_sm100_frozen_moe(tokens, w1, w2, mode="off")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_psum_layout_and_bf16_kernels_cuda_parity():
+    """Verify zero-sync PSUM layout (incl. empty experts & unsorted router top-k), fused weighted unpermute
+    (fwd + d_sorted_weights -> weights.grad via _CountingSort), and top-k reduction against an independent
+    per-token eager MoE reference on any CUDA GPU."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(11)
+    num_tokens, top_k, num_experts, hidden = 37, 8, 16, 256
+    # Leave experts 3 and 7 deliberately empty, and pick distinct unsorted experts per token.
+    pool = torch.tensor([e for e in range(num_experts) if e not in (3, 7)], device=device)
+    experts = torch.stack([pool[torch.randperm(pool.numel(), device=device)[:top_k]] for _ in range(num_tokens)])
+    tokens = torch.randn((num_tokens, hidden), device=device, dtype=torch.bfloat16)
+    weights = torch.rand((num_tokens, top_k), device=device, dtype=torch.bfloat16, requires_grad=True)
+    expert_w = torch.randn((num_experts, hidden, hidden), device=device, dtype=torch.bfloat16) * (hidden**-0.5)
+
+    sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+        experts, weights, num_experts, None
+    )
+    psum_ends, src_tok_psum, weights_psum, psum_inv_map, m_cap = build_psum_layout_gpu(
+        offs, sorted_token_idx, sorted_expert_ids, sorted_weights, inv_map, num_experts
+    )
+
+    counts = torch.diff(offs.cpu(), prepend=torch.zeros(1, dtype=offs.dtype)).tolist()
+    pe_cpu = psum_ends.cpu().tolist()
+    prev = 0
+    seg_bounds: list[tuple[int, int]] = []
+    for e, c in enumerate(counts):
+        start = 0 if e == 0 else ((prev + 127) // 128) * 128
+        assert pe_cpu[e] == start + c, f"expert {e}: expected end {start + c}, got {pe_cpu[e]}"
+        seg_bounds.append((start, pe_cpu[e]))
+        prev = pe_cpu[e]
+    assert prev <= m_cap
+
+    # Critical bijection invariant: psum_inv_map[t, k] MUST map back to token t and its exact sorted expert weight!
+    expected_tok = torch.arange(num_tokens, device=device, dtype=torch.int32)[:, None].expand(num_tokens, top_k)
+    assert torch.equal(src_tok_psum[psum_inv_map.long()], expected_tok)
+    torch.testing.assert_close(weights_psum[psum_inv_map.long()], sorted_weights[inv_map].float(), atol=0.0, rtol=0.0)
+
+    # Populate d2_psum per expert (leaving padding rows poisoned with NaN to prove padding is never read!).
+    d2_psum = torch.full((m_cap, hidden), float("nan"), device=device, dtype=torch.bfloat16)
+    for e, (start, end) in enumerate(seg_bounds):
+        if end > start:
+            tok_e = src_tok_psum[start:end].long()
+            d2_psum[start:end] = tokens[tok_e] @ expert_w[e]
+
+    out = _weighted_unpermute_psum_fwd(d2_psum, weights_psum, psum_inv_map)
+
+    # Independent eager PyTorch reference in original unsorted router order.
+    tokens_ref = tokens.detach().clone().requires_grad_(True)
+    weights_ref = weights.detach().clone().requires_grad_(True)
+    ref_out = torch.zeros((num_tokens, hidden), device=device, dtype=torch.float32)
+    for t in range(num_tokens):
+        for k in range(top_k):
+            e = int(experts[t, k].item())
+            ref_out[t] = ref_out[t] + weights_ref[t, k].float() * (tokens_ref[t] @ expert_w[e]).float()
+    ref_out_bf16 = ref_out.to(torch.bfloat16)
+    torch.testing.assert_close(out, ref_out_bf16, atol=2e-2, rtol=2e-2)
+
+    grad_out = torch.randn_like(out)
+    (ref_out_bf16 * grad_out).sum().backward()
+
+    # Verify d_sorted_weights -> _CountingSort.backward -> weights.grad matches router-order weights_ref.grad!
+    n_sorted = int(sorted_weights.shape[0])
+    d_sorted_weights = torch.zeros_like(sorted_weights)
+    _weighted_unpermute_psum_bwd_dw_kernel[(num_tokens,)](
+        grad_out,
+        d2_psum,
+        inv_map.contiguous(),
+        psum_inv_map.contiguous(),
+        d_sorted_weights,
+        num_tokens,
+        n_sorted,
+        hidden,
+        TOP_K=top_k,
+        K_PAD=triton.next_power_of_2(top_k),
+        BLOCK_H=_PSUM_DW_H,
+        num_warps=4,
+    )
+    (d_weights_ours,) = torch.autograd.grad(sorted_weights, weights, grad_outputs=d_sorted_weights)
+    assert (d_weights_ours.float() - weights_ref.grad.float()).norm() / weights_ref.grad.float().norm().clamp(
+        min=1e-6
+    ) < 1e-2
+    torch.testing.assert_close(d_weights_ours, weights_ref.grad, atol=1.5e-1, rtol=3e-2)
+
+    # Verify d_tokens reduction over PSUM slots matches tokens_ref.grad.
+    d_tok_psum = torch.full((m_cap, hidden), float("nan"), device=device, dtype=torch.bfloat16)
+    for e, (start, end) in enumerate(seg_bounds):
+        if end > start:
+            tok_e = src_tok_psum[start:end].long()
+            g_e = (grad_out[tok_e].float() * weights_psum[start:end, None]).to(torch.bfloat16)
+            d_tok_psum[start:end] = g_e @ expert_w[e].t()
+    d_tokens = torch.empty((num_tokens, hidden), device=device, dtype=torch.bfloat16)
+    _reduce_topk_psum_kernel[(num_tokens, triton.cdiv(hidden, _PSUM_UNPERM_H))](
+        d_tok_psum, psum_inv_map, d_tokens, num_tokens, hidden, TOP_K=top_k, BLOCK_H=_PSUM_UNPERM_H, num_warps=4
+    )
+    torch.testing.assert_close(d_tokens, tokens_ref.grad, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason="FP8 e4m3fn requires SM90+",
+)
+def test_psum_fp8_fused_kernels_cuda_parity():
+    """Verify fused softcapped SwiGLU+FP8 (fwd & bwd) and weighted gather+FP8 cast on SM90+."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(11)
+    num_tokens, top_k, num_experts, hidden, inter = 37, 8, 16, 256, 256
+    pool = torch.tensor([e for e in range(num_experts) if e not in (3, 7)], device=device)
+    experts = pool[torch.randint(0, pool.numel(), (num_tokens, top_k), device=device)]
+    weights = torch.rand((num_tokens, top_k), device=device, dtype=torch.bfloat16)
+    sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+        experts, weights, num_experts, None
+    )
+    _psum_ends, src_tok_psum, weights_psum, _psum_inv_map, m_cap = build_psum_layout_gpu(
+        offs, sorted_token_idx, sorted_expert_ids, sorted_weights, inv_map, num_experts
+    )
+    valid_mask = src_tok_psum >= 0
+
+    glu = GluCombine.softcapped_silu(4.0, 25.0)
+    d1_psum = torch.randn((m_cap, 2 * inter), device=device, dtype=torch.bfloat16)
+    a2_fp8, a2_sf = _fused_softcapped_glu_cast_fp8_psum(d1_psum, src_tok_psum, glu)
+    ref_glu = torch.where(valid_mask[:, None], glu.packed(d1_psum), 0.0)
+    ref_a2_fp8, ref_a2_sf = cast_rows_to_fp8(
+        ref_glu, torch.where(valid_mask, torch.arange(m_cap, device=device, dtype=torch.int32), -1), inter
+    )
+    deq_ours = (a2_fp8.float() * a2_sf.repeat_interleave(TILE, dim=1))[valid_mask]
+    deq_ref = (ref_a2_fp8.float() * ref_a2_sf.repeat_interleave(TILE, dim=1))[valid_mask]
+    assert (deq_ours - deq_ref).norm() / deq_ref.norm().clamp(min=1e-6) < 2e-2
+
+    d_glu_psum = torch.randn((m_cap, inter), device=device, dtype=torch.bfloat16)
+    dgu_fp8, dgu_sf = _fused_softcapped_glu_bwd_cast_fp8_psum(d1_psum, d_glu_psum, src_tok_psum, glu)
+    d1_req = d1_psum.detach().clone().requires_grad_(True)
+    (glu.packed(d1_req) * torch.where(valid_mask[:, None], d_glu_psum, 0.0)).sum().backward()
+    ref_dgu = torch.where(valid_mask[:, None], d1_req.grad, 0.0)
+    ref_dgu_fp8, ref_dgu_sf = cast_rows_to_fp8(
+        ref_dgu,
+        torch.where(valid_mask, torch.arange(m_cap, device=device, dtype=torch.int32), -1),
+        2 * inter,
+        GRADIENT_AMAX_FLOOR,
+    )
+    deq_bwd_ours = (dgu_fp8.float() * dgu_sf.repeat_interleave(TILE, dim=1))[valid_mask]
+    deq_bwd_ref = (ref_dgu_fp8.float() * ref_dgu_sf.repeat_interleave(TILE, dim=1))[valid_mask]
+    assert (deq_bwd_ours - deq_bwd_ref).norm() / deq_bwd_ref.norm().clamp(min=1e-6) < 2e-2
+
+    grad_out = torch.randn((num_tokens, hidden), device=device, dtype=torch.bfloat16)
+    gd2_fp8 = torch.empty((m_cap, hidden), device=device, dtype=torch.float8_e4m3fn)
+    gd2_sf = torch.empty((m_cap, hidden // TILE), device=device, dtype=torch.float32)
+    _weighted_gather_cast_fp8_psum_kernel[(triton.cdiv(m_cap, _PSUM_GLU_ROWS), hidden // TILE)](
+        grad_out,
+        src_tok_psum,
+        weights_psum,
+        gd2_fp8,
+        gd2_sf,
+        m_cap,
+        hidden,
+        ROWS=_PSUM_GLU_ROWS,
+        TILE=TILE,
+        FLOOR=GRADIENT_AMAX_FLOOR,
+        FMAX=E4M3_MAX,
+        num_warps=1,
+    )
+    safe_tok = src_tok_psum.clamp(min=0).long()
+    ref_gd2 = torch.where(valid_mask[:, None], grad_out[safe_tok].float() * weights_psum[:, None], 0.0)
+    deq_gd2 = (gd2_fp8.float() * gd2_sf.repeat_interleave(TILE, dim=1))[valid_mask]
+    assert (deq_gd2 - ref_gd2[valid_mask]).norm() / ref_gd2[valid_mask].norm().clamp(min=1e-6) < 5e-2
+
+
+def test_psum_triton_kernels_compile_for_sm100():
+    """Verify every PSUM DeepGEMM FP8 Triton helper compiles offline to a real Blackwell SM100 cubin."""
+    target = GPUTarget("cuda", 100, 32)
+    specs = [
+        ASTSource(
+            fn=_build_psum_meta_kernel,
+            signature={"offs_ptr": "*i32", "psum_ends_ptr": "*i32", "shifts_ptr": "*i32", "num_experts": "i32"},
+            constexprs={"E_PAD": 128, "ALIGN": _PSUM_ALIGN},
+        ),
+        ASTSource(
+            fn=_scatter_psum_src_kernel,
+            signature={
+                "sorted_tok_ptr": "*i64",
+                "sorted_exp_ptr": "*i32",
+                "sorted_w_ptr": "*bf16",
+                "shifts_ptr": "*i32",
+                "src_tok_psum_ptr": "*i32",
+                "weights_psum_ptr": "*fp32",
+                "n_sorted": "i32",
+            },
+            constexprs={"BLOCK": 1024},
+        ),
+        ASTSource(
+            fn=_map_inv_to_psum_kernel,
+            signature={
+                "inv_map_ptr": "*i64",
+                "sorted_exp_ptr": "*i64",
+                "shifts_ptr": "*i32",
+                "psum_inv_ptr": "*i32",
+                "n_slots": "i32",
+                "n_sorted": "i32",
+            },
+            constexprs={"BLOCK": 1024},
+        ),
+        ASTSource(
+            fn=_softcapped_glu_cast_fp8_psum_kernel,
+            signature={
+                "gate_up_ptr": "*bf16",
+                "src_tok_psum_ptr": "*i32",
+                "out_fp8_ptr": "*fp8e4nv",
+                "out_sf_ptr": "*fp32",
+                "m_cap": "i32",
+                "inter": "i32",
+                "gate_cap": "fp32",
+                "inv_gate_cap": "fp32",
+                "up_cap": "fp32",
+                "inv_up_cap": "fp32",
+            },
+            constexprs={"ROWS": _PSUM_GLU_ROWS, "TILE": TILE, "FLOOR": REFERENCE_AMAX_FLOOR, "FMAX": E4M3_MAX},
+        ),
+        ASTSource(
+            fn=_softcapped_glu_bwd_cast_fp8_psum_kernel,
+            signature={
+                "gate_up_ptr": "*bf16",
+                "d_glu_ptr": "*bf16",
+                "src_tok_psum_ptr": "*i32",
+                "out_fp8_ptr": "*fp8e4nv",
+                "out_sf_ptr": "*fp32",
+                "m_cap": "i32",
+                "inter": "i32",
+                "gate_cap": "fp32",
+                "inv_gate_cap": "fp32",
+                "up_cap": "fp32",
+                "inv_up_cap": "fp32",
+            },
+            constexprs={"ROWS": _PSUM_GLU_ROWS, "TILE": TILE, "FLOOR": GRADIENT_AMAX_FLOOR, "FMAX": E4M3_MAX},
+        ),
+        ASTSource(
+            fn=_weighted_unpermute_psum_fwd_kernel,
+            signature={
+                "d2_psum_ptr": "*bf16",
+                "weights_psum_ptr": "*fp32",
+                "psum_inv_ptr": "*i32",
+                "out_ptr": "*bf16",
+                "num_tokens": "i32",
+                "hidden": "i32",
+            },
+            constexprs={"TOP_K": 8, "BLOCK_H": _PSUM_UNPERM_H},
+        ),
+        ASTSource(
+            fn=_weighted_unpermute_psum_bwd_dw_kernel,
+            signature={
+                "grad_out_ptr": "*bf16",
+                "d2_psum_ptr": "*bf16",
+                "inv_map_ptr": "*i64",
+                "psum_inv_ptr": "*i32",
+                "d_sorted_weights_ptr": "*bf16",
+                "num_tokens": "i32",
+                "n_sorted": "i32",
+                "hidden": "i32",
+            },
+            constexprs={"TOP_K": 8, "K_PAD": 8, "BLOCK_H": _PSUM_DW_H},
+        ),
+        ASTSource(
+            fn=_weighted_gather_cast_fp8_psum_kernel,
+            signature={
+                "grad_out_ptr": "*bf16",
+                "src_tok_psum_ptr": "*i32",
+                "weights_psum_ptr": "*fp32",
+                "out_fp8_ptr": "*fp8e4nv",
+                "out_sf_ptr": "*fp32",
+                "m_cap": "i32",
+                "hidden": "i32",
+            },
+            constexprs={"ROWS": _PSUM_GLU_ROWS, "TILE": TILE, "FLOOR": GRADIENT_AMAX_FLOOR, "FMAX": E4M3_MAX},
+        ),
+        ASTSource(
+            fn=_reduce_topk_psum_kernel,
+            signature={
+                "d_tok_psum_ptr": "*bf16",
+                "psum_inv_ptr": "*i32",
+                "d_tokens_ptr": "*bf16",
+                "num_tokens": "i32",
+                "hidden": "i32",
+            },
+            constexprs={"TOP_K": 8, "BLOCK_H": _PSUM_UNPERM_H},
+        ),
+    ]
+    for src in specs:
+        compiled = triton_compile(src, target=target)
+        assert compiled.asm.get("cubin")
 
 
 if __name__ == "__main__":

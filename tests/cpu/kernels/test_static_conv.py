@@ -96,7 +96,6 @@ def test_static_short_conv_triton_kernels_compile_for_sm100():
         "batch_size": "i32",
         "seq_len": "i32",
         "hidden": "i32",
-        "kernel_size": "i32",
         "restart_stride_b": "i32",
         "output_scale": "fp32",
     }
@@ -104,24 +103,26 @@ def test_static_short_conv_triton_kernels_compile_for_sm100():
         fn=_static_conv_fwd_kernel,
         signature={**fwd_sig, "out_ptr": "*bf16"},
         constexprs={
+            "KERNEL_SIZE": 4,
             "HAS_BIAS": False,
             "HAS_RESTARTS": True,
             "HAS_MASK": False,
             "HAS_ADD_RESIDUAL": False,
-            "BLOCK_S": 64,
-            "BLOCK_C": 64,
+            "BLOCK_S": 32,
+            "BLOCK_C": 128,
         },
     )
     fwd_res = ASTSource(
         fn=_static_conv_fwd_kernel,
         signature=fwd_sig,
         constexprs={
+            "KERNEL_SIZE": 4,
             "HAS_BIAS": False,
             "HAS_RESTARTS": False,
             "HAS_MASK": False,
             "HAS_ADD_RESIDUAL": True,
-            "BLOCK_S": 64,
-            "BLOCK_C": 64,
+            "BLOCK_S": 32,
+            "BLOCK_C": 128,
         },
     )
     bwd_dx = ASTSource(
@@ -136,16 +137,16 @@ def test_static_short_conv_triton_kernels_compile_for_sm100():
             "batch_size": "i32",
             "seq_len": "i32",
             "hidden": "i32",
-            "kernel_size": "i32",
             "restart_stride_b": "i32",
             "output_scale": "fp32",
         },
         constexprs={
+            "KERNEL_SIZE": 4,
             "HAS_RESTARTS": True,
             "HAS_MASK": False,
             "WRITE_D_ADD_RESIDUAL": True,
-            "BLOCK_S": 64,
-            "BLOCK_C": 64,
+            "BLOCK_S": 32,
+            "BLOCK_C": 128,
         },
     )
     bwd_dw = ASTSource(
