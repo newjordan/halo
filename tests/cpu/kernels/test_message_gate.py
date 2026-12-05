@@ -90,5 +90,28 @@ def test_cpu_gate_forward_and_backward_match_eager(dtype, eps):
         )
 
 
+def test_packed_up_proj_cache_handles_none_to_tensor_bias():
+    from halo.kernels.message_gate import _get_packed_qkv_mg_weights, _get_packed_up_proj  # noqa: PLC0415
+
+    fw = torch.randn(16, 4, dtype=torch.float32)
+    mw = torch.randn(16, 4, dtype=torch.float32)
+    fb = torch.randn(16, dtype=torch.float32)
+    mb = torch.randn(16, dtype=torch.float32)
+    pw0, pb0 = _get_packed_up_proj(fw, None, mw, None, torch.bfloat16)
+    assert pb0 is None and pw0.shape == (32, 4)
+    pw1, pb1 = _get_packed_up_proj(fw, fb, mw, mb, torch.bfloat16)
+    assert pb1 is not None and pb1.shape == (32,) and pw1.shape == (32, 4)
+
+    dw = tuple(torch.randn(4, 32, dtype=torch.float32) for _ in range(3))
+    fgw = tuple(torch.randn(16, 4, dtype=torch.float32) for _ in range(3))
+    mgw = tuple(torch.randn(16, 4, dtype=torch.float32) for _ in range(3))
+    none3 = (None, None, None)
+    _get_packed_qkv_mg_weights(dw, none3, fgw, none3, mgw, none3)
+    fb3 = tuple(torch.randn(16, dtype=torch.float32) for _ in range(3))
+    mb3 = tuple(torch.randn(16, dtype=torch.float32) for _ in range(3))
+    packed = _get_packed_qkv_mg_weights(dw, none3, fgw, fb3, mgw, mb3)
+    assert packed[-1] is not None and packed[-1].shape == (3, 32)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -81,8 +81,8 @@ def _get_packed_up_proj(
         if (
             r_fw() is fg_weight
             and r_mw() is mg_weight
-            and (r_fb is None if fg_bias is None else r_fb() is fg_bias)
-            and (r_mb is None if mg_bias is None else r_mb() is mg_bias)
+            and (r_fb is None if fg_bias is None else (r_fb is not None and r_fb() is fg_bias))
+            and (r_mb is None if mg_bias is None else (r_mb is not None and r_mb() is mg_bias))
             and cached_ver == versions
         ):
             return packed_w, packed_b
@@ -106,7 +106,7 @@ def _get_packed_up_proj(
         )
         packed_b = torch.cat((fg_b_u, mg_b_u), dim=0).contiguous()
 
-    if not torch.cuda.is_current_stream_capturing():
+    if not (fg_weight.is_cuda and torch.cuda.is_current_stream_capturing()):
         if len(_packed_up_cache) >= _MAX_PACKED_UP_CACHE:
             _packed_up_cache.clear()
         _packed_up_cache[key] = (
@@ -140,7 +140,7 @@ def _get_packed_mg_v2_down_weights(
     down_wm_t = dw_c[:, width:].T.contiguous()
     tensors = (down_wh_t, down_wm_t)
 
-    if not torch.cuda.is_current_stream_capturing():
+    if not (down_weight.is_cuda and torch.cuda.is_current_stream_capturing()):
         if len(_packed_mg_v2_cache) >= _MAX_PACKED_UP_CACHE:
             _packed_mg_v2_cache.clear()
         _packed_mg_v2_cache[key] = (weakref.ref(down_weight), ver, tensors)
@@ -175,7 +175,7 @@ def _get_packed_qkv_mg_weights(
     if entry is not None:
         refs, cached_ver, packed = entry
         if cached_ver == versions and all(
-            (r is None if t is None else r() is t) for r, t in zip(refs, all_opt, strict=True)
+            (r is None if t is None else (r is not None and r() is t)) for r, t in zip(refs, all_opt, strict=True)
         ):
             return packed
 
@@ -214,7 +214,7 @@ def _get_packed_qkv_mg_weights(
     up_b_stack = torch.stack(up_b_list, dim=0).contiguous() if has_up_b else None
 
     packed = (wh0_t, wh1_t, wh2_t, wm_t_stack, dw_stack, db_stack, up_w_stack, up_w_t_stack, up_b_stack)
-    if not torch.cuda.is_current_stream_capturing():
+    if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
         if len(_packed_qkv_mg_cache) >= _MAX_PACKED_UP_CACHE:
             _packed_qkv_mg_cache.clear()
         refs = tuple(None if t is None else weakref.ref(t) for t in all_opt)
