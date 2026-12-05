@@ -12,8 +12,12 @@ from torch.autograd.function import once_differentiable
 from halo.kernels.dynamic_conv import _normalize_restarts
 from halo.kernels.gradient_mode import run_kernel_function
 
-_BLOCK_S = 32
-_BLOCK_C = 128
+# Zero-spill SM90/SM100 tile for fwd & bwd_dx (16x256 @ 8 warps = 0 stack spills vs 176B spill at 32x128 @ 4 warps).
+_BLOCK_S = 16
+_BLOCK_C = 256
+_NUM_WARPS = 8
+_DW_BLOCK_S = 32
+_DW_BLOCK_C = 128
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -320,7 +324,7 @@ def _launch_static_conv_fwd(
         HAS_ADD_RESIDUAL=add_residual is not None,
         BLOCK_S=_BLOCK_S,
         BLOCK_C=_BLOCK_C,
-        num_warps=4,
+        num_warps=_NUM_WARPS,
     )
     return out
 
@@ -411,7 +415,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
                     WRITE_D_ADD_RESIDUAL=write_dres_in_kernel,
                     BLOCK_S=_BLOCK_S,
                     BLOCK_C=_BLOCK_C,
-                    num_warps=4,
+                    num_warps=_NUM_WARPS,
                 )
 
         dw = None
@@ -419,7 +423,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
         need_w = ctx.needs_input_grad[1]
         need_b = ctx.has_bias and ctx.needs_input_grad[2]
         if (need_w or need_b) and grad_c.numel() > 0:
-            n_s_blocks = triton.cdiv(seq_len, _BLOCK_S)
+            n_s_blocks = triton.cdiv(seq_len, _DW_BLOCK_S)
             n_partials = batch_size * n_s_blocks
             if need_w:
                 dw_partial = torch.empty((n_partials, hidden, kernel_size), device=grad_c.device, dtype=torch.float32)
@@ -428,7 +432,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
                     if need_b
                     else dw_partial
                 )
-                grid = (batch_size, n_s_blocks, triton.cdiv(hidden, _BLOCK_C))
+                grid = (batch_size, n_s_blocks, triton.cdiv(hidden, _DW_BLOCK_C))
                 _static_conv_bwd_dw_partial_kernel[grid](
                     x_c,
                     grad_c,
@@ -445,8 +449,8 @@ class _FusedStaticShortConv(torch.autograd.Function):
                     COMPUTE_BIAS=need_b,
                     HAS_RESTARTS=restarts_u8 is not None,
                     HAS_MASK=mask_u8 is not None,
-                    BLOCK_S=_BLOCK_S,
-                    BLOCK_C=_BLOCK_C,
+                    BLOCK_S=_DW_BLOCK_S,
+                    BLOCK_C=_DW_BLOCK_C,
                 )
                 dw = dw_partial.sum(dim=0).reshape(ctx.weight_shape).to(ctx.weight_dtype)
                 if need_b:

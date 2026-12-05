@@ -201,7 +201,8 @@ def test_frozen_queries_dispatch_one_program_per_token_and_hidden_tile():
     tokens, hidden = 67, 259
     blocks = torch.zeros(tokens, 2, hidden, requires_grad=True)
     partial = torch.zeros(tokens, hidden, requires_grad=True)
-    queries = torch.zeros(3, hidden)
+    # General multi-query (Q=2) uses the unfused prep + tiled dx_only path.
+    queries = torch.zeros(2, hidden)
     with mock.patch.multiple(
         block_residual,
         _block_residual_fwd_kernel=mock.DEFAULT,
@@ -214,6 +215,29 @@ def test_frozen_queries_dispatch_one_program_per_token_and_hidden_tile():
         expected_tiles = (hidden + block_residual._BWD_DX_BLOCK_H - 1) // block_residual._BWD_DX_BLOCK_H
         kernels["_block_residual_bwd_dx_only_kernel"].__getitem__.assert_called_once_with((tokens, expected_tiles))
         kernels["_block_residual_bwd_dx_dq_kernel"].__getitem__.assert_not_called()
+
+    # Inkling-2 fast paths (Q in {1, 3, 4}, hidden <= 4096) use single-pass forward + single-kernel fused backward.
+    for q_cnt, fwd_name, bwd_name in (
+        (1, "_block_residual_fwd_q1_1pass_kernel", "_block_residual_bwd_fused_q1_reg_kernel"),
+        (3, "_block_residual_fwd_q3_1pass_kernel", "_block_residual_bwd_fused_q3_1pass_kernel"),
+        (4, "_block_residual_fwd_q4_1pass_kernel", "_block_residual_bwd_fused_q4_1pass_kernel"),
+    ):
+        q_fast = torch.zeros(q_cnt, hidden)
+        with mock.patch.multiple(
+            block_residual,
+            **{
+                fwd_name: mock.DEFAULT,
+                bwd_name: mock.DEFAULT,
+                "_block_residual_bwd_prep_kernel": mock.DEFAULT,
+                "_block_residual_bwd_dx_dq_kernel": mock.DEFAULT,
+            },
+        ) as kernels:
+            out = block_residual.fused_block_attention_residual(blocks, partial, q_fast)
+            torch.autograd.grad(out, (blocks, partial), torch.ones_like(out))
+            kernels[fwd_name].__getitem__.assert_called_once_with((tokens,))
+            kernels[bwd_name].__getitem__.assert_called_once_with((tokens,))
+            kernels["_block_residual_bwd_prep_kernel"].__getitem__.assert_not_called()
+            kernels["_block_residual_bwd_dx_dq_kernel"].__getitem__.assert_not_called()
 
 
 @pytest.mark.parametrize("embedding_dtype", [torch.bfloat16, torch.float32])

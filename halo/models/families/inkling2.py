@@ -729,6 +729,12 @@ def _loop_text_model_forward(upstream):
                 )
                 return MoeModelOutputWithPast(last_hidden_state=hidden_out, cache=None)
 
+        # Evict any captured short-sequence CUDA Graph private pool before running an ungraphed/longer eager pass
+        # (prevents multi-dozen-GiB private pools from lingering into >8192-token or padded GRPO/DPO/eval steps).
+        graph_cache = get_inkling2_graph_cache()
+        if graph_cache.num_captured > 0 and not graph_cache.is_capturing:
+            graph_cache.clear(count_eviction=True)
+
         if not should_defer and selective_state is None:
             return upstream(self, *args, **kwargs)
         previous_defer = getattr(message_input, _DEFER_MESSAGE_READ_ATTR, False)

@@ -14,7 +14,11 @@ from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGr
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.inkling2_router import fused_inkling2_topk_router, supports_fused_inkling2_router
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
-from halo.kernels.sm100_frozen_moe import sm100_frozen_moe_forward, supports_sm100_frozen_moe
+from halo.kernels.sm100_frozen_moe import (
+    restore_sm100_frozen_bf16_weights,
+    sm100_frozen_moe_forward,
+    supports_sm100_frozen_moe,
+)
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's per-expert global scale.
@@ -206,17 +210,20 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
                 w1_fp8=getattr(self, "_sm100_fp8_w1", None),
                 w2_fp8=getattr(self, "_sm100_fp8_w2", None),
             )
+        restore_sm100_frozen_bf16_weights(self)
         return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
     def _expert_base_proj(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
         if not self.has_frozen_banks:
+            restore_sm100_frozen_bf16_weights(self)
             return super()._expert_base_proj(x, weight_attr, offs, out_dtype)
         return frozen_bank_grouped_mm(x.to(out_dtype), self.build_frozen_bank(weight_attr), offs=offs)
 
     def _expert_base_proj_single(self, idx: int, x: torch.Tensor, weight_attr: str) -> torch.Tensor:
         if not self.has_frozen_banks:
+            restore_sm100_frozen_bf16_weights(self)
             return super()._expert_base_proj_single(idx, x, weight_attr)
         with torch.no_grad():
             weight = self.build_frozen_bank(weight_attr).dequantize_linear(idx, idx + 1)[0]

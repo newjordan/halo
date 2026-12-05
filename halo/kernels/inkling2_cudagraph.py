@@ -33,13 +33,18 @@ def _tensor_signature(t: torch.Tensor) -> tuple[tuple[int, ...], torch.dtype, to
 class StaticLayerGraphCache:
     """Per-signature cache of ``torch.cuda.make_graphed_callables`` wrappers with automatic eager fallback."""
 
-    def __init__(self, *, max_entries: int | None = None, warmup_iters: int = 2):
+    def __init__(
+        self, *, max_entries: int | None = None, warmup_iters: int = 2, max_evictions: int | None = None
+    ):
         env_max = env_int("HALO_INKLING2_CUDAGRAPH_MAX_ENTRIES", None)
         self.max_entries = env_max if env_max is not None else (max_entries if max_entries is not None else 1)
+        env_evict = env_int("HALO_INKLING2_CUDAGRAPH_MAX_EVICTIONS", None)
+        self.max_evictions = env_evict if env_evict is not None else (max_evictions if max_evictions is not None else 3)
         self.warmup_iters = max(1, int(warmup_iters))
         self._graphs: dict[tuple[Any, ...], Callable[..., Any]] = {}
         self._seen_counts: dict[tuple[Any, ...], int] = {}
         self._failed_keys: set[tuple[Any, ...]] = set()
+        self._evictions: int = 0
         self._capturing: bool = False
 
     @property
@@ -54,14 +59,21 @@ class StaticLayerGraphCache:
     def is_capturing(self) -> bool:
         return self._capturing
 
-    def clear(self) -> None:
+    def clear(self, *, count_eviction: bool = False) -> None:
+        had_graphs = bool(self._graphs)
         self._graphs.clear()
-        self._seen_counts.clear()
-        self._failed_keys.clear()
+        if count_eviction:
+            if had_graphs:
+                self._evictions += 1
+        else:
+            self._seen_counts.clear()
+            self._failed_keys.clear()
+            self._evictions = 0
         self._capturing = False
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if had_graphs:
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     def make_key(self, owner_id: int, call_idx: int, tensor_args: tuple[torch.Tensor, ...]) -> tuple[Any, ...]:
         return (owner_id, call_idx, tuple(_tensor_signature(t) for t in tensor_args))
@@ -103,8 +115,13 @@ class StaticLayerGraphCache:
         if self._graphs and len(self._graphs) >= self.max_entries:
             # Release prior shape's private graph memory pool before capturing a new shape.
             self._graphs.clear()
+            self._evictions += 1
             gc.collect()
             torch.cuda.empty_cache()
+
+        # Stop capturing on continuously varying sequence lengths (e.g. unpacked GRPO/DPO) to avoid pool churn.
+        if self.max_evictions > 0 and self._evictions >= self.max_evictions:
+            return call_fn(*tensor_args)
 
         try:
 

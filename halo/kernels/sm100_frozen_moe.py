@@ -597,10 +597,10 @@ class _TritonFrozenGroupedMM(Function):
         return grad_x, None, None
 
 
-def _pack_frozen_fp8_weight(
+def _pack_frozen_fp8_weight_with_sf(
     w: torch.Tensor,
-) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
-    """Quantize frozen ``[E, K, N]`` BF16 weight to 128x128 FP8 and pre-pack SM100 TMA-aligned UE8M0 SFs once."""
+) -> tuple[tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
+    """Quantize frozen ``[E, K, N]`` BF16 weight to 128x128 FP8, pre-pack TMA-aligned UE8M0 SFs, and keep raw ``sf``."""
     deep_gemm, _ = _deep_gemm()
     data, sf = cast_weight_blocks_to_fp8(w)
     num_experts, k, n = data.shape
@@ -608,7 +608,49 @@ def _pack_frozen_fp8_weight(
         sf.transpose(1, 2).contiguous(), n, k, (1, 128, 128), num_experts, False, False
     )
     sfb_bwd = deep_gemm.transform_sf_into_required_layout(sf, k, n, (1, 128, 128), num_experts, False, False)
-    return (data.transpose(1, 2), sfb_fwd), (data, sfb_bwd)
+    return ((data.transpose(1, 2), sfb_fwd), (data, sfb_bwd)), sf
+
+
+def _pack_frozen_fp8_weight(
+    w: torch.Tensor,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    """Quantize frozen ``[E, K, N]`` BF16 weight to 128x128 FP8 and pre-pack SM100 TMA-aligned UE8M0 SFs once."""
+    packed, _ = _pack_frozen_fp8_weight_with_sf(w)
+    return packed
+
+
+def dequantize_sm100_fp8_weight(data: torch.Tensor, sf: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Reconstruct ``[E, K, N]`` BF16/FP16 weight from 128x128 block-quantized FP8 ``data`` and fp32 ``sf``."""
+    num_experts, k, n = data.shape
+    return (
+        data.to(torch.float32).view(num_experts, k // TILE, TILE, n // TILE, TILE) * sf[:, :, None, :, None]
+    ).reshape(num_experts, k, n).to(dtype)
+
+
+def restore_sm100_frozen_bf16_weights(mlp: nn.Module) -> bool:
+    """Restore BF16 storage on ``gate_up_proj``/``down_proj`` from cached FP8 banks if storage was released."""
+    restored = False
+    for attr, fp8_attr, sf_attr in (
+        ("gate_up_proj", "_sm100_fp8_w1", "_sm100_fp8_w1_sf"),
+        ("down_proj", "_sm100_fp8_w2", "_sm100_fp8_w2_sf"),
+    ):
+        w = getattr(mlp, attr, None)
+        if not isinstance(w, torch.Tensor) or w.untyped_storage().size() != 0:
+            continue
+        packed = getattr(mlp, fp8_attr, None)
+        sf = getattr(mlp, sf_attr, None)
+        if packed is None or sf is None:
+            continue
+        data_ekn = packed[1][0]
+        deq = dequantize_sm100_fp8_weight(data_ekn, sf, w.dtype)
+        w.data.untyped_storage().resize_(deq.untyped_storage().nbytes())
+        w.data.copy_(deq)
+        restored = True
+    return restored
+
+
+def _restore_bf16_state_dict_pre_hook(module: nn.Module, prefix: str, keep_vars: bool) -> None:
+    restore_sm100_frozen_bf16_weights(module)
 
 
 def _get_cached_fp8_frozen_weight(
@@ -666,8 +708,11 @@ def prepare_sm100_frozen_fp8_weights(text_model: nn.Module, *, world_size: int =
             return 0
         if w1.shape[1] % 128 != 0 or w1.shape[2] % 128 != 0 or w2.shape[1] % 128 != 0 or w2.shape[2] % 128 != 0:
             continue
-        mlp._sm100_fp8_w1 = _pack_frozen_fp8_weight(w1)
-        mlp._sm100_fp8_w2 = _pack_frozen_fp8_weight(w2)
+        mlp._sm100_fp8_w1, mlp._sm100_fp8_w1_sf = _pack_frozen_fp8_weight_with_sf(w1)
+        mlp._sm100_fp8_w2, mlp._sm100_fp8_w2_sf = _pack_frozen_fp8_weight_with_sf(w2)
+        if not getattr(mlp, "_sm100_fp8_state_dict_hook_registered", False):
+            mlp.register_state_dict_pre_hook(_restore_bf16_state_dict_pre_hook)
+            mlp._sm100_fp8_state_dict_hook_registered = True
         if drop_bf16:
             w1.data.untyped_storage().resize_(0)
             w2.data.untyped_storage().resize_(0)

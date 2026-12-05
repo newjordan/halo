@@ -17,6 +17,9 @@ from halo.kernels.gradient_mode import run_kernel_function
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _BLEND_BLOCK = 1024
 _MAX_PACKED_UP_CACHE = 256
+_RANK64_V2_RANK = 64
+_SPLIT_LO_WIDTH = 2048
+_SPLIT_MAX_WIDTH = 4096
 # Cache of packed [fg_w; mg_w] and [fg_b; mg_b] in up_dtype keyed by (id(fg_w), id(mg_w), up_dtype, device).
 # Eliminates 768 redundant fp32->bf16 weight/bias casts + 288 GEMM launches + 96 add kernels per Inkling-2-Mini step.
 _packed_up_cache: dict[
@@ -30,6 +33,11 @@ _packed_up_cache: dict[
         torch.Tensor,
         torch.Tensor | None,
     ],
+] = {}
+# Cache of contiguous transposed down-projection halves for the rank-64 fused V2 forward path.
+_packed_mg_v2_cache: dict[
+    tuple[int, torch.dtype, torch.device],
+    tuple[weakref.ref[torch.Tensor], int, tuple[torch.Tensor, torch.Tensor]],
 ] = {}
 
 
@@ -92,6 +100,32 @@ def _get_packed_up_proj(
             packed_b,
         )
     return packed_w, packed_b
+
+
+def _get_packed_mg_v2_down_weights(
+    down_weight: torch.Tensor,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return version-checked contiguous ``([H, R], [H, R])`` transposed down-projection halves in ``dtype``."""
+    key = (id(down_weight), dtype, down_weight.device)
+    ver = down_weight._version
+    entry = _packed_mg_v2_cache.get(key)
+    if entry is not None:
+        r_dw, cached_ver, tensors = entry
+        if r_dw() is down_weight and cached_ver == ver:
+            return tensors
+
+    width = down_weight.shape[1] // 2
+    dw_c = down_weight if down_weight.dtype == dtype else down_weight.to(dtype)
+    down_wh_t = dw_c[:, :width].T.contiguous()
+    down_wm_t = dw_c[:, width:].T.contiguous()
+    tensors = (down_wh_t, down_wm_t)
+
+    if not torch.cuda.is_current_stream_capturing():
+        if len(_packed_mg_v2_cache) >= _MAX_PACKED_UP_CACHE:
+            _packed_mg_v2_cache.clear()
+        _packed_mg_v2_cache[key] = (weakref.ref(down_weight), ver, tensors)
+    return tensors
 
 
 def _row_stride(tensor: torch.Tensor) -> int:
@@ -545,6 +579,291 @@ def _blend_rms_cast_backward(
     tl.store(dfg_dmg_ptr + fg_mg_base + width + cols, dz * m * (1.0 - mt * mt), mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_rows", "hs", "ms", "width"])
+def _mg_dual_rms_down_kernel(
+    h_ptr,
+    m_ptr,
+    down_wh_t_ptr,
+    down_wm_t_ptr,
+    down_b_ptr,
+    inv_h_ptr,
+    inv_m_ptr,
+    uh_ptr,
+    um_ptr,
+    gh_ptr,
+    n_rows,
+    hs,
+    ms,
+    width,
+    eps,
+    R: tl.constexpr,
+    HAS_DOWN_B: tl.constexpr,
+    SAVE_BWD: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Fused unweighted Dual-RMSNorm + rank-64 down-projection using RMSNorm linearity (eliminates 264MB gate_input)."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    r_mask = rows < n_rows
+    r_idx = tl.arange(0, R)
+
+    ss_h = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    ss_m = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc_uh = tl.zeros((BLOCK_M, R), dtype=tl.float32)
+    acc_um = tl.zeros((BLOCK_M, R), dtype=tl.float32)
+
+    for k_start in range(0, width, BLOCK_K):
+        cols = k_start + tl.arange(0, BLOCK_K)
+        c_mask = cols < width
+        rc_mask = r_mask[:, None] & c_mask[None, :]
+        h_tile = tl.load(h_ptr + rows[:, None] * hs + cols[None, :], mask=rc_mask, other=0.0).to(tl.float32)
+        ss_h += tl.sum(h_tile * h_tile, axis=1)
+        wh_tile = tl.load(down_wh_t_ptr + cols[:, None] * R + r_idx[None, :], mask=c_mask[:, None], other=0.0)
+        acc_uh = tl.dot(h_tile.to(tl.bfloat16), wh_tile, acc_uh)
+
+        m_tile = tl.load(m_ptr + rows[:, None] * ms + cols[None, :], mask=rc_mask, other=0.0).to(tl.float32)
+        ss_m += tl.sum(m_tile * m_tile, axis=1)
+        wm_tile = tl.load(down_wm_t_ptr + cols[:, None] * R + r_idx[None, :], mask=c_mask[:, None], other=0.0)
+        acc_um = tl.dot(m_tile.to(tl.bfloat16), wm_tile, acc_um)
+
+    inv_h = tl.rsqrt(ss_h / width + eps)
+    inv_m = tl.rsqrt(ss_m / width + eps)
+    u_h = acc_uh * inv_h[:, None]
+    u_m = acc_um * inv_m[:, None]
+    gh = u_h + u_m
+    if HAS_DOWN_B:
+        gh = gh + tl.load(down_b_ptr + r_idx).to(tl.float32)[None, :]
+
+    if SAVE_BWD:
+        tl.store(inv_h_ptr + rows, inv_h, mask=r_mask)
+        tl.store(inv_m_ptr + rows, inv_m, mask=r_mask)
+        tl.store(uh_ptr + rows[:, None] * R + r_idx[None, :], u_h, mask=r_mask[:, None])
+        tl.store(um_ptr + rows[:, None] * R + r_idx[None, :], u_m, mask=r_mask[:, None])
+    tl.store(gh_ptr + rows[:, None] * R + r_idx[None, :], gh.to(gh_ptr.dtype.element_ty), mask=r_mask[:, None])
+
+
+@triton.jit(do_not_specialize=["hs", "ms", "width"])
+def _blend_rms_cast_split_forward(
+    hidden_ptr,
+    message_ptr,
+    fg_mg_ptr,
+    norm_w_ptr,
+    out_ptr,
+    rstd_ptr,
+    hs,
+    ms,
+    width,
+    norm_eps,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+    SAVE_RSTD: tl.constexpr,
+):
+    """Zero-waste split-vector blend + RMSNorm + cast for 2048 < width <= 4096 (0% wasted lanes on H=2304)."""
+    row = tl.program_id(0).to(tl.int64)
+    c_lo = tl.arange(0, BLOCK_LO)
+    m_lo = c_lo < width
+    c_hi = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    m_hi = c_hi < width
+    fg_base = row * (2 * width)
+
+    h_lo = tl.load(hidden_ptr + row * hs + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    m_lo_v = tl.load(message_ptr + row * ms + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    fg_lo = tl.load(fg_mg_ptr + fg_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    mg_lo = tl.load(fg_mg_ptr + fg_base + width + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    z_lo = (1.0 - _fast_tanh(fg_lo)) * h_lo + _fast_tanh(mg_lo) * m_lo_v
+
+    h_hi = tl.load(hidden_ptr + row * hs + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    m_hi_v = tl.load(message_ptr + row * ms + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    fg_hi = tl.load(fg_mg_ptr + fg_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    mg_hi = tl.load(fg_mg_ptr + fg_base + width + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    z_hi = (1.0 - _fast_tanh(fg_hi)) * h_hi + _fast_tanh(mg_hi) * m_hi_v
+
+    rstd = tl.rsqrt((tl.sum(z_lo * z_lo, axis=0) + tl.sum(z_hi * z_hi, axis=0)) / width + norm_eps)
+    if SAVE_RSTD:
+        tl.store(rstd_ptr + row, rstd)
+
+    nw_lo = tl.load(norm_w_ptr + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    nw_hi = tl.load(norm_w_ptr + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    tl.store(out_ptr + row * width + c_lo, (z_lo * rstd * nw_lo).to(out_ptr.dtype.element_ty), mask=m_lo)
+    tl.store(out_ptr + row * width + c_hi, (z_hi * rstd * nw_hi).to(out_ptr.dtype.element_ty), mask=m_hi)
+
+
+@triton.jit(do_not_specialize=["hs", "ms", "width"])
+def _blend_rms_bwd_dfg_c_kernel(
+    hidden_ptr,
+    message_ptr,
+    fg_mg_ptr,
+    norm_w_ptr,
+    rstd_ptr,
+    grad_ptr,
+    dfg_dmg_ptr,
+    c_out_ptr,
+    hs,
+    ms,
+    width,
+    BLOCK: tl.constexpr,
+):
+    """Blend + RMSNorm backward writing only ``dfg_dmg`` and scalar ``c`` (eliminates ``dh``/``dm`` double-touch)."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < width
+    fg_base = row * (2 * width)
+    rstd = tl.load(rstd_ptr + row)
+
+    h = tl.load(hidden_ptr + row * hs + cols, mask=mask, other=0.0).to(tl.float32)
+    m = tl.load(message_ptr + row * ms + cols, mask=mask, other=0.0).to(tl.float32)
+    fg = tl.load(fg_mg_ptr + fg_base + cols, mask=mask, other=0.0).to(tl.float32)
+    mg = tl.load(fg_mg_ptr + fg_base + width + cols, mask=mask, other=0.0).to(tl.float32)
+    nw = tl.load(norm_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    dy = tl.load(grad_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+
+    ft = _fast_tanh(fg)
+    mt = _fast_tanh(mg)
+    z = (1.0 - ft) * h + mt * m
+    dyw = dy * nw
+    c = tl.sum(dyw * z, axis=0) * (rstd * rstd / width)
+    tl.store(c_out_ptr + row, c)
+    dz = (dyw - z * c) * rstd
+    tl.store(dfg_dmg_ptr + fg_base + cols, -dz * h * (1.0 - ft * ft), mask=mask)
+    tl.store(dfg_dmg_ptr + fg_base + width + cols, dz * m * (1.0 - mt * mt), mask=mask)
+
+
+@triton.jit(do_not_specialize=["hs", "ms", "width"])
+def _blend_rms_split_bwd_dfg_c_kernel(
+    hidden_ptr,
+    message_ptr,
+    fg_mg_ptr,
+    norm_w_ptr,
+    rstd_ptr,
+    grad_ptr,
+    dfg_dmg_ptr,
+    c_out_ptr,
+    hs,
+    ms,
+    width,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+):
+    """Zero-waste split-vector blend + RMSNorm bwd writing only ``dfg_dmg`` and ``c`` (0% wasted lanes on H=2304)."""
+    row = tl.program_id(0).to(tl.int64)
+    c_lo = tl.arange(0, BLOCK_LO)
+    m_lo = c_lo < width
+    c_hi = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    m_hi = c_hi < width
+    fg_base = row * (2 * width)
+    rstd = tl.load(rstd_ptr + row)
+
+    h_lo = tl.load(hidden_ptr + row * hs + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    m_lo_v = tl.load(message_ptr + row * ms + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    fg_lo = tl.load(fg_mg_ptr + fg_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    mg_lo = tl.load(fg_mg_ptr + fg_base + width + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    nw_lo = tl.load(norm_w_ptr + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    dy_lo = tl.load(grad_ptr + row * width + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    ft_lo = _fast_tanh(fg_lo)
+    mt_lo = _fast_tanh(mg_lo)
+    z_lo = (1.0 - ft_lo) * h_lo + mt_lo * m_lo_v
+    dyw_lo = dy_lo * nw_lo
+
+    h_hi = tl.load(hidden_ptr + row * hs + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    m_hi_v = tl.load(message_ptr + row * ms + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    fg_hi = tl.load(fg_mg_ptr + fg_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    mg_hi = tl.load(fg_mg_ptr + fg_base + width + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    nw_hi = tl.load(norm_w_ptr + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    dy_hi = tl.load(grad_ptr + row * width + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    ft_hi = _fast_tanh(fg_hi)
+    mt_hi = _fast_tanh(mg_hi)
+    z_hi = (1.0 - ft_hi) * h_hi + mt_hi * m_hi_v
+    dyw_hi = dy_hi * nw_hi
+
+    c = (tl.sum(dyw_lo * z_lo, axis=0) + tl.sum(dyw_hi * z_hi, axis=0)) * (rstd * rstd / width)
+    tl.store(c_out_ptr + row, c)
+    dz_lo = (dyw_lo - z_lo * c) * rstd
+    dz_hi = (dyw_hi - z_hi * c) * rstd
+    tl.store(dfg_dmg_ptr + fg_base + c_lo, -dz_lo * h_lo * (1.0 - ft_lo * ft_lo), mask=m_lo)
+    tl.store(dfg_dmg_ptr + fg_base + width + c_lo, dz_lo * m_lo_v * (1.0 - mt_lo * mt_lo), mask=m_lo)
+    tl.store(dfg_dmg_ptr + fg_base + c_hi, -dz_hi * h_hi * (1.0 - ft_hi * ft_hi), mask=m_hi)
+    tl.store(dfg_dmg_ptr + fg_base + width + c_hi, dz_hi * m_hi_v * (1.0 - mt_hi * mt_hi), mask=m_hi)
+
+
+@triton.jit(do_not_specialize=["n_rows", "width"])
+def _mg_bwd_corr_kernel(
+    dgh_ptr,
+    uh_ptr,
+    um_ptr,
+    corr_h_ptr,
+    corr_m_ptr,
+    n_rows,
+    width,
+    R: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """Algebraic-identity RMSNorm correction scalars ``dot(d_gate_hidden, u_h) / H`` and ``dot(d_gate_hidden, u_m) / H``."""
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    r_mask = rows < n_rows
+    r_idx = tl.arange(0, R)
+    dgh = tl.load(dgh_ptr + rows[:, None] * R + r_idx[None, :], mask=r_mask[:, None], other=0.0).to(tl.float32)
+    uh = tl.load(uh_ptr + rows[:, None] * R + r_idx[None, :], mask=r_mask[:, None], other=0.0)
+    um = tl.load(um_ptr + rows[:, None] * R + r_idx[None, :], mask=r_mask[:, None], other=0.0)
+    tl.store(corr_h_ptr + rows, tl.sum(dgh * uh, axis=1) / width, mask=r_mask)
+    tl.store(corr_m_ptr + rows, tl.sum(dgh * um, axis=1) / width, mask=r_mask)
+
+
+@triton.jit(do_not_specialize=["n", "hs", "ms", "width"])
+def _mg_bwd_final_1d_kernel(
+    h_ptr,
+    m_ptr,
+    fg_mg_ptr,
+    dy_ptr,
+    nw_ptr,
+    dgi_ptr,
+    inv_h_ptr,
+    inv_m_ptr,
+    rstd_ptr,
+    c_ptr,
+    corr_h_ptr,
+    corr_m_ptr,
+    dh_ptr,
+    dm_ptr,
+    n,
+    hs,
+    ms,
+    width,
+    BLOCK: tl.constexpr,
+):
+    """Single-write 1D zero-spill final ``dh``/``dm`` kernel (no reductions, no ``dh``/``dm`` double-touch)."""
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = i < n
+    row = i // width
+    col = i % width
+    pair_base = row * (2 * width)
+
+    h = tl.load(h_ptr + row * hs + col, mask=mask, other=0.0).to(tl.float32)
+    m = tl.load(m_ptr + row * ms + col, mask=mask, other=0.0).to(tl.float32)
+    fg = tl.load(fg_mg_ptr + pair_base + col, mask=mask, other=0.0).to(tl.float32)
+    mg_v = tl.load(fg_mg_ptr + pair_base + width + col, mask=mask, other=0.0).to(tl.float32)
+    dy = tl.load(dy_ptr + i, mask=mask, other=0.0).to(tl.float32)
+    nw = tl.load(nw_ptr + col, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.load(rstd_ptr + row, mask=mask, other=0.0)
+    c = tl.load(c_ptr + row, mask=mask, other=0.0)
+
+    ft = _fast_tanh(fg)
+    mt = _fast_tanh(mg_v)
+    omf = 1.0 - ft
+    z = omf * h + mt * m
+    dz = (dy * nw - z * c) * rstd
+
+    inv_h = tl.load(inv_h_ptr + row, mask=mask, other=0.0)
+    ch = tl.load(corr_h_ptr + row, mask=mask, other=0.0)
+    dgi_h = tl.load(dgi_ptr + pair_base + col, mask=mask, other=0.0).to(tl.float32)
+    tl.store(dh_ptr + i, (dz * omf + inv_h * (dgi_h - h * (inv_h * ch))).to(dh_ptr.dtype.element_ty), mask=mask)
+
+    inv_m = tl.load(inv_m_ptr + row, mask=mask, other=0.0)
+    cm = tl.load(corr_m_ptr + row, mask=mask, other=0.0)
+    dgi_m = tl.load(dgi_ptr + pair_base + width + col, mask=mask, other=0.0).to(tl.float32)
+    tl.store(dm_ptr + i, (dz * mt + inv_m * (dgi_m - m * (inv_m * cm))).to(dm_ptr.dtype.element_ty), mask=mask)
+
+
 class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
     """Fused message gate + Gemma-mode RMSNorm + output cast (eliminates fp32 post-gate activation buffer)."""
 
@@ -567,6 +886,116 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
         width = hidden.shape[-1]
         rows = hidden.numel() // width
         down_dtype = down_weight.dtype
+        use_v2 = (
+            env_flag("HALO_FUSED_MESSAGE_GATE_RANK64_V2", True)
+            and down_weight.shape[0] == _RANK64_V2_RANK
+            and down_dtype == torch.bfloat16
+            and width >= _RANK64_V2_RANK
+        )
+        nw_c = norm_weight.contiguous()
+        out = torch.empty(hidden.shape, device=hidden.device, dtype=out_dtype, memory_format=torch.contiguous_format)
+        save_bwd = ctx is not None
+        rstd = torch.empty(rows, device=hidden.device, dtype=torch.float32) if save_bwd else out
+        hs = _row_stride(hidden)
+        ms = _row_stride(message)
+
+        if use_v2:
+            down_wh_t, down_wm_t = _get_packed_mg_v2_down_weights(down_weight, torch.bfloat16)
+            gh_up = torch.empty((*hidden.shape[:-1], _RANK64_V2_RANK), device=hidden.device, dtype=torch.bfloat16)
+            if save_bwd:
+                inv_h = torch.empty(rows, device=hidden.device, dtype=torch.float32)
+                inv_m = torch.empty_like(inv_h)
+                uh = torch.empty((rows, _RANK64_V2_RANK), device=hidden.device, dtype=torch.float32)
+                um = torch.empty_like(uh)
+            else:
+                inv_h = inv_m = uh = um = gh_up
+            down_b_c = None if down_bias is None else down_bias.to(torch.bfloat16).contiguous()
+            fwd_bm = 32 if (hidden.dtype == torch.bfloat16 and message.dtype == torch.bfloat16) else 64
+            _mg_dual_rms_down_kernel[(triton.cdiv(rows, fwd_bm),)](
+                hidden,
+                message,
+                down_wh_t,
+                down_wm_t,
+                down_b_c if down_b_c is not None else down_wh_t,
+                inv_h,
+                inv_m,
+                uh,
+                um,
+                gh_up,
+                rows,
+                hs,
+                ms,
+                width,
+                eps,
+                R=_RANK64_V2_RANK,
+                HAS_DOWN_B=down_b_c is not None,
+                SAVE_BWD=save_bwd,
+                BLOCK_M=fwd_bm,
+                BLOCK_K=64,
+                num_warps=8,
+                num_stages=2,
+            )
+            packed_w, packed_b = _get_packed_up_proj(fg_weight, fg_bias, mg_weight, mg_bias, torch.bfloat16)
+            fg_mg_logits = F.linear(gh_up, packed_w, packed_b)
+            if _SPLIT_LO_WIDTH < width <= _SPLIT_MAX_WIDTH:
+                _blend_rms_cast_split_forward[(rows,)](
+                    hidden,
+                    message,
+                    fg_mg_logits,
+                    nw_c,
+                    out,
+                    rstd,
+                    hs,
+                    ms,
+                    width,
+                    norm_eps,
+                    BLOCK_LO=_SPLIT_LO_WIDTH,
+                    BLOCK_HI=max(64, triton.next_power_of_2(width - _SPLIT_LO_WIDTH)),
+                    SAVE_RSTD=save_bwd,
+                    enable_fp_fusion=False,
+                    num_warps=4,
+                )
+            else:
+                block = triton.next_power_of_2(width)
+                _blend_rms_cast_forward[(rows,)](
+                    hidden,
+                    message,
+                    fg_mg_logits,
+                    nw_c,
+                    out,
+                    rstd,
+                    hs,
+                    ms,
+                    width,
+                    norm_eps,
+                    block,
+                    SAVE_RSTD=save_bwd,
+                    enable_fp_fusion=False,
+                    num_warps=8 if block >= 2048 else 4,
+                )
+            del fg_mg_logits
+            if ctx is not None:
+                ctx.save_for_backward(
+                    hidden,
+                    message,
+                    inv_h,
+                    inv_m,
+                    rstd,
+                    gh_up,
+                    down_weight,
+                    fg_weight,
+                    fg_bias,
+                    mg_weight,
+                    mg_bias,
+                    nw_c,
+                    uh,
+                    um,
+                )
+                ctx.down_dtype = down_dtype
+                ctx.up_dtype = torch.bfloat16
+                ctx.use_v2 = True
+            return out
+
         gate_input = torch.empty((*hidden.shape[:-1], 2 * width), device=hidden.device, dtype=down_dtype)
         inv_h = inv_m = None
         if ctx is not None:
@@ -579,8 +1008,8 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
             gate_input,
             inv_h,
             inv_m,
-            _row_stride(hidden),
-            _row_stride(message),
+            hs,
+            ms,
             width,
             eps,
             block,
@@ -593,10 +1022,6 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
         packed_w, packed_b = _get_packed_up_proj(fg_weight, fg_bias, mg_weight, mg_bias, up_dtype)
         fg_mg_logits = F.linear(gh_up, packed_w, packed_b)
 
-        nw_c = norm_weight.contiguous()
-        out = torch.empty(hidden.shape, device=hidden.device, dtype=out_dtype, memory_format=torch.contiguous_format)
-        save_rstd = ctx is not None
-        rstd = torch.empty(rows, device=hidden.device, dtype=torch.float32) if save_rstd else out
         _blend_rms_cast_forward[(rows,)](
             hidden,
             message,
@@ -604,12 +1029,12 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
             nw_c,
             out,
             rstd,
-            _row_stride(hidden),
-            _row_stride(message),
+            hs,
+            ms,
             width,
             norm_eps,
             block,
-            SAVE_RSTD=save_rstd,
+            SAVE_RSTD=save_bwd,
             enable_fp_fusion=False,
             num_warps=8 if block >= 2048 else 4,
         )
@@ -631,11 +1056,121 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
             )
             ctx.down_dtype = down_dtype
             ctx.up_dtype = up_dtype
+            ctx.use_v2 = False
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad: torch.Tensor):
+        if getattr(ctx, "use_v2", False):
+            (
+                hidden,
+                message,
+                inv_h,
+                inv_m,
+                rstd,
+                gh_up,
+                down_weight,
+                fg_weight,
+                fg_bias,
+                mg_weight,
+                mg_bias,
+                nw_c,
+                uh,
+                um,
+            ) = ctx.saved_tensors
+            width = hidden.shape[-1]
+            rows = inv_h.numel()
+            hs = _row_stride(hidden)
+            ms = _row_stride(message)
+            grad_c = grad.contiguous()
+            packed_w, packed_b = _get_packed_up_proj(fg_weight, fg_bias, mg_weight, mg_bias, torch.bfloat16)
+            fg_mg_logits = F.linear(gh_up, packed_w, packed_b)
+            dfg_dmg = torch.empty_like(fg_mg_logits, memory_format=torch.contiguous_format)
+            c_buf = torch.empty(rows, device=hidden.device, dtype=torch.float32)
+            if _SPLIT_LO_WIDTH < width <= _SPLIT_MAX_WIDTH:
+                _blend_rms_split_bwd_dfg_c_kernel[(rows,)](
+                    hidden,
+                    message,
+                    fg_mg_logits,
+                    nw_c,
+                    rstd,
+                    grad_c,
+                    dfg_dmg,
+                    c_buf,
+                    hs,
+                    ms,
+                    width,
+                    BLOCK_LO=_SPLIT_LO_WIDTH,
+                    BLOCK_HI=max(64, triton.next_power_of_2(width - _SPLIT_LO_WIDTH)),
+                    enable_fp_fusion=False,
+                    num_warps=4,
+                )
+            else:
+                block = triton.next_power_of_2(width)
+                _blend_rms_bwd_dfg_c_kernel[(rows,)](
+                    hidden,
+                    message,
+                    fg_mg_logits,
+                    nw_c,
+                    rstd,
+                    grad_c,
+                    dfg_dmg,
+                    c_buf,
+                    hs,
+                    ms,
+                    width,
+                    BLOCK=block,
+                    enable_fp_fusion=False,
+                    num_warps=8 if block >= 2048 else 4,
+                )
+            d_gate_hidden = dfg_dmg @ packed_w
+            del dfg_dmg
+            corr_h = torch.empty(rows, device=hidden.device, dtype=torch.float32)
+            corr_m = torch.empty_like(corr_h)
+            _mg_bwd_corr_kernel[(triton.cdiv(rows, 64),)](
+                d_gate_hidden,
+                uh,
+                um,
+                corr_h,
+                corr_m,
+                rows,
+                width,
+                R=_RANK64_V2_RANK,
+                BLOCK_M=64,
+                num_warps=4,
+            )
+            d_gate_input = d_gate_hidden @ down_weight
+            del d_gate_hidden
+            dh = torch.empty_like(hidden, memory_format=torch.contiguous_format)
+            dm = torch.empty_like(message, memory_format=torch.contiguous_format)
+            n_elems = hidden.numel()
+            _mg_bwd_final_1d_kernel[(triton.cdiv(n_elems, _BLEND_BLOCK),)](
+                hidden,
+                message,
+                fg_mg_logits,
+                grad_c,
+                nw_c,
+                d_gate_input,
+                inv_h,
+                inv_m,
+                rstd,
+                c_buf,
+                corr_h,
+                corr_m,
+                dh,
+                dm,
+                n_elems,
+                hs,
+                ms,
+                width,
+                BLOCK=_BLEND_BLOCK,
+                enable_fp_fusion=False,
+                num_warps=4,
+            )
+            del fg_mg_logits, d_gate_input
+            return dh, dm, None, None, None, None, None, None, None, None, None, None
+
         (
             hidden,
             message,

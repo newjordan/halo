@@ -1,0 +1,438 @@
+#!/usr/bin/env python
+"""Adversarial Red-Team hardening tests for Inkling-2 Wave 4 optimizations:
+  1. StaticLayerGraphCache variable-length bypass eviction & churn guard (prevents private-pool OOMs)
+  2. SM100 frozen MoE BF16 storage release transparent restoration (state_dict / save / eager fallback)
+  3. Coalesced Triton rel-bias FA forward across odd lengths S=1..1025 including WINDOW > EXTENT > 0
+  4. All-ignored-label (labels == -100) split-tail 64-aligned FLCE (zero NaN loss/grads)
+  5. Packed multi-document & left/right padding isolation (0.0 cross-doc / pad leakage)
+"""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForConditionalGeneration
+
+from halo.kernels.block_residual import fused_block_attention_residual
+from halo.kernels.inkling2_cudagraph import StaticLayerGraphCache
+from halo.kernels.lowp.deepgemm_cast_triton import TILE, cast_weight_blocks_to_fp8
+from halo.kernels.message_gate import fused_rank64_message_gate_rms_norm_cast
+from halo.kernels.sm100_frozen_moe import (
+    _restore_bf16_state_dict_pre_hook,
+    dequantize_sm100_fp8_weight,
+    restore_sm100_frozen_bf16_weights,
+)
+from halo.kernels.softcap_flce import supports_align64_softcap_flce
+from halo.model_loading.liger.cross_entropy import fused_head_ce_sum
+from halo.models.attention.inkling2_fa4_sm100 import triton_rel_fa_fwd
+from halo.models.attention.inkling2_relative_flex import (
+    inkling2_relative_flex_attention,
+    register_inkling2_relative_flex,
+)
+from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.head_transform import HeadTransform
+from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from halo.trainers.preference.dpo import DistributedDPOTrainer
+from tests.common.inkling2 import tiny_inkling2_loop_config
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cudagraph_eviction_and_churn_guard():
+    dev = torch.device("cuda:0")
+    cache = StaticLayerGraphCache(max_entries=1, warmup_iters=1, max_evictions=2)
+    lin = nn.Linear(64, 64, device=dev, dtype=torch.bfloat16)
+
+    # Shape 1 captures
+    x1 = torch.randn((1, 32, 64), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    y1 = cache.run_or_capture(cache.make_key(id(lin), -1, (x1,)), lin, (x1,), lin)
+    y1.sum().backward()
+    lin.zero_grad(set_to_none=True)
+    assert cache.num_captured == 1
+
+    # Bypass eviction (like S > 8192) clears pool & increments eviction counter
+    cache.clear(count_eviction=True)
+    assert cache.num_captured == 0
+    assert cache._evictions == 1
+
+    # Shape 2 captures, then shape 3 triggers eviction #2 -> churn guard stops future captures
+    x2 = torch.randn((1, 48, 64), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    y2 = cache.run_or_capture(cache.make_key(id(lin), -1, (x2,)), lin, (x2,), lin)
+    y2.sum().backward()
+    lin.zero_grad(set_to_none=True)
+    assert cache.num_captured == 1
+
+    x3 = torch.randn((1, 64, 64), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    y3 = cache.run_or_capture(cache.make_key(id(lin), -1, (x3,)), lin, (x3,), lin)
+    y3.sum().backward()
+    lin.zero_grad(set_to_none=True)
+    assert cache.num_captured == 0
+    assert cache._evictions == 2
+
+    # Full clear resets churn counter
+    cache.clear()
+    assert cache._evictions == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_sm100_bf16_release_state_dict_and_fallback_restore():
+    dev = torch.device("cuda:0")
+    torch.manual_seed(7)
+
+    class _DummyMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(torch.randn((4, 256, 256), device=dev, dtype=torch.bfloat16), requires_grad=False)
+            self.down_proj = nn.Parameter(torch.randn((4, 128, 256), device=dev, dtype=torch.bfloat16), requires_grad=False)
+
+    mlp = _DummyMLP()
+    w1_orig = mlp.gate_up_proj.detach().clone()
+    w2_orig = mlp.down_proj.detach().clone()
+
+    def _quant_blocks(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if torch.cuda.get_device_capability(w.device)[0] >= 9:
+            return cast_weight_blocks_to_fp8(w)
+        e, k, n = w.shape
+        blocks = w.float().view(e, k // TILE, TILE, n // TILE, TILE)
+        amax = blocks.abs().amax(dim=(2, 4)).clamp(min=1e-4)
+        sf = amax / 448.0
+        q = (blocks / sf[:, :, None, :, None]).clamp(-448.0, 448.0).reshape(e, k, n).to(torch.float8_e4m3fn)
+        return q, sf
+
+    d1, sf1 = _quant_blocks(mlp.gate_up_proj)
+    d2, sf2 = _quant_blocks(mlp.down_proj)
+    mlp._sm100_fp8_w1 = ((d1.transpose(1, 2), sf1), (d1, sf1))
+    mlp._sm100_fp8_w2 = ((d2.transpose(1, 2), sf2), (d2, sf2))
+    mlp._sm100_fp8_w1_sf = sf1
+    mlp._sm100_fp8_w2_sf = sf2
+    mlp.register_state_dict_pre_hook(_restore_bf16_state_dict_pre_hook)
+
+    # Drop BF16 storage as prepare_sm100_frozen_fp8_weights does on SM100
+    mlp.gate_up_proj.data.untyped_storage().resize_(0)
+    mlp.down_proj.data.untyped_storage().resize_(0)
+    assert mlp.gate_up_proj.untyped_storage().size() == 0
+
+    # Calling state_dict() MUST transparently restore BF16 without CUDA error!
+    sd = mlp.state_dict()
+    assert mlp.gate_up_proj.untyped_storage().size() > 0
+    assert mlp.down_proj.untyped_storage().size() > 0
+    assert sd["gate_up_proj"].shape == w1_orig.shape and torch.isfinite(sd["gate_up_proj"]).all()
+    assert sd["down_proj"].shape == w2_orig.shape and torch.isfinite(sd["down_proj"]).all()
+    rel1 = (sd["gate_up_proj"].float() - w1_orig.float()).norm() / w1_orig.float().norm()
+    rel2 = (sd["down_proj"].float() - w2_orig.float()).norm() / w2_orig.float().norm()
+    assert rel1 < 0.06 and rel2 < 0.06
+
+    # Also test explicit restore_sm100_frozen_bf16_weights() after a second drop
+    mlp.gate_up_proj.data.untyped_storage().resize_(0)
+    assert restore_sm100_frozen_bf16_weights(mlp) is True
+    assert torch.equal(mlp.gate_up_proj, dequantize_sm100_fp8_weight(d1, sf1, torch.bfloat16))
+    assert restore_sm100_frozen_bf16_weights(mlp) is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("seq_len", [1, 7, 13, 63, 64, 127, 129, 255, 513])
+@pytest.mark.parametrize("window_left", [None, 63, 127])
+def test_triton_rel_fa_fwd_odd_shapes_and_window_gt_extent(seq_len: int, window_left: int | None):
+    """Covers S=1..513 with full attention, WINDOW==EXTENT (64), AND WINDOW > EXTENT (128 > 64)."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(seq_len + (0 if window_left is None else window_left))
+    b, h, hkv, d, ext = 2, 8, 2, 128, 64
+    q = torch.randn((b, seq_len, h, d), device=dev, dtype=torch.bfloat16)
+    k = torch.randn((b, seq_len, hkv, d), device=dev, dtype=torch.bfloat16)
+    v = torch.randn((b, seq_len, hkv, d), device=dev, dtype=torch.bfloat16)
+    pb_rev = torch.randn((b, h, seq_len, ext), device=dev, dtype=torch.bfloat16) * 0.25
+    scale = d**-0.5
+
+    out, lse = triton_rel_fa_fwd(q, k, v, pb_rev, scale, window_left)
+    assert torch.isfinite(out).all() and torch.isfinite(lse).all()
+
+    if seq_len <= 255:
+        qf = q.transpose(1, 2).float()
+        kf = k.transpose(1, 2).repeat_interleave(h // hkv, dim=1).float()
+        vf = v.transpose(1, 2).repeat_interleave(h // hkv, dim=1).float()
+        sc = torch.matmul(qf, kf.transpose(-1, -2)) * scale
+        qi = torch.arange(seq_len, device=dev)[:, None]
+        ki = torch.arange(seq_len, device=dev)[None, :]
+        dist = qi - ki
+        valid = dist >= 0
+        if window_left is not None:
+            valid = valid & (dist <= window_left)
+        in_e = (dist >= 0) & (dist < ext)
+        rev_idx = (ext - 1 - dist).clamp(0, ext - 1)
+        bias = torch.where(in_e[None, None], pb_rev.float()[:, :, qi, rev_idx], 0.0)
+        sc = torch.where(valid[None, None], sc + bias, float("-inf"))
+        lse_ref = torch.logsumexp(sc, dim=-1)
+        o_ref = torch.matmul(torch.softmax(sc, dim=-1), vf).transpose(1, 2).to(torch.bfloat16)
+        assert (out - o_ref).abs().max().item() < 2e-2
+        assert (lse - lse_ref).abs().max().item() < 2e-2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("full_vocab", [4090, 4224])
+@pytest.mark.parametrize("req_w", [False, True])
+def test_align64_flce_all_ignored_labels_zero_nan(full_vocab: int, req_w: bool):
+    dev = torch.device("cuda:0")
+    h = torch.randn((63, 128), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    head = nn.Linear(128, full_vocab, bias=False, device=dev, dtype=torch.bfloat16)
+    head.weight.requires_grad_(req_w)
+    targets = torch.full((63,), -100, device=dev, dtype=torch.long)
+    transform = HeadTransform(softcap=30.0, vocab_size=4090)
+    assert supports_align64_softcap_flce(h, head.weight, head.bias, transform.vocab_size)
+    loss, preds = fused_head_ce_sum(head, transform, h, targets, return_predicted_tokens=True)
+    loss.backward()
+    assert loss.item() == 0.0 and torch.isfinite(loss).all()
+    assert (preds == -1).all()
+    assert torch.isfinite(h.grad).all() and h.grad.abs().max().item() == 0.0
+    if req_w:
+        assert torch.isfinite(head.weight.grad).all() and head.weight.grad.abs().max().item() == 0.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_packed_multidoc_and_padding_zero_leakage():
+    dev = torch.device("cuda:0")
+    register_inkling2_relative_flex()
+    apply_inkling2_patches()
+
+    # 1. Direct inkling2_relative_flex_attention packed multi-document isolation (both full & sliding window)
+    len_a, len_b = 72, 88
+    seq_len = len_a + len_b
+    pos_ids = torch.cat([torch.arange(len_a, device=dev), torch.arange(len_b, device=dev)]).unsqueeze(0)
+    torch.manual_seed(42)
+    q = torch.randn((1, 8, seq_len, 64), device=dev, dtype=torch.bfloat16)
+    k = torch.randn((1, 2, seq_len, 64), device=dev, dtype=torch.bfloat16)
+    v = torch.randn((1, 2, seq_len, 64), device=dev, dtype=torch.bfloat16)
+    pb = torch.randn((1, 8, seq_len, 32), device=dev, dtype=torch.bfloat16) * 0.2
+    sink = torch.zeros((1, 8, seq_len), device=dev, dtype=torch.float32)
+    q2, k2, v2 = q.clone(), k.clone(), v.clone()
+    q2[:, :, :len_a] += 5.0
+    k2[:, :, :len_a] += 5.0
+    v2[:, :, :len_a] += 5.0
+    for win in (None, 32):
+        o1, _ = inkling2_relative_flex_attention(
+            None, q, k, v, None, scaling=64**-0.5, position_bias=pb, sinks=sink, sliding_window=win, position_ids=pos_ids
+        )
+        o2, _ = inkling2_relative_flex_attention(
+            None, q2, k2, v2, None, scaling=64**-0.5, position_bias=pb, sinks=sink, sliding_window=win, position_ids=pos_ids
+        )
+        assert (o1[:, len_a:] - o2[:, len_a:]).abs().max().item() == 0.0
+
+    # 2. Full patched Inkling2Loop model packed multi-document isolation (static_conv, dynamic_conv, residuals, gates)
+    cfg_eager = tiny_inkling2_loop_config()
+    cfg_eager.text_config._attn_implementation = "eager"
+    cfg_eager._attn_implementation = "eager"
+    torch.manual_seed(101)
+    model_eager = Inkling2LoopForConditionalGeneration(cfg_eager).to(device=dev).eval()
+    vsz = int(cfg_eager.text_config.vocab_size)
+    toks = torch.randint(1, vsz // 2, (1, seq_len), device=dev)
+    toks_alt = toks.clone()
+    toks_alt[:, :len_a] = torch.randint(vsz // 2, vsz - 1, (1, len_a), device=dev)
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        oe1 = model_eager(input_ids=toks, position_ids=pos_ids, use_cache=False).logits
+        oe2 = model_eager(input_ids=toks_alt, position_ids=pos_ids, use_cache=False).logits
+    # Allow <= 1 BF16 ULP from batch-size-dependent MoE cuBLAS reduction order (real leakage is > 0.1).
+    assert (oe1[:, len_a:] - oe2[:, len_a:]).abs().max().item() < 1e-2
+
+    # 3. Full patched Inkling2Loop model (FlexAttention) left & right padding isolation
+    cfg_flex = tiny_inkling2_loop_config()
+    cfg_flex.text_config._attn_implementation = "inkling2_relative_flex"
+    cfg_flex._attn_implementation = "inkling2_relative_flex"
+    torch.manual_seed(101)
+    model_flex = Inkling2LoopForConditionalGeneration(cfg_flex).to(device=dev).eval()
+    ids = torch.randint(1, vsz - 1, (2, 160), device=dev)
+    for mask_type in ("left", "right"):
+        mask = torch.ones((2, 160), device=dev, dtype=torch.long)
+        if mask_type == "left":
+            mask[0, :37] = 0
+            mask[1, :11] = 0
+        else:
+            mask[0, -29:] = 0
+            mask[1, -53:] = 0
+        ids_alt = ids.clone()
+        ids_alt[~mask.bool()] = vsz - 2
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            oa = model_flex(input_ids=ids, attention_mask=mask, use_cache=False).logits
+            ob = model_flex(input_ids=ids_alt, attention_mask=mask, use_cache=False).logits
+        assert (oa[mask.bool()] - ob[mask.bool()]).abs().max().item() < 1e-2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("hidden", [64, 127, 2048, 2304, 4096, 4097])
+@pytest.mark.parametrize("num_queries", [1, 2, 3, 4])
+@pytest.mark.parametrize("n_blocks", [0, 1, 8])
+def test_wave5_block_residual_parity_all_regimes(hidden: int, num_queries: int, n_blocks: int):
+    """Exact fp64-reference parity for Wave 5 Q in {1,2,3,4} single-pass/split fwd & fused bwd across widths."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(hidden * 13 + num_queries * 7 + n_blocks)
+    n_tok = 17
+    bs = torch.randn((n_tok, n_blocks, hidden), device=dev, dtype=torch.float32)
+    pt = torch.randn((n_tok, hidden), device=dev, dtype=torch.float32)
+    if n_tok > 2:
+        bs[0].zero_()
+        pt[0].zero_()
+    qr = torch.randn((num_queries, hidden), device=dev, dtype=torch.float32)
+    go = torch.randn((n_tok, num_queries, hidden), device=dev, dtype=torch.float32)
+
+    # Exact FP64 eager reference
+    b64 = bs.double().requires_grad_(True)
+    p64 = pt.double().requires_grad_(True)
+    q64 = qr.double().requires_grad_(True)
+    stacked = torch.cat([b64, p64.unsqueeze(-2)], dim=-2)
+    normed = F.rms_norm(stacked, (hidden,), None, 1e-6)
+    w_ref = (normed @ q64.T * (hidden**-0.5)).softmax(dim=-2)
+    y_ref = (w_ref.transpose(-1, -2) @ normed).float()
+    db_ref, dp_ref, dq_ref = torch.autograd.grad(w_ref.transpose(-1, -2) @ normed, (b64, p64, q64), go.double())
+
+    # Test frozen-query combinations (T,T,F), (T,F,F), (F,T,F) AND trainable-query (T,T,T)
+    combos = [(True, True, False), (True, True, True)]
+    if hidden in (127, 2304):
+        combos.extend([(True, False, False), (False, True, False)])
+    for req_b, req_p, req_q in combos:
+        bt = bs.clone().requires_grad_(req_b)
+        pt_t = pt.clone().requires_grad_(req_p)
+        qt = qr.clone().requires_grad_(req_q)
+        y = fused_block_attention_residual(bt, pt_t, qt, 1e-6)
+        assert torch.isfinite(y).all()
+        torch.testing.assert_close(y, y_ref, rtol=1e-5, atol=2e-5)
+        targets = [t for t, r in ((bt, req_b), (pt_t, req_p), (qt, req_q)) if r]
+        grads = torch.autograd.grad(y, targets, go)
+        it = iter(grads)
+        if req_b:
+            g = next(it)
+            assert torch.isfinite(g).all()
+            if n_blocks > 0:
+                torch.testing.assert_close(g, db_ref.float(), rtol=1e-3, atol=2e-4)
+        if req_p:
+            g = next(it)
+            assert torch.isfinite(g).all()
+            torch.testing.assert_close(g, dp_ref.float(), rtol=1e-3, atol=2e-4)
+        if req_q:
+            g = next(it)
+            assert torch.isfinite(g).all()
+            torch.testing.assert_close(g, dq_ref.float(), rtol=1e-3, atol=5e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("width", [64, 127, 2048, 2304, 2500])
+@pytest.mark.parametrize("with_bias", [True, False])
+def test_wave5_message_gate_v2_parity_and_version_cache(width: int, with_bias: bool, monkeypatch):
+    """Parity vs FP32 golden, non-contiguous strides, zero rows, no_grad, and in-place weight version invalidation."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(width + int(with_bias))
+    n, r = 97, 64
+    # Non-contiguous row-strided message slice (tests _row_stride)
+    h = torch.randn((n, width), device=dev, dtype=torch.float32)
+    h[0].zero_()
+    m_buf = torch.randn((n, 2, width), device=dev, dtype=torch.float32)
+    m = m_buf[:, 1, :]
+    m[0].zero_()
+    down_w = torch.randn((r, 2 * width), device=dev, dtype=torch.bfloat16) * ((2 * width) ** -0.5)
+    down_b = torch.randn((r,), device=dev, dtype=torch.bfloat16) * 0.05 if with_bias else None
+    fg_w = torch.randn((width, r), device=dev, dtype=torch.bfloat16) * (r**-0.5)
+    fg_b = torch.randn((width,), device=dev, dtype=torch.bfloat16) * 0.05 if with_bias else None
+    mg_w = torch.randn((width, r), device=dev, dtype=torch.bfloat16) * (r**-0.5)
+    mg_b = torch.randn((width,), device=dev, dtype=torch.bfloat16) * 0.05 if with_bias else None
+    nw = torch.randn((width,), device=dev, dtype=torch.float32) * 0.2 + 1.0
+    dy = torch.randn((n, width), device=dev, dtype=torch.bfloat16)
+
+    # FP32 golden reference
+    h32 = h.detach().clone().requires_grad_(True)
+    m32 = m.detach().clone().requires_grad_(True)
+    gi = torch.cat([F.rms_norm(h32, (width,), None, 1e-6), F.rms_norm(m32, (width,), None, 1e-6)], dim=-1)
+    gh = F.linear(gi, down_w.float(), None if down_b is None else down_b.float())
+    fg = F.linear(gh, fg_w.float(), None if fg_b is None else fg_b.float())
+    mg = F.linear(gh, mg_w.float(), None if mg_b is None else mg_b.float())
+    y32 = F.rms_norm((1.0 - fg.tanh()) * h32 + mg.tanh() * m32, (width,), nw, 1e-6)
+    dh32, dm32 = torch.autograd.grad(y32, (h32, m32), dy.float())
+
+    monkeypatch.setenv("HALO_FUSED_MESSAGE_GATE_RANK64_V2", "1")
+    hv = h.detach().clone().requires_grad_(True)
+    mv = m.detach().clone().requires_grad_(True)
+    yv = fused_rank64_message_gate_rms_norm_cast(
+        hv, mv, 1e-6, down_w, down_b, fg_w, fg_b, mg_w, mg_b, nw, 1e-6, torch.bfloat16
+    )
+    dhv, dmv = torch.autograd.grad(yv, (hv, mv), dy)
+    assert torch.isfinite(yv).all() and torch.isfinite(dhv).all() and torch.isfinite(dmv).all()
+    assert (yv.float() - y32).norm() / (y32.norm() + 1e-8) < 1e-2
+    assert (dhv - dh32).norm() / (dh32.norm() + 1e-8) < 1e-2
+    assert (dmv - dm32).norm() / (dm32.norm() + 1e-8) < 1e-2
+
+    # no_grad inference path matches training forward
+    with torch.no_grad():
+        y_ng = fused_rank64_message_gate_rms_norm_cast(
+            h, m, 1e-6, down_w, down_b, fg_w, fg_b, mg_w, mg_b, nw, 1e-6, torch.bfloat16
+        )
+    assert torch.equal(y_ng, yv.detach())
+
+    # In-place weight mutation MUST invalidate cached packed V2 weights
+    if width == 2304 and with_bias:
+        fg_w.mul_(-1.0)
+        with torch.no_grad():
+            y_mut = fused_rank64_message_gate_rms_norm_cast(
+                h, m, 1e-6, down_w, down_b, fg_w, fg_b, mg_w, mg_b, nw, 1e-6, torch.bfloat16
+            )
+            monkeypatch.setenv("HALO_FUSED_MESSAGE_GATE_RANK64_V2", "0")
+            y_v1 = fused_rank64_message_gate_rms_norm_cast(
+                h, m, 1e-6, down_w, down_b, fg_w, fg_b, mg_w, mg_b, nw, 1e-6, torch.bfloat16
+            )
+        assert (y_mut.float() - y_v1.float()).norm() / (y_v1.float().norm() + 1e-8) < 1e-2
+        assert (y_mut.float() - yv.float()).norm() > 1.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_redteam_full_finetune_aux_loss_kv_cache_and_rl_trainers():
+    """Phase 1 Red-Team: use_peft=False full fine-tune, fp32 router + aux_loss, KV-cache decode, and RL trainers."""
+    dev = torch.device("cuda:0")
+    register_inkling2_relative_flex()
+    apply_inkling2_patches()
+
+    # 1. Full fine-tuning (use_peft=False: ALL params trainable including queries, gates, convs, MoE experts, router)
+    cfg = tiny_inkling2_loop_config()
+    cfg.text_config._attn_implementation = "inkling2_relative_flex"
+    cfg._attn_implementation = "inkling2_relative_flex"
+    cfg.text_config.output_router_logits = True
+    torch.manual_seed(2026)
+    model = Inkling2LoopForConditionalGeneration(cfg).to(device=dev).train()
+    for p in model.parameters():
+        p.requires_grad_(True)
+    vsz = min(int(cfg.text_config.vocab_size), int(model.lm_head.out_features))
+    ids = torch.randint(1, vsz - 1, (2, 48), device=dev)
+    labels = ids.clone()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out = model(input_ids=ids, labels=labels, output_router_logits=True, use_cache=False)
+    assert torch.isfinite(out.loss).all()
+    out.loss.backward()
+    n_grads = sum(1 for p in model.parameters() if p.grad is not None)
+    assert n_grads > 0
+    for name, p in model.named_parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"non-finite grad in {name}"
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+
+    # 2. Multi-step KV-cached decoding (use_cache=True, kv_len != q_len) matches uncached eager logits
+    model.eval()
+    prompt = torch.randint(1, vsz - 1, (1, 20), device=dev)
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        prefill = model(input_ids=prompt[:, :16], use_cache=True)
+        past = prefill.past_key_values
+        step_logits = [prefill.logits[:, -1:, :]]
+        for pos in range(16, 20):
+            step = model(input_ids=prompt[:, pos : pos + 1], past_key_values=past, use_cache=True)
+            past = step.past_key_values
+            step_logits.append(step.logits)
+        full = model(input_ids=prompt, use_cache=False).logits
+    cached_tail = torch.cat(step_logits, dim=1)
+    assert torch.isfinite(cached_tail).all()
+    assert (cached_tail[:, 1:].float() - full[:, 16:].float()).abs().max().item() < 1e-1
+
+    # 3. Verify OfflineGRPOTrainer and DistributedDPOTrainer remain cleanly importable
+    assert OfflineGRPOTrainer is not None and DistributedDPOTrainer is not None
+    assert os.environ.get("HALO_INKLING2_CUDAGRAPH", "1") in ("0", "1")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

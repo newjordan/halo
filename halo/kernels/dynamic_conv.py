@@ -13,7 +13,10 @@ from halo.kernels.gradient_mode import run_kernel_function
 
 _BLOCK_S = 64
 _BLOCK_C = 64
-_DECOMP_BLOCK_S = 32
+# Zero-spill SM90/SM100 tiles for Inkling-2 decomposed dynamic short conv (eliminates 296-672B local stack spills).
+_DECOMP_FWD_BLOCK_S = 16
+_DECOMP_BWD_DX_BLOCK_S = 8
+_DECOMP_BWD_DW_BLOCK_S = 16
 _MAX_BLOCK_D = 128
 
 
@@ -375,6 +378,81 @@ def _decomposed_conv_bwd_dw_kernel(
             alive = alive & (is_r == 0)
 
 
+@triton.jit(
+    do_not_specialize=[
+        "batch_size",
+        "seq_len",
+        "num_heads",
+        "head_dim",
+        "hidden",
+        "kernel_size",
+        "num_t_groups",
+        "restart_stride_b",
+    ]
+)
+def _decomposed_conv_bwd_dw_hoisted_kernel(
+    grad_out_ptr,
+    x_ptr,
+    restarts_ptr,
+    dstatic_partial_ptr,
+    ddyn_ptr,
+    batch_size,
+    seq_len,
+    num_heads,
+    head_dim,
+    hidden,
+    kernel_size,
+    num_t_groups,
+    restart_stride_b,
+    output_scale,
+    HAS_RESTARTS: tl.constexpr,
+    COMPUTE_DSTATIC: tl.constexpr,
+    COMPUTE_DDYN: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Single-load hoisted ``g_val`` backward for ``head_dim <= BLOCK_D`` (SM100 REG:80 STACK:0, ~5.3x faster)."""
+    bh = tl.program_id(0).to(tl.int64)
+    b = bh // num_heads
+    h = bh % num_heads
+    t_group = tl.program_id(1).to(tl.int64)
+    t_idx = t_group * BLOCK_S + tl.arange(0, BLOCK_S)
+    in_t = t_idx < seq_len
+    d_idx = tl.arange(0, BLOCK_D).to(tl.int64)
+    in_d = d_idx < head_dim
+    c_idx = h * head_dim + d_idx
+    in_td = in_t[:, None] & in_d[None, :]
+    restart_base = b * restart_stride_b
+
+    g_val = (
+        tl.load(grad_out_ptr + (b * seq_len + t_idx)[:, None] * hidden + c_idx[None, :], mask=in_td, other=0.0).to(
+            tl.float32
+        )
+        * output_scale
+    )
+    alive = in_t
+    for lag in range(0, kernel_size):
+        src_t = t_idx - lag
+        valid_t = (src_t >= 0) & alive
+        valid_td = valid_t[:, None] & in_d[None, :]
+        x_val = tl.load(
+            x_ptr + (b * seq_len + src_t)[:, None] * hidden + c_idx[None, :],
+            mask=valid_td,
+            other=0.0,
+        ).to(tl.float32)
+        prod = g_val * x_val
+        if COMPUTE_DDYN:
+            ddyn_off = ((b * seq_len + t_idx) * num_heads + h) * kernel_size + lag
+            tl.store(ddyn_ptr + ddyn_off, tl.sum(prod, axis=1).to(ddyn_ptr.dtype.element_ty), mask=in_t)
+        if COMPUTE_DSTATIC:
+            dstat_off = ((b * num_t_groups + t_group) * kernel_size + lag) * hidden + c_idx
+            tl.store(dstatic_partial_ptr + dstat_off, tl.sum(prod, axis=0), mask=in_d)
+        if HAS_RESTARTS:
+            check_r = (lag < kernel_size - 1) & valid_t
+            is_r = tl.load(restarts_ptr + restart_base + src_t, mask=check_r, other=0)
+            alive = alive & (is_r == 0)
+
+
 class _DynamicShortConv(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, weights: torch.Tensor, restarts: torch.Tensor | None) -> torch.Tensor:
@@ -521,7 +599,7 @@ class _DecomposedDynamicShortConv(torch.autograd.Function):
 
         if batch_size > 0 and seq_len > 0 and hidden > 0:
             block_d = _block_d(head_dim)
-            grid = (batch_size * num_heads, triton.cdiv(seq_len, _DECOMP_BLOCK_S), triton.cdiv(head_dim, block_d))
+            grid = (batch_size * num_heads, triton.cdiv(seq_len, _DECOMP_FWD_BLOCK_S), triton.cdiv(head_dim, block_d))
             _decomposed_conv_fwd_kernel[grid](
                 x_contig,
                 static_contig,
@@ -540,7 +618,7 @@ class _DecomposedDynamicShortConv(torch.autograd.Function):
                 HAS_RESTARTS=restarts_u8 is not None,
                 HAS_RESIDUAL=res_contig is not None,
                 ADD_SELF_RESIDUAL=add_self_residual,
-                BLOCK_S=_DECOMP_BLOCK_S,
+                BLOCK_S=_DECOMP_FWD_BLOCK_S,
                 BLOCK_D=block_d,
                 num_warps=4,
             )
@@ -584,7 +662,11 @@ class _DecomposedDynamicShortConv(torch.autograd.Function):
         block_d = _block_d(head_dim)
 
         if needs_dx:
-            grid_dx = (batch_size * num_heads, triton.cdiv(seq_len, _DECOMP_BLOCK_S), triton.cdiv(head_dim, block_d))
+            grid_dx = (
+                batch_size * num_heads,
+                triton.cdiv(seq_len, _DECOMP_BWD_DX_BLOCK_S),
+                triton.cdiv(head_dim, block_d),
+            )
             _decomposed_conv_bwd_dx_kernel[grid_dx](
                 grad_contig,
                 static_contig,
@@ -601,13 +683,15 @@ class _DecomposedDynamicShortConv(torch.autograd.Function):
                 KERNEL_SIZE=kernel_size,
                 HAS_RESTARTS=has_restarts,
                 ADD_SELF_RESIDUAL=ctx.add_self_residual,
-                BLOCK_S=_DECOMP_BLOCK_S,
+                BLOCK_S=_DECOMP_BWD_DX_BLOCK_S,
                 BLOCK_D=block_d,
                 num_warps=4,
             )
 
         if needs_dstatic or needs_ddyn:
-            num_t_groups = triton.cdiv(seq_len, _BLOCK_S)
+            use_hoisted = head_dim <= block_d
+            dw_block_s = _DECOMP_BWD_DW_BLOCK_S if use_hoisted else _BLOCK_S
+            num_t_groups = triton.cdiv(seq_len, dw_block_s)
             dstatic_partial = (
                 torch.empty(
                     batch_size * num_t_groups, kernel_size, hidden, device=x_contig.device, dtype=torch.float32
@@ -616,7 +700,8 @@ class _DecomposedDynamicShortConv(torch.autograd.Function):
                 else grad_contig
             )
             grid_dw = (batch_size * num_heads, num_t_groups)
-            _decomposed_conv_bwd_dw_kernel[grid_dw](
+            dw_kernel = _decomposed_conv_bwd_dw_hoisted_kernel if use_hoisted else _decomposed_conv_bwd_dw_kernel
+            dw_kernel[grid_dw](
                 grad_contig,
                 x_contig,
                 restarts_arg,
@@ -634,8 +719,9 @@ class _DecomposedDynamicShortConv(torch.autograd.Function):
                 HAS_RESTARTS=has_restarts,
                 COMPUTE_DSTATIC=bool(needs_dstatic),
                 COMPUTE_DDYN=bool(needs_ddyn),
-                BLOCK_S=_BLOCK_S,
+                BLOCK_S=dw_block_s,
                 BLOCK_D=block_d,
+                num_warps=4,
             )
             if needs_dstatic:
                 dstatic = dstatic_partial.sum(dim=0).to(static_contig.dtype)

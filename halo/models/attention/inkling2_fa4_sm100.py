@@ -111,14 +111,18 @@ def _inkling2_rel_fa_fwd_kernel(
     sm_scale_log2 = sm_scale * _INV_LN2
     offs_n_base = tl.arange(0, BLOCK_N)
 
-    # Loop 1 (full attention only): far-past blocks where q - k >= EXTENT -> ZERO relative-bias loads!
-    if WINDOW == 0:
+    # Loop 1: far-past blocks where q - k >= EXTENT -> ZERO relative-bias loads!
+    if WINDOW == 0 or WINDOW > EXTENT:
         for k0 in range(kv_start, bias_start, BLOCK_N):
             offs_n = k0 + offs_n_base
             k_valid = offs_n < seq_len
             k = tl.load(k_base + offs_n[:, None] * stride_ks + offs_d[None, :], mask=k_valid[:, None], other=0.0)
             s = tl.dot(q, tl.trans(k)) * sm_scale_log2
-            s = tl.where(k_valid[None, :], s, -float("inf"))
+            if WINDOW > 0:
+                dist = offs_m[:, None] - offs_n[None, :]
+                s = tl.where((dist >= 0) & (dist < WINDOW) & k_valid[None, :], s, -float("inf"))
+            else:
+                s = tl.where(k_valid[None, :], s, -float("inf"))
             m_ij = tl.maximum(m_i, tl.max(s, axis=1))
             m_safe = tl.where(m_ij == -float("inf"), 0.0, m_ij)
             p = tl.math.exp2(s - m_safe[:, None])

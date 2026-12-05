@@ -19,6 +19,9 @@ _BWD_PREP_BLOCK_H = 512
 _BWD_DX_BLOCK_H = 512
 # Single-query (Q == 1, 97/121 Inkling-2-Mini calls) uses 1D vectors with 4x fewer registers -> wider 1024 tiles.
 _Q1_BLOCK_H = 1024
+# Maximum hidden width for single-pass online-softmax & register-resident fused backward kernels.
+_FAST_MAX_H = 4096
+_SPLIT_LO_H = 2048
 # Minimum query padding so Q in {1, 2, 3, 4} (Inkling 2 Small & Mini) shares one compiled binary.
 _MIN_Q_PAD = 4
 # Block-count padding for race-free in-register softmax/reduction (Inkling 2 has <= 13 blocks -> one M_PAD=16 binary).
@@ -38,6 +41,14 @@ def _q_pad(num_queries: int) -> int:
 
 def _m_pad(n_total: int) -> int:
     return max(_MIN_M_PAD, triton.next_power_of_2(n_total))
+
+
+def _fast_block_h(hidden: int) -> int:
+    return max(64, triton.next_power_of_2(hidden))
+
+
+def _split_hi_h(hidden: int) -> int:
+    return max(64, triton.next_power_of_2(hidden - _SPLIT_LO_H))
 
 
 def _validate_inputs(
@@ -736,6 +747,1108 @@ def _block_residual_bwd_dx_only_q1_kernel(
             tl.store(d_partial_ptr + t * hidden + cols, dx.to(d_partial_ptr.dtype.element_ty), mask=col_mask)
 
 
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride"])
+def _block_residual_fwd_q1_1pass_kernel(
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    out_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    eps,
+    scale,
+    M_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Single-pass online-softmax forward for Q==1, hidden <= 2048 (reads each block & query once)."""
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+
+    q_reg = tl.load(queries_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    scores_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    inv_rms_vec = tl.zeros((M_PAD,), dtype=tl.float32)
+
+    m_max = float("-inf")
+    l_sum = 0.0
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+
+    for m in range(0, n_blocks + 1):
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x = tl.load(base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
+        score = tl.sum(q_reg * x, axis=0) * (inv_rms * scale)
+        is_m = m_idx == m
+        inv_rms_vec = tl.where(is_m, inv_rms, inv_rms_vec)
+        scores_vec = tl.where(is_m, score, scores_vec)
+        m_new = tl.where(m == 0, score, tl.maximum(m_max, score))
+        alpha = tl.where(m == 0, 0.0, tl.exp(m_max - m_new))
+        p = tl.exp(score - m_new)
+        l_sum = l_sum * alpha + p
+        acc = acc * alpha + (p * inv_rms) * x
+        m_max = m_new
+
+    w_vec = tl.where(m_mask, tl.exp(scores_vec - m_max) / l_sum, 0.0)
+    tl.store(weights_ptr + t * n_total + m_idx, w_vec, mask=m_mask)
+    tl.store(inv_rms_ptr + t * n_total + m_idx, inv_rms_vec, mask=m_mask)
+    tl.store(out_ptr + t * hidden + cols, acc / l_sum, mask=col_mask)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride"])
+def _block_residual_fwd_q1_split_kernel(
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    out_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    eps,
+    scale,
+    M_PAD: tl.constexpr,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+):
+    """Zero-waste split-vector single-pass online-softmax forward for Q==1, 2048 < hidden <= 4096."""
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    c_lo = tl.arange(0, BLOCK_LO)
+    m_lo = c_lo < hidden
+    c_hi = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    m_hi = c_hi < hidden
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+
+    q_lo = tl.load(queries_ptr + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q_hi = tl.load(queries_ptr + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    scores_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    inv_rms_vec = tl.zeros((M_PAD,), dtype=tl.float32)
+
+    m_max = float("-inf")
+    l_sum = 0.0
+    acc_lo = tl.zeros((BLOCK_LO,), dtype=tl.float32)
+    acc_hi = tl.zeros((BLOCK_HI,), dtype=tl.float32)
+
+    for m in range(0, n_blocks + 1):
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        inv_rms = tl.rsqrt((tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0)) / hidden + eps)
+        score = (tl.sum(q_lo * x_lo, axis=0) + tl.sum(q_hi * x_hi, axis=0)) * (inv_rms * scale)
+        is_m = m_idx == m
+        inv_rms_vec = tl.where(is_m, inv_rms, inv_rms_vec)
+        scores_vec = tl.where(is_m, score, scores_vec)
+        m_new = tl.where(m == 0, score, tl.maximum(m_max, score))
+        alpha = tl.where(m == 0, 0.0, tl.exp(m_max - m_new))
+        p = tl.exp(score - m_new)
+        l_sum = l_sum * alpha + p
+        pir = p * inv_rms
+        acc_lo = acc_lo * alpha + pir * x_lo
+        acc_hi = acc_hi * alpha + pir * x_hi
+        m_max = m_new
+
+    w_vec = tl.where(m_mask, tl.exp(scores_vec - m_max) / l_sum, 0.0)
+    tl.store(weights_ptr + t * n_total + m_idx, w_vec, mask=m_mask)
+    tl.store(inv_rms_ptr + t * n_total + m_idx, inv_rms_vec, mask=m_mask)
+    inv_l = 1.0 / l_sum
+    tl.store(out_ptr + t * hidden + c_lo, acc_lo * inv_l, mask=m_lo)
+    tl.store(out_ptr + t * hidden + c_hi, acc_hi * inv_l, mask=m_hi)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride"])
+def _block_residual_fwd_q3_1pass_kernel(
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    out_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    eps,
+    scale,
+    M_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Single-pass online-softmax forward for Q==3, hidden <= 2048 (zero Q_PAD waste, 1x block reads)."""
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+
+    q0 = tl.load(queries_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    q1 = tl.load(queries_ptr + hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+    q2 = tl.load(queries_ptr + 2 * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+
+    s0_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    s1_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    s2_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    inv_rms_vec = tl.zeros((M_PAD,), dtype=tl.float32)
+
+    m0 = float("-inf")
+    l0 = 0.0
+    acc0 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    m1 = float("-inf")
+    l1 = 0.0
+    acc1 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    m2 = float("-inf")
+    l2 = 0.0
+    acc2 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+
+    for m in range(0, n_blocks + 1):
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x = tl.load(base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
+        rs = inv_rms * scale
+        sc0 = tl.sum(q0 * x, axis=0) * rs
+        sc1 = tl.sum(q1 * x, axis=0) * rs
+        sc2 = tl.sum(q2 * x, axis=0) * rs
+        is_m = m_idx == m
+        inv_rms_vec = tl.where(is_m, inv_rms, inv_rms_vec)
+        s0_vec = tl.where(is_m, sc0, s0_vec)
+        s1_vec = tl.where(is_m, sc1, s1_vec)
+        s2_vec = tl.where(is_m, sc2, s2_vec)
+
+        mn0 = tl.where(m == 0, sc0, tl.maximum(m0, sc0))
+        a0 = tl.where(m == 0, 0.0, tl.exp(m0 - mn0))
+        p0 = tl.exp(sc0 - mn0)
+        l0 = l0 * a0 + p0
+        acc0 = acc0 * a0 + (p0 * inv_rms) * x
+        m0 = mn0
+
+        mn1 = tl.where(m == 0, sc1, tl.maximum(m1, sc1))
+        a1 = tl.where(m == 0, 0.0, tl.exp(m1 - mn1))
+        p1 = tl.exp(sc1 - mn1)
+        l1 = l1 * a1 + p1
+        acc1 = acc1 * a1 + (p1 * inv_rms) * x
+        m1 = mn1
+
+        mn2 = tl.where(m == 0, sc2, tl.maximum(m2, sc2))
+        a2 = tl.where(m == 0, 0.0, tl.exp(m2 - mn2))
+        p2 = tl.exp(sc2 - mn2)
+        l2 = l2 * a2 + p2
+        acc2 = acc2 * a2 + (p2 * inv_rms) * x
+        m2 = mn2
+
+    w0 = tl.where(m_mask, tl.exp(s0_vec - m0) / l0, 0.0)
+    w1 = tl.where(m_mask, tl.exp(s1_vec - m1) / l1, 0.0)
+    w2 = tl.where(m_mask, tl.exp(s2_vec - m2) / l2, 0.0)
+    tl.store(inv_rms_ptr + t * n_total + m_idx, inv_rms_vec, mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 3 + 0, w0, mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 3 + 1, w1, mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 3 + 2, w2, mask=m_mask)
+    ob = t * 3 * hidden
+    tl.store(out_ptr + ob + cols, acc0 / l0, mask=col_mask)
+    tl.store(out_ptr + ob + hidden + cols, acc1 / l1, mask=col_mask)
+    tl.store(out_ptr + ob + 2 * hidden + cols, acc2 / l2, mask=col_mask)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride"])
+def _block_residual_fwd_q3_split_kernel(
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    out_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    eps,
+    scale,
+    M_PAD: tl.constexpr,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+):
+    """Zero-waste split-vector single-pass online-softmax forward for Q==3, 2048 < hidden <= 4096."""
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    c_lo = tl.arange(0, BLOCK_LO)
+    m_lo = c_lo < hidden
+    c_hi = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    m_hi = c_hi < hidden
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+
+    q0_lo = tl.load(queries_ptr + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q0_hi = tl.load(queries_ptr + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    q1_lo = tl.load(queries_ptr + hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q1_hi = tl.load(queries_ptr + hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    q2_lo = tl.load(queries_ptr + 2 * hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q2_hi = tl.load(queries_ptr + 2 * hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+
+    s0_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    s1_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    s2_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    inv_rms_vec = tl.zeros((M_PAD,), dtype=tl.float32)
+
+    m0 = float("-inf")
+    l0 = 0.0
+    acc0_lo = tl.zeros((BLOCK_LO,), dtype=tl.float32)
+    acc0_hi = tl.zeros((BLOCK_HI,), dtype=tl.float32)
+    m1 = float("-inf")
+    l1 = 0.0
+    acc1_lo = tl.zeros((BLOCK_LO,), dtype=tl.float32)
+    acc1_hi = tl.zeros((BLOCK_HI,), dtype=tl.float32)
+    m2 = float("-inf")
+    l2 = 0.0
+    acc2_lo = tl.zeros((BLOCK_LO,), dtype=tl.float32)
+    acc2_hi = tl.zeros((BLOCK_HI,), dtype=tl.float32)
+
+    for m in range(0, n_blocks + 1):
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        inv_rms = tl.rsqrt((tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0)) / hidden + eps)
+        rs = inv_rms * scale
+        sc0 = (tl.sum(q0_lo * x_lo, axis=0) + tl.sum(q0_hi * x_hi, axis=0)) * rs
+        sc1 = (tl.sum(q1_lo * x_lo, axis=0) + tl.sum(q1_hi * x_hi, axis=0)) * rs
+        sc2 = (tl.sum(q2_lo * x_lo, axis=0) + tl.sum(q2_hi * x_hi, axis=0)) * rs
+        is_m = m_idx == m
+        inv_rms_vec = tl.where(is_m, inv_rms, inv_rms_vec)
+        s0_vec = tl.where(is_m, sc0, s0_vec)
+        s1_vec = tl.where(is_m, sc1, s1_vec)
+        s2_vec = tl.where(is_m, sc2, s2_vec)
+
+        mn0 = tl.where(m == 0, sc0, tl.maximum(m0, sc0))
+        a0 = tl.where(m == 0, 0.0, tl.exp(m0 - mn0))
+        p0 = tl.exp(sc0 - mn0)
+        l0 = l0 * a0 + p0
+        pir0 = p0 * inv_rms
+        acc0_lo = acc0_lo * a0 + pir0 * x_lo
+        acc0_hi = acc0_hi * a0 + pir0 * x_hi
+        m0 = mn0
+
+        mn1 = tl.where(m == 0, sc1, tl.maximum(m1, sc1))
+        a1 = tl.where(m == 0, 0.0, tl.exp(m1 - mn1))
+        p1 = tl.exp(sc1 - mn1)
+        l1 = l1 * a1 + p1
+        pir1 = p1 * inv_rms
+        acc1_lo = acc1_lo * a1 + pir1 * x_lo
+        acc1_hi = acc1_hi * a1 + pir1 * x_hi
+        m1 = mn1
+
+        mn2 = tl.where(m == 0, sc2, tl.maximum(m2, sc2))
+        a2 = tl.where(m == 0, 0.0, tl.exp(m2 - mn2))
+        p2 = tl.exp(sc2 - mn2)
+        l2 = l2 * a2 + p2
+        pir2 = p2 * inv_rms
+        acc2_lo = acc2_lo * a2 + pir2 * x_lo
+        acc2_hi = acc2_hi * a2 + pir2 * x_hi
+        m2 = mn2
+
+    w0 = tl.where(m_mask, tl.exp(s0_vec - m0) / l0, 0.0)
+    w1 = tl.where(m_mask, tl.exp(s1_vec - m1) / l1, 0.0)
+    w2 = tl.where(m_mask, tl.exp(s2_vec - m2) / l2, 0.0)
+    tl.store(inv_rms_ptr + t * n_total + m_idx, inv_rms_vec, mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 3 + 0, w0, mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 3 + 1, w1, mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 3 + 2, w2, mask=m_mask)
+    ob = t * 3 * hidden
+    tl.store(out_ptr + ob + c_lo, acc0_lo / l0, mask=m_lo)
+    tl.store(out_ptr + ob + c_hi, acc0_hi / l0, mask=m_hi)
+    tl.store(out_ptr + ob + hidden + c_lo, acc1_lo / l1, mask=m_lo)
+    tl.store(out_ptr + ob + hidden + c_hi, acc1_hi / l1, mask=m_hi)
+    tl.store(out_ptr + ob + 2 * hidden + c_lo, acc2_lo / l2, mask=m_lo)
+    tl.store(out_ptr + ob + 2 * hidden + c_hi, acc2_hi / l2, mask=m_hi)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride", "first", "stop"])
+def _block_residual_bwd_fused_q1_reg_kernel(
+    grad_out_ptr,
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    d_block_states_ptr,
+    d_partial_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    scale,
+    first,
+    stop,
+    M_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Register-resident fused Q==1 frozen-query backward (loads g & q once, pins x in L2 via evict_last)."""
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+
+    r_vec = tl.load(inv_rms_ptr + t * n_total + m_idx, mask=m_mask, other=0.0)
+    w_vec = tl.load(weights_ptr + t * n_total + m_idx, mask=m_mask, other=0.0)
+    g_reg = tl.load(grad_out_ptr + t * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+    q_reg = tl.load(queries_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+
+    dw_vec = tl.zeros((M_PAD,), dtype=tl.float32)
+    a_vec = tl.zeros((M_PAD,), dtype=tl.float32)
+
+    for m in range(0, n_blocks + 1):
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x = tl.load(base + cols, mask=col_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        is_m = m_idx == m
+        r = tl.sum(tl.where(is_m, r_vec, 0.0), axis=0)
+        dw_vec = tl.where(is_m, r * tl.sum(g_reg * x, axis=0), dw_vec)
+        a_vec = tl.where(is_m, (scale * r) * tl.sum(q_reg * x, axis=0), a_vec)
+
+    softmax_dot = tl.sum(w_vec * dw_vec, axis=0)
+    da_vec = w_vec * (dw_vec - softmax_dot)
+    u_vec = (scale * r_vec) * da_vec
+    alpha_vec = (r_vec * r_vec / hidden) * (w_vec * dw_vec + da_vec * a_vec)
+    rw_vec = r_vec * w_vec
+
+    for m in range(first, stop):
+        is_m = m_idx == m
+        rw_m = tl.sum(tl.where(is_m, rw_vec, 0.0), axis=0)
+        u_m = tl.sum(tl.where(is_m, u_vec, 0.0), axis=0)
+        alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x = tl.load(base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        dx = rw_m * g_reg + u_m * q_reg - alpha_m * x
+        if m < n_blocks:
+            tl.store(
+                d_block_states_ptr + (t * n_blocks + m) * hidden + cols,
+                dx.to(d_block_states_ptr.dtype.element_ty),
+                mask=col_mask,
+            )
+        else:
+            tl.store(d_partial_ptr + t * hidden + cols, dx.to(d_partial_ptr.dtype.element_ty), mask=col_mask)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride", "first", "stop"])
+def _block_residual_bwd_fused_q3_1pass_kernel(
+    grad_out_ptr,
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    d_block_states_ptr,
+    d_partial_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    scale,
+    first,
+    stop,
+    M_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Single-kernel register-resident fused Q==3 frozen-query backward for hidden <= 2048."""
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+
+    r_vec = tl.load(inv_rms_ptr + t * n_total + m_idx, mask=m_mask, other=0.0)
+    w0 = tl.load(weights_ptr + (t * n_total + m_idx) * 3 + 0, mask=m_mask, other=0.0)
+    w1 = tl.load(weights_ptr + (t * n_total + m_idx) * 3 + 1, mask=m_mask, other=0.0)
+    w2 = tl.load(weights_ptr + (t * n_total + m_idx) * 3 + 2, mask=m_mask, other=0.0)
+
+    gb = t * 3 * hidden
+    g0 = tl.load(grad_out_ptr + gb + cols, mask=col_mask, other=0.0).to(tl.float32)
+    g1 = tl.load(grad_out_ptr + gb + hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+    g2 = tl.load(grad_out_ptr + gb + 2 * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+    q0 = tl.load(queries_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    q1 = tl.load(queries_ptr + hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+    q2 = tl.load(queries_ptr + 2 * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+
+    dw0 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a0 = tl.zeros((M_PAD,), dtype=tl.float32)
+    dw1 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a1 = tl.zeros((M_PAD,), dtype=tl.float32)
+    dw2 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a2 = tl.zeros((M_PAD,), dtype=tl.float32)
+
+    for m in range(0, n_blocks + 1):
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x = tl.load(base + cols, mask=col_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        is_m = m_idx == m
+        r = tl.sum(tl.where(is_m, r_vec, 0.0), axis=0)
+        rs = scale * r
+        dw0 = tl.where(is_m, r * tl.sum(g0 * x, axis=0), dw0)
+        a0 = tl.where(is_m, rs * tl.sum(q0 * x, axis=0), a0)
+        dw1 = tl.where(is_m, r * tl.sum(g1 * x, axis=0), dw1)
+        a1 = tl.where(is_m, rs * tl.sum(q1 * x, axis=0), a1)
+        dw2 = tl.where(is_m, r * tl.sum(g2 * x, axis=0), dw2)
+        a2 = tl.where(is_m, rs * tl.sum(q2 * x, axis=0), a2)
+
+    da0 = w0 * (dw0 - tl.sum(w0 * dw0, axis=0))
+    u0 = (scale * r_vec) * da0
+    rw0 = r_vec * w0
+    da1 = w1 * (dw1 - tl.sum(w1 * dw1, axis=0))
+    u1 = (scale * r_vec) * da1
+    rw1 = r_vec * w1
+    da2 = w2 * (dw2 - tl.sum(w2 * dw2, axis=0))
+    u2 = (scale * r_vec) * da2
+    rw2 = r_vec * w2
+    alpha_vec = (r_vec * r_vec / hidden) * (w0 * dw0 + da0 * a0 + w1 * dw1 + da1 * a1 + w2 * dw2 + da2 * a2)
+
+    for m in range(first, stop):
+        is_m = m_idx == m
+        rw0_m = tl.sum(tl.where(is_m, rw0, 0.0), axis=0)
+        u0_m = tl.sum(tl.where(is_m, u0, 0.0), axis=0)
+        rw1_m = tl.sum(tl.where(is_m, rw1, 0.0), axis=0)
+        u1_m = tl.sum(tl.where(is_m, u1, 0.0), axis=0)
+        rw2_m = tl.sum(tl.where(is_m, rw2, 0.0), axis=0)
+        u2_m = tl.sum(tl.where(is_m, u2, 0.0), axis=0)
+        alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x = tl.load(base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        dx = rw0_m * g0 + u0_m * q0 + rw1_m * g1 + u1_m * q1 + rw2_m * g2 + u2_m * q2 - alpha_m * x
+        if m < n_blocks:
+            tl.store(
+                d_block_states_ptr + (t * n_blocks + m) * hidden + cols,
+                dx.to(d_block_states_ptr.dtype.element_ty),
+                mask=col_mask,
+            )
+        else:
+            tl.store(d_partial_ptr + t * hidden + cols, dx.to(d_partial_ptr.dtype.element_ty), mask=col_mask)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride", "first", "stop"])
+def _block_residual_bwd_fused_q3_split_kernel(
+    grad_out_ptr,
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    d_block_states_ptr,
+    d_partial_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    scale,
+    first,
+    stop,
+    M_PAD: tl.constexpr,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+):
+    """Zero-waste split-vector single-kernel fused Q==3 frozen-query backward for 2048 < hidden <= 4096."""
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    c_lo = tl.arange(0, BLOCK_LO)
+    m_lo = c_lo < hidden
+    c_hi = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    m_hi = c_hi < hidden
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+
+    r_vec = tl.load(inv_rms_ptr + t * n_total + m_idx, mask=m_mask, other=0.0)
+    w0 = tl.load(weights_ptr + (t * n_total + m_idx) * 3 + 0, mask=m_mask, other=0.0)
+    w1 = tl.load(weights_ptr + (t * n_total + m_idx) * 3 + 1, mask=m_mask, other=0.0)
+    w2 = tl.load(weights_ptr + (t * n_total + m_idx) * 3 + 2, mask=m_mask, other=0.0)
+
+    gb = t * 3 * hidden
+    g0_lo = tl.load(grad_out_ptr + gb + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    g0_hi = tl.load(grad_out_ptr + gb + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    g1_lo = tl.load(grad_out_ptr + gb + hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    g1_hi = tl.load(grad_out_ptr + gb + hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    g2_lo = tl.load(grad_out_ptr + gb + 2 * hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    g2_hi = tl.load(grad_out_ptr + gb + 2 * hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+
+    q0_lo = tl.load(queries_ptr + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q0_hi = tl.load(queries_ptr + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    q1_lo = tl.load(queries_ptr + hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q1_hi = tl.load(queries_ptr + hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    q2_lo = tl.load(queries_ptr + 2 * hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q2_hi = tl.load(queries_ptr + 2 * hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+
+    dw0 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a0 = tl.zeros((M_PAD,), dtype=tl.float32)
+    dw1 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a1 = tl.zeros((M_PAD,), dtype=tl.float32)
+    dw2 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a2 = tl.zeros((M_PAD,), dtype=tl.float32)
+
+    for m in range(0, n_blocks + 1):
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        is_m = m_idx == m
+        r = tl.sum(tl.where(is_m, r_vec, 0.0), axis=0)
+        rs = scale * r
+        dw0 = tl.where(is_m, r * (tl.sum(g0_lo * x_lo, axis=0) + tl.sum(g0_hi * x_hi, axis=0)), dw0)
+        a0 = tl.where(is_m, rs * (tl.sum(q0_lo * x_lo, axis=0) + tl.sum(q0_hi * x_hi, axis=0)), a0)
+        dw1 = tl.where(is_m, r * (tl.sum(g1_lo * x_lo, axis=0) + tl.sum(g1_hi * x_hi, axis=0)), dw1)
+        a1 = tl.where(is_m, rs * (tl.sum(q1_lo * x_lo, axis=0) + tl.sum(q1_hi * x_hi, axis=0)), a1)
+        dw2 = tl.where(is_m, r * (tl.sum(g2_lo * x_lo, axis=0) + tl.sum(g2_hi * x_hi, axis=0)), dw2)
+        a2 = tl.where(is_m, rs * (tl.sum(q2_lo * x_lo, axis=0) + tl.sum(q2_hi * x_hi, axis=0)), a2)
+
+    da0 = w0 * (dw0 - tl.sum(w0 * dw0, axis=0))
+    u0 = (scale * r_vec) * da0
+    rw0 = r_vec * w0
+    da1 = w1 * (dw1 - tl.sum(w1 * dw1, axis=0))
+    u1 = (scale * r_vec) * da1
+    rw1 = r_vec * w1
+    da2 = w2 * (dw2 - tl.sum(w2 * dw2, axis=0))
+    u2 = (scale * r_vec) * da2
+    rw2 = r_vec * w2
+    alpha_vec = (r_vec * r_vec / hidden) * (w0 * dw0 + da0 * a0 + w1 * dw1 + da1 * a1 + w2 * dw2 + da2 * a2)
+
+    for m in range(first, stop):
+        is_m = m_idx == m
+        rw0_m = tl.sum(tl.where(is_m, rw0, 0.0), axis=0)
+        u0_m = tl.sum(tl.where(is_m, u0, 0.0), axis=0)
+        rw1_m = tl.sum(tl.where(is_m, rw1, 0.0), axis=0)
+        u1_m = tl.sum(tl.where(is_m, u1, 0.0), axis=0)
+        rw2_m = tl.sum(tl.where(is_m, rw2, 0.0), axis=0)
+        u2_m = tl.sum(tl.where(is_m, u2, 0.0), axis=0)
+        alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        dx_lo = (
+            rw0_m * g0_lo
+            + u0_m * q0_lo
+            + rw1_m * g1_lo
+            + u1_m * q1_lo
+            + rw2_m * g2_lo
+            + u2_m * q2_lo
+            - alpha_m * x_lo
+        )
+        dx_hi = (
+            rw0_m * g0_hi
+            + u0_m * q0_hi
+            + rw1_m * g1_hi
+            + u1_m * q1_hi
+            + rw2_m * g2_hi
+            + u2_m * q2_hi
+            - alpha_m * x_hi
+        )
+        if m < n_blocks:
+            ob = (t * n_blocks + m) * hidden
+            tl.store(d_block_states_ptr + ob + c_lo, dx_lo.to(d_block_states_ptr.dtype.element_ty), mask=m_lo)
+            tl.store(d_block_states_ptr + ob + c_hi, dx_hi.to(d_block_states_ptr.dtype.element_ty), mask=m_hi)
+        else:
+            ob = t * hidden
+            tl.store(d_partial_ptr + ob + c_lo, dx_lo.to(d_partial_ptr.dtype.element_ty), mask=m_lo)
+            tl.store(d_partial_ptr + ob + c_hi, dx_hi.to(d_partial_ptr.dtype.element_ty), mask=m_hi)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride"])
+def _block_residual_fwd_q4_1pass_kernel(
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    out_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    eps,
+    scale,
+    M_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Single-pass online-softmax forward for Q==4 (Inkling2Loop message_input), hidden <= 2048."""
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+
+    q0 = tl.load(queries_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    q1 = tl.load(queries_ptr + hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+    q2 = tl.load(queries_ptr + 2 * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+    q3 = tl.load(queries_ptr + 3 * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+
+    s0_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    s1_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    s2_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    s3_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    inv_rms_vec = tl.zeros((M_PAD,), dtype=tl.float32)
+
+    m0 = float("-inf")
+    l0 = 0.0
+    acc0 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    m1 = float("-inf")
+    l1 = 0.0
+    acc1 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    m2 = float("-inf")
+    l2 = 0.0
+    acc2 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    m3 = float("-inf")
+    l3 = 0.0
+    acc3 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+
+    for m in range(0, n_blocks + 1):
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x = tl.load(base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
+        rs = inv_rms * scale
+        sc0 = tl.sum(q0 * x, axis=0) * rs
+        sc1 = tl.sum(q1 * x, axis=0) * rs
+        sc2 = tl.sum(q2 * x, axis=0) * rs
+        sc3 = tl.sum(q3 * x, axis=0) * rs
+        is_m = m_idx == m
+        inv_rms_vec = tl.where(is_m, inv_rms, inv_rms_vec)
+        s0_vec = tl.where(is_m, sc0, s0_vec)
+        s1_vec = tl.where(is_m, sc1, s1_vec)
+        s2_vec = tl.where(is_m, sc2, s2_vec)
+        s3_vec = tl.where(is_m, sc3, s3_vec)
+
+        mn0 = tl.where(m == 0, sc0, tl.maximum(m0, sc0))
+        a0 = tl.where(m == 0, 0.0, tl.exp(m0 - mn0))
+        p0 = tl.exp(sc0 - mn0)
+        l0 = l0 * a0 + p0
+        acc0 = acc0 * a0 + (p0 * inv_rms) * x
+        m0 = mn0
+
+        mn1 = tl.where(m == 0, sc1, tl.maximum(m1, sc1))
+        a1 = tl.where(m == 0, 0.0, tl.exp(m1 - mn1))
+        p1 = tl.exp(sc1 - mn1)
+        l1 = l1 * a1 + p1
+        acc1 = acc1 * a1 + (p1 * inv_rms) * x
+        m1 = mn1
+
+        mn2 = tl.where(m == 0, sc2, tl.maximum(m2, sc2))
+        a2 = tl.where(m == 0, 0.0, tl.exp(m2 - mn2))
+        p2 = tl.exp(sc2 - mn2)
+        l2 = l2 * a2 + p2
+        acc2 = acc2 * a2 + (p2 * inv_rms) * x
+        m2 = mn2
+
+        mn3 = tl.where(m == 0, sc3, tl.maximum(m3, sc3))
+        a3 = tl.where(m == 0, 0.0, tl.exp(m3 - mn3))
+        p3 = tl.exp(sc3 - mn3)
+        l3 = l3 * a3 + p3
+        acc3 = acc3 * a3 + (p3 * inv_rms) * x
+        m3 = mn3
+
+    tl.store(inv_rms_ptr + t * n_total + m_idx, inv_rms_vec, mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 4 + 0, tl.where(m_mask, tl.exp(s0_vec - m0) / l0, 0.0), mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 4 + 1, tl.where(m_mask, tl.exp(s1_vec - m1) / l1, 0.0), mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 4 + 2, tl.where(m_mask, tl.exp(s2_vec - m2) / l2, 0.0), mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 4 + 3, tl.where(m_mask, tl.exp(s3_vec - m3) / l3, 0.0), mask=m_mask)
+    ob = t * 4 * hidden
+    tl.store(out_ptr + ob + cols, acc0 / l0, mask=col_mask)
+    tl.store(out_ptr + ob + hidden + cols, acc1 / l1, mask=col_mask)
+    tl.store(out_ptr + ob + 2 * hidden + cols, acc2 / l2, mask=col_mask)
+    tl.store(out_ptr + ob + 3 * hidden + cols, acc3 / l3, mask=col_mask)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride"])
+def _block_residual_fwd_q4_split_kernel(
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    out_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    eps,
+    scale,
+    M_PAD: tl.constexpr,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+):
+    """Zero-waste split-vector single-pass online-softmax forward for Q==4, 2048 < hidden <= 4096."""
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    c_lo = tl.arange(0, BLOCK_LO)
+    m_lo = c_lo < hidden
+    c_hi = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    m_hi = c_hi < hidden
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+
+    q0_lo = tl.load(queries_ptr + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q0_hi = tl.load(queries_ptr + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    q1_lo = tl.load(queries_ptr + hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q1_hi = tl.load(queries_ptr + hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    q2_lo = tl.load(queries_ptr + 2 * hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q2_hi = tl.load(queries_ptr + 2 * hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    q3_lo = tl.load(queries_ptr + 3 * hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q3_hi = tl.load(queries_ptr + 3 * hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+
+    s0_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    s1_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    s2_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    s3_vec = tl.full((M_PAD,), float("-inf"), dtype=tl.float32)
+    inv_rms_vec = tl.zeros((M_PAD,), dtype=tl.float32)
+
+    m0 = float("-inf")
+    l0 = 0.0
+    acc0_lo = tl.zeros((BLOCK_LO,), dtype=tl.float32)
+    acc0_hi = tl.zeros((BLOCK_HI,), dtype=tl.float32)
+    m1 = float("-inf")
+    l1 = 0.0
+    acc1_lo = tl.zeros((BLOCK_LO,), dtype=tl.float32)
+    acc1_hi = tl.zeros((BLOCK_HI,), dtype=tl.float32)
+    m2 = float("-inf")
+    l2 = 0.0
+    acc2_lo = tl.zeros((BLOCK_LO,), dtype=tl.float32)
+    acc2_hi = tl.zeros((BLOCK_HI,), dtype=tl.float32)
+    m3 = float("-inf")
+    l3 = 0.0
+    acc3_lo = tl.zeros((BLOCK_LO,), dtype=tl.float32)
+    acc3_hi = tl.zeros((BLOCK_HI,), dtype=tl.float32)
+
+    for m in range(0, n_blocks + 1):
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        inv_rms = tl.rsqrt((tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0)) / hidden + eps)
+        rs = inv_rms * scale
+        sc0 = (tl.sum(q0_lo * x_lo, axis=0) + tl.sum(q0_hi * x_hi, axis=0)) * rs
+        sc1 = (tl.sum(q1_lo * x_lo, axis=0) + tl.sum(q1_hi * x_hi, axis=0)) * rs
+        sc2 = (tl.sum(q2_lo * x_lo, axis=0) + tl.sum(q2_hi * x_hi, axis=0)) * rs
+        sc3 = (tl.sum(q3_lo * x_lo, axis=0) + tl.sum(q3_hi * x_hi, axis=0)) * rs
+        is_m = m_idx == m
+        inv_rms_vec = tl.where(is_m, inv_rms, inv_rms_vec)
+        s0_vec = tl.where(is_m, sc0, s0_vec)
+        s1_vec = tl.where(is_m, sc1, s1_vec)
+        s2_vec = tl.where(is_m, sc2, s2_vec)
+        s3_vec = tl.where(is_m, sc3, s3_vec)
+
+        mn0 = tl.where(m == 0, sc0, tl.maximum(m0, sc0))
+        a0 = tl.where(m == 0, 0.0, tl.exp(m0 - mn0))
+        p0 = tl.exp(sc0 - mn0)
+        l0 = l0 * a0 + p0
+        pir0 = p0 * inv_rms
+        acc0_lo = acc0_lo * a0 + pir0 * x_lo
+        acc0_hi = acc0_hi * a0 + pir0 * x_hi
+        m0 = mn0
+
+        mn1 = tl.where(m == 0, sc1, tl.maximum(m1, sc1))
+        a1 = tl.where(m == 0, 0.0, tl.exp(m1 - mn1))
+        p1 = tl.exp(sc1 - mn1)
+        l1 = l1 * a1 + p1
+        pir1 = p1 * inv_rms
+        acc1_lo = acc1_lo * a1 + pir1 * x_lo
+        acc1_hi = acc1_hi * a1 + pir1 * x_hi
+        m1 = mn1
+
+        mn2 = tl.where(m == 0, sc2, tl.maximum(m2, sc2))
+        a2 = tl.where(m == 0, 0.0, tl.exp(m2 - mn2))
+        p2 = tl.exp(sc2 - mn2)
+        l2 = l2 * a2 + p2
+        pir2 = p2 * inv_rms
+        acc2_lo = acc2_lo * a2 + pir2 * x_lo
+        acc2_hi = acc2_hi * a2 + pir2 * x_hi
+        m2 = mn2
+
+        mn3 = tl.where(m == 0, sc3, tl.maximum(m3, sc3))
+        a3 = tl.where(m == 0, 0.0, tl.exp(m3 - mn3))
+        p3 = tl.exp(sc3 - mn3)
+        l3 = l3 * a3 + p3
+        pir3 = p3 * inv_rms
+        acc3_lo = acc3_lo * a3 + pir3 * x_lo
+        acc3_hi = acc3_hi * a3 + pir3 * x_hi
+        m3 = mn3
+
+    tl.store(inv_rms_ptr + t * n_total + m_idx, inv_rms_vec, mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 4 + 0, tl.where(m_mask, tl.exp(s0_vec - m0) / l0, 0.0), mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 4 + 1, tl.where(m_mask, tl.exp(s1_vec - m1) / l1, 0.0), mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 4 + 2, tl.where(m_mask, tl.exp(s2_vec - m2) / l2, 0.0), mask=m_mask)
+    tl.store(weights_ptr + (t * n_total + m_idx) * 4 + 3, tl.where(m_mask, tl.exp(s3_vec - m3) / l3, 0.0), mask=m_mask)
+    ob = t * 4 * hidden
+    tl.store(out_ptr + ob + c_lo, acc0_lo / l0, mask=m_lo)
+    tl.store(out_ptr + ob + c_hi, acc0_hi / l0, mask=m_hi)
+    tl.store(out_ptr + ob + hidden + c_lo, acc1_lo / l1, mask=m_lo)
+    tl.store(out_ptr + ob + hidden + c_hi, acc1_hi / l1, mask=m_hi)
+    tl.store(out_ptr + ob + 2 * hidden + c_lo, acc2_lo / l2, mask=m_lo)
+    tl.store(out_ptr + ob + 2 * hidden + c_hi, acc2_hi / l2, mask=m_hi)
+    tl.store(out_ptr + ob + 3 * hidden + c_lo, acc3_lo / l3, mask=m_lo)
+    tl.store(out_ptr + ob + 3 * hidden + c_hi, acc3_hi / l3, mask=m_hi)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride", "first", "stop"])
+def _block_residual_bwd_fused_q4_1pass_kernel(
+    grad_out_ptr,
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    d_block_states_ptr,
+    d_partial_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    scale,
+    first,
+    stop,
+    M_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Single-kernel register-resident fused Q==4 frozen-query backward for hidden <= 2048."""
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+
+    r_vec = tl.load(inv_rms_ptr + t * n_total + m_idx, mask=m_mask, other=0.0)
+    w0 = tl.load(weights_ptr + (t * n_total + m_idx) * 4 + 0, mask=m_mask, other=0.0)
+    w1 = tl.load(weights_ptr + (t * n_total + m_idx) * 4 + 1, mask=m_mask, other=0.0)
+    w2 = tl.load(weights_ptr + (t * n_total + m_idx) * 4 + 2, mask=m_mask, other=0.0)
+    w3 = tl.load(weights_ptr + (t * n_total + m_idx) * 4 + 3, mask=m_mask, other=0.0)
+
+    gb = t * 4 * hidden
+    g0 = tl.load(grad_out_ptr + gb + cols, mask=col_mask, other=0.0).to(tl.float32)
+    g1 = tl.load(grad_out_ptr + gb + hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+    g2 = tl.load(grad_out_ptr + gb + 2 * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+    g3 = tl.load(grad_out_ptr + gb + 3 * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+    q0 = tl.load(queries_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    q1 = tl.load(queries_ptr + hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+    q2 = tl.load(queries_ptr + 2 * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+    q3 = tl.load(queries_ptr + 3 * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+
+    dw0 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a0 = tl.zeros((M_PAD,), dtype=tl.float32)
+    dw1 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a1 = tl.zeros((M_PAD,), dtype=tl.float32)
+    dw2 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a2 = tl.zeros((M_PAD,), dtype=tl.float32)
+    dw3 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a3 = tl.zeros((M_PAD,), dtype=tl.float32)
+
+    for m in range(0, n_blocks + 1):
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x = tl.load(base + cols, mask=col_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        is_m = m_idx == m
+        r = tl.sum(tl.where(is_m, r_vec, 0.0), axis=0)
+        rs = scale * r
+        dw0 = tl.where(is_m, r * tl.sum(g0 * x, axis=0), dw0)
+        a0 = tl.where(is_m, rs * tl.sum(q0 * x, axis=0), a0)
+        dw1 = tl.where(is_m, r * tl.sum(g1 * x, axis=0), dw1)
+        a1 = tl.where(is_m, rs * tl.sum(q1 * x, axis=0), a1)
+        dw2 = tl.where(is_m, r * tl.sum(g2 * x, axis=0), dw2)
+        a2 = tl.where(is_m, rs * tl.sum(q2 * x, axis=0), a2)
+        dw3 = tl.where(is_m, r * tl.sum(g3 * x, axis=0), dw3)
+        a3 = tl.where(is_m, rs * tl.sum(q3 * x, axis=0), a3)
+
+    da0 = w0 * (dw0 - tl.sum(w0 * dw0, axis=0))
+    u0 = (scale * r_vec) * da0
+    rw0 = r_vec * w0
+    da1 = w1 * (dw1 - tl.sum(w1 * dw1, axis=0))
+    u1 = (scale * r_vec) * da1
+    rw1 = r_vec * w1
+    da2 = w2 * (dw2 - tl.sum(w2 * dw2, axis=0))
+    u2 = (scale * r_vec) * da2
+    rw2 = r_vec * w2
+    da3 = w3 * (dw3 - tl.sum(w3 * dw3, axis=0))
+    u3 = (scale * r_vec) * da3
+    rw3 = r_vec * w3
+    alpha_vec = (r_vec * r_vec / hidden) * (
+        w0 * dw0 + da0 * a0 + w1 * dw1 + da1 * a1 + w2 * dw2 + da2 * a2 + w3 * dw3 + da3 * a3
+    )
+
+    for m in range(first, stop):
+        is_m = m_idx == m
+        rw0_m = tl.sum(tl.where(is_m, rw0, 0.0), axis=0)
+        u0_m = tl.sum(tl.where(is_m, u0, 0.0), axis=0)
+        rw1_m = tl.sum(tl.where(is_m, rw1, 0.0), axis=0)
+        u1_m = tl.sum(tl.where(is_m, u1, 0.0), axis=0)
+        rw2_m = tl.sum(tl.where(is_m, rw2, 0.0), axis=0)
+        u2_m = tl.sum(tl.where(is_m, u2, 0.0), axis=0)
+        rw3_m = tl.sum(tl.where(is_m, rw3, 0.0), axis=0)
+        u3_m = tl.sum(tl.where(is_m, u3, 0.0), axis=0)
+        alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x = tl.load(base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        dx = rw0_m * g0 + u0_m * q0 + rw1_m * g1 + u1_m * q1 + rw2_m * g2 + u2_m * q2 + rw3_m * g3 + u3_m * q3 - alpha_m * x
+        if m < n_blocks:
+            tl.store(
+                d_block_states_ptr + (t * n_blocks + m) * hidden + cols,
+                dx.to(d_block_states_ptr.dtype.element_ty),
+                mask=col_mask,
+            )
+        else:
+            tl.store(d_partial_ptr + t * hidden + cols, dx.to(d_partial_ptr.dtype.element_ty), mask=col_mask)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride", "first", "stop"])
+def _block_residual_bwd_fused_q4_split_kernel(
+    grad_out_ptr,
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    d_block_states_ptr,
+    d_partial_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    scale,
+    first,
+    stop,
+    M_PAD: tl.constexpr,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+):
+    """Zero-waste split-vector single-kernel fused Q==4 frozen-query backward for 2048 < hidden <= 4096."""
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    c_lo = tl.arange(0, BLOCK_LO)
+    m_lo = c_lo < hidden
+    c_hi = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    m_hi = c_hi < hidden
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+
+    r_vec = tl.load(inv_rms_ptr + t * n_total + m_idx, mask=m_mask, other=0.0)
+    w0 = tl.load(weights_ptr + (t * n_total + m_idx) * 4 + 0, mask=m_mask, other=0.0)
+    w1 = tl.load(weights_ptr + (t * n_total + m_idx) * 4 + 1, mask=m_mask, other=0.0)
+    w2 = tl.load(weights_ptr + (t * n_total + m_idx) * 4 + 2, mask=m_mask, other=0.0)
+    w3 = tl.load(weights_ptr + (t * n_total + m_idx) * 4 + 3, mask=m_mask, other=0.0)
+
+    gb = t * 4 * hidden
+    g0_lo = tl.load(grad_out_ptr + gb + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    g0_hi = tl.load(grad_out_ptr + gb + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    g1_lo = tl.load(grad_out_ptr + gb + hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    g1_hi = tl.load(grad_out_ptr + gb + hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    g2_lo = tl.load(grad_out_ptr + gb + 2 * hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    g2_hi = tl.load(grad_out_ptr + gb + 2 * hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    g3_lo = tl.load(grad_out_ptr + gb + 3 * hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    g3_hi = tl.load(grad_out_ptr + gb + 3 * hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+
+    q0_lo = tl.load(queries_ptr + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q0_hi = tl.load(queries_ptr + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    q1_lo = tl.load(queries_ptr + hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q1_hi = tl.load(queries_ptr + hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    q2_lo = tl.load(queries_ptr + 2 * hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q2_hi = tl.load(queries_ptr + 2 * hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    q3_lo = tl.load(queries_ptr + 3 * hidden + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q3_hi = tl.load(queries_ptr + 3 * hidden + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+
+    dw0 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a0 = tl.zeros((M_PAD,), dtype=tl.float32)
+    dw1 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a1 = tl.zeros((M_PAD,), dtype=tl.float32)
+    dw2 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a2 = tl.zeros((M_PAD,), dtype=tl.float32)
+    dw3 = tl.zeros((M_PAD,), dtype=tl.float32)
+    a3 = tl.zeros((M_PAD,), dtype=tl.float32)
+
+    for m in range(0, n_blocks + 1):
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        is_m = m_idx == m
+        r = tl.sum(tl.where(is_m, r_vec, 0.0), axis=0)
+        rs = scale * r
+        dw0 = tl.where(is_m, r * (tl.sum(g0_lo * x_lo, axis=0) + tl.sum(g0_hi * x_hi, axis=0)), dw0)
+        a0 = tl.where(is_m, rs * (tl.sum(q0_lo * x_lo, axis=0) + tl.sum(q0_hi * x_hi, axis=0)), a0)
+        dw1 = tl.where(is_m, r * (tl.sum(g1_lo * x_lo, axis=0) + tl.sum(g1_hi * x_hi, axis=0)), dw1)
+        a1 = tl.where(is_m, rs * (tl.sum(q1_lo * x_lo, axis=0) + tl.sum(q1_hi * x_hi, axis=0)), a1)
+        dw2 = tl.where(is_m, r * (tl.sum(g2_lo * x_lo, axis=0) + tl.sum(g2_hi * x_hi, axis=0)), dw2)
+        a2 = tl.where(is_m, rs * (tl.sum(q2_lo * x_lo, axis=0) + tl.sum(q2_hi * x_hi, axis=0)), a2)
+        dw3 = tl.where(is_m, r * (tl.sum(g3_lo * x_lo, axis=0) + tl.sum(g3_hi * x_hi, axis=0)), dw3)
+        a3 = tl.where(is_m, rs * (tl.sum(q3_lo * x_lo, axis=0) + tl.sum(q3_hi * x_hi, axis=0)), a3)
+
+    da0 = w0 * (dw0 - tl.sum(w0 * dw0, axis=0))
+    u0 = (scale * r_vec) * da0
+    rw0 = r_vec * w0
+    da1 = w1 * (dw1 - tl.sum(w1 * dw1, axis=0))
+    u1 = (scale * r_vec) * da1
+    rw1 = r_vec * w1
+    da2 = w2 * (dw2 - tl.sum(w2 * dw2, axis=0))
+    u2 = (scale * r_vec) * da2
+    rw2 = r_vec * w2
+    da3 = w3 * (dw3 - tl.sum(w3 * dw3, axis=0))
+    u3 = (scale * r_vec) * da3
+    rw3 = r_vec * w3
+    alpha_vec = (r_vec * r_vec / hidden) * (
+        w0 * dw0 + da0 * a0 + w1 * dw1 + da1 * a1 + w2 * dw2 + da2 * a2 + w3 * dw3 + da3 * a3
+    )
+
+    for m in range(first, stop):
+        is_m = m_idx == m
+        rw0_m = tl.sum(tl.where(is_m, rw0, 0.0), axis=0)
+        u0_m = tl.sum(tl.where(is_m, u0, 0.0), axis=0)
+        rw1_m = tl.sum(tl.where(is_m, rw1, 0.0), axis=0)
+        u1_m = tl.sum(tl.where(is_m, u1, 0.0), axis=0)
+        rw2_m = tl.sum(tl.where(is_m, rw2, 0.0), axis=0)
+        u2_m = tl.sum(tl.where(is_m, u2, 0.0), axis=0)
+        rw3_m = tl.sum(tl.where(is_m, rw3, 0.0), axis=0)
+        u3_m = tl.sum(tl.where(is_m, u3, 0.0), axis=0)
+        alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
+        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
+        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        dx_lo = (
+            rw0_m * g0_lo
+            + u0_m * q0_lo
+            + rw1_m * g1_lo
+            + u1_m * q1_lo
+            + rw2_m * g2_lo
+            + u2_m * q2_lo
+            + rw3_m * g3_lo
+            + u3_m * q3_lo
+            - alpha_m * x_lo
+        )
+        dx_hi = (
+            rw0_m * g0_hi
+            + u0_m * q0_hi
+            + rw1_m * g1_hi
+            + u1_m * q1_hi
+            + rw2_m * g2_hi
+            + u2_m * q2_hi
+            + rw3_m * g3_hi
+            + u3_m * q3_hi
+            - alpha_m * x_hi
+        )
+        if m < n_blocks:
+            ob = (t * n_blocks + m) * hidden
+            tl.store(d_block_states_ptr + ob + c_lo, dx_lo.to(d_block_states_ptr.dtype.element_ty), mask=m_lo)
+            tl.store(d_block_states_ptr + ob + c_hi, dx_hi.to(d_block_states_ptr.dtype.element_ty), mask=m_hi)
+        else:
+            ob = t * hidden
+            tl.store(d_partial_ptr + ob + c_lo, dx_lo.to(d_partial_ptr.dtype.element_ty), mask=m_lo)
+            tl.store(d_partial_ptr + ob + c_hi, dx_hi.to(d_partial_ptr.dtype.element_ty), mask=m_hi)
+
+
 class _BlockAttentionResidual(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -754,24 +1867,72 @@ class _BlockAttentionResidual(torch.autograd.Function):
         inv_rms = torch.empty(n_tokens, n_blocks + 1, device=partial_flat.device, dtype=torch.float32)
         if n_tokens > 0:
             m_pad = _m_pad(n_blocks + 1)
-            if num_queries == 1:
+            fwd_args = (
+                block_flat,
+                partial_flat,
+                queries_contig,
+                out,
+                weights,
+                inv_rms,
+                n_tokens,
+                n_blocks,
+                hidden,
+                block_flat.stride(0),
+                block_flat.stride(1),
+                eps,
+                hidden**-0.5,
+            )
+            if num_queries == 1 and hidden <= _SPLIT_LO_H:
+                _block_residual_fwd_q1_1pass_kernel[(n_tokens,)](
+                    *fwd_args,
+                    M_PAD=m_pad,
+                    BLOCK_H=_fast_block_h(hidden),
+                    num_warps=4 if hidden <= 1024 else 8,
+                )
+            elif num_queries == 1 and hidden <= _FAST_MAX_H:
+                _block_residual_fwd_q1_split_kernel[(n_tokens,)](
+                    *fwd_args,
+                    M_PAD=m_pad,
+                    BLOCK_LO=_SPLIT_LO_H,
+                    BLOCK_HI=_split_hi_h(hidden),
+                    num_warps=4,
+                )
+            elif num_queries == 1:
                 _block_residual_fwd_q1_kernel[(n_tokens,)](
-                    block_flat,
-                    partial_flat,
-                    queries_contig,
-                    out,
-                    weights,
-                    inv_rms,
-                    n_tokens,
-                    n_blocks,
-                    hidden,
-                    block_flat.stride(0),
-                    block_flat.stride(1),
-                    eps,
-                    hidden**-0.5,
+                    *fwd_args,
                     M_PAD=m_pad,
                     BLOCK_H=_Q1_BLOCK_H,
                     num_warps=8,
+                )
+            elif num_queries == 3 and hidden <= _SPLIT_LO_H:
+                _block_residual_fwd_q3_1pass_kernel[(n_tokens,)](
+                    *fwd_args,
+                    M_PAD=m_pad,
+                    BLOCK_H=_fast_block_h(hidden),
+                    num_warps=4 if hidden <= 1024 else 8,
+                )
+            elif num_queries == 3 and hidden <= _FAST_MAX_H:
+                _block_residual_fwd_q3_split_kernel[(n_tokens,)](
+                    *fwd_args,
+                    M_PAD=m_pad,
+                    BLOCK_LO=_SPLIT_LO_H,
+                    BLOCK_HI=_split_hi_h(hidden),
+                    num_warps=4,
+                )
+            elif num_queries == 4 and hidden <= _SPLIT_LO_H:
+                _block_residual_fwd_q4_1pass_kernel[(n_tokens,)](
+                    *fwd_args,
+                    M_PAD=m_pad,
+                    BLOCK_H=_fast_block_h(hidden),
+                    num_warps=4,
+                )
+            elif num_queries == 4 and hidden <= _FAST_MAX_H:
+                _block_residual_fwd_q4_split_kernel[(n_tokens,)](
+                    *fwd_args,
+                    M_PAD=m_pad,
+                    BLOCK_LO=_SPLIT_LO_H,
+                    BLOCK_HI=_split_hi_h(hidden),
+                    num_warps=4,
                 )
             else:
                 _block_residual_fwd_kernel[(n_tokens,)](
@@ -831,8 +1992,8 @@ class _BlockAttentionResidual(torch.autograd.Function):
         q_pad = _q_pad(num_queries)
         m_pad = _m_pad(n_blocks + 1)
 
-        if not compute_dq and num_queries == 1:
-            _block_residual_bwd_fused_q1_kernel[(n_tokens,)](
+        if not compute_dq and num_queries in (1, 3, 4):
+            fused_args = (
                 grad_flat,
                 block_flat,
                 partial_flat,
@@ -849,16 +2010,89 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 hidden**-0.5,
                 0 if write_dblocks else n_blocks,
                 n_blocks + int(write_dpartial),
-                M_PAD=m_pad,
-                BLOCK_H=_Q1_BLOCK_H,
-                num_warps=8,
             )
-            return (
-                None if d_blocks is None else d_blocks.view(*lead, n_blocks, hidden),
-                None if d_partial is None else d_partial.view(*lead, hidden),
-                d_queries,
-                None,
-            )
+            if num_queries == 1 and hidden <= _FAST_MAX_H:
+                bh = _fast_block_h(hidden)
+                _block_residual_bwd_fused_q1_reg_kernel[(n_tokens,)](
+                    *fused_args,
+                    M_PAD=m_pad,
+                    BLOCK_H=bh,
+                    num_warps=16 if bh == 4096 else (8 if bh >= 1024 else 4),
+                )
+                return (
+                    None if d_blocks is None else d_blocks.view(*lead, n_blocks, hidden),
+                    None if d_partial is None else d_partial.view(*lead, hidden),
+                    d_queries,
+                    None,
+                )
+            if num_queries == 1:
+                _block_residual_bwd_fused_q1_kernel[(n_tokens,)](
+                    *fused_args,
+                    M_PAD=m_pad,
+                    BLOCK_H=_Q1_BLOCK_H,
+                    num_warps=8,
+                )
+                return (
+                    None if d_blocks is None else d_blocks.view(*lead, n_blocks, hidden),
+                    None if d_partial is None else d_partial.view(*lead, hidden),
+                    d_queries,
+                    None,
+                )
+            if num_queries == 3 and hidden <= _SPLIT_LO_H:
+                bh = _fast_block_h(hidden)
+                _block_residual_bwd_fused_q3_1pass_kernel[(n_tokens,)](
+                    *fused_args,
+                    M_PAD=m_pad,
+                    BLOCK_H=bh,
+                    num_warps=8 if bh >= 1024 else 4,
+                )
+                return (
+                    None if d_blocks is None else d_blocks.view(*lead, n_blocks, hidden),
+                    None if d_partial is None else d_partial.view(*lead, hidden),
+                    d_queries,
+                    None,
+                )
+            if num_queries == 3 and hidden <= _FAST_MAX_H:
+                _block_residual_bwd_fused_q3_split_kernel[(n_tokens,)](
+                    *fused_args,
+                    M_PAD=m_pad,
+                    BLOCK_LO=_SPLIT_LO_H,
+                    BLOCK_HI=_split_hi_h(hidden),
+                    num_warps=8,
+                )
+                return (
+                    None if d_blocks is None else d_blocks.view(*lead, n_blocks, hidden),
+                    None if d_partial is None else d_partial.view(*lead, hidden),
+                    d_queries,
+                    None,
+                )
+            if num_queries == 4 and hidden <= _SPLIT_LO_H:
+                _block_residual_bwd_fused_q4_1pass_kernel[(n_tokens,)](
+                    *fused_args,
+                    M_PAD=m_pad,
+                    BLOCK_H=_fast_block_h(hidden),
+                    num_warps=4,
+                )
+                return (
+                    None if d_blocks is None else d_blocks.view(*lead, n_blocks, hidden),
+                    None if d_partial is None else d_partial.view(*lead, hidden),
+                    d_queries,
+                    None,
+                )
+            if num_queries == 4 and hidden <= _FAST_MAX_H:
+                _block_residual_bwd_fused_q4_split_kernel[(n_tokens,)](
+                    *fused_args,
+                    M_PAD=m_pad,
+                    BLOCK_LO=_SPLIT_LO_H,
+                    BLOCK_HI=_split_hi_h(hidden),
+                    num_warps=4,
+                )
+                return (
+                    None if d_blocks is None else d_blocks.view(*lead, n_blocks, hidden),
+                    None if d_partial is None else d_partial.view(*lead, hidden),
+                    d_queries,
+                    None,
+                )
 
         u = torch.empty(n_tokens, n_blocks + 1, num_queries, device=device, dtype=torch.float32)
         alpha = torch.empty(n_tokens, n_blocks + 1, device=device, dtype=torch.float32)
