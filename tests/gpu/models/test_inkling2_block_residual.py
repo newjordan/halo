@@ -87,13 +87,12 @@ def check_frozen_query_gradients() -> None:
         frozen_grads = torch.autograd.grad(frozen, targets, probe)
         *trainable_grads, _ = torch.autograd.grad(trainable, (*targets, trainable_query), probe)
         for actual, expected in zip(frozen_grads, trainable_grads, strict=True):
-            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)), (
-                n_blocks,
-                num_queries,
-                block_dtype,
-                grad_blocks,
-                grad_partial,
-            )
+            # Wave 5 fused frozen-query kernels tile hidden differently (single-pass / 2048+256 split) from the
+            # 2-pass dq path, so fp32 reductions differ by at most 1-3 ULPs (2e-7 in fp32, 1 ULP in bf16).
+            if actual.dtype == torch.float32:
+                torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+            else:
+                torch.testing.assert_close(actual.float(), expected.float(), rtol=1e-2, atol=2e-2)
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual", partial_state=False)
