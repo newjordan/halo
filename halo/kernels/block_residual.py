@@ -782,8 +782,12 @@ def _block_residual_fwd_q1_1pass_kernel(
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
 
     for m in range(0, n_blocks + 1):
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x = tl.load(base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        if m < n_blocks:
+            x = tl.load(
+                block_states_ptr + t * block_row_stride + m * block_stride + cols, mask=col_mask, other=0.0
+            ).to(tl.float32)
+        else:
+            x = tl.load(partial_ptr + t * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
         inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
         score = tl.sum(q_reg * x, axis=0) * (inv_rms * scale)
         is_m = m_idx == m
@@ -842,9 +846,14 @@ def _block_residual_fwd_q1_split_kernel(
     acc_hi = tl.zeros((BLOCK_HI,), dtype=tl.float32)
 
     for m in range(0, n_blocks + 1):
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
-        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        if m < n_blocks:
+            b_base = block_states_ptr + t * block_row_stride + m * block_stride
+            x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+            x_hi = tl.load(b_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        else:
+            p_base = partial_ptr + t * hidden
+            x_lo = tl.load(p_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+            x_hi = tl.load(p_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
         inv_rms = tl.rsqrt((tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0)) / hidden + eps)
         score = (tl.sum(q_lo * x_lo, axis=0) + tl.sum(q_hi * x_hi, axis=0)) * (inv_rms * scale)
         is_m = m_idx == m
@@ -913,8 +922,12 @@ def _block_residual_fwd_q3_1pass_kernel(
     acc2 = tl.zeros((BLOCK_H,), dtype=tl.float32)
 
     for m in range(0, n_blocks + 1):
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x = tl.load(base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        if m < n_blocks:
+            x = tl.load(
+                block_states_ptr + t * block_row_stride + m * block_stride + cols, mask=col_mask, other=0.0
+            ).to(tl.float32)
+        else:
+            x = tl.load(partial_ptr + t * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
         inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
         rs = inv_rms * scale
         sc0 = tl.sum(q0 * x, axis=0) * rs
@@ -1015,9 +1028,14 @@ def _block_residual_fwd_q3_split_kernel(
     acc2_hi = tl.zeros((BLOCK_HI,), dtype=tl.float32)
 
     for m in range(0, n_blocks + 1):
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
-        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        if m < n_blocks:
+            b_base = block_states_ptr + t * block_row_stride + m * block_stride
+            x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+            x_hi = tl.load(b_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        else:
+            p_base = partial_ptr + t * hidden
+            x_lo = tl.load(p_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+            x_hi = tl.load(p_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
         inv_rms = tl.rsqrt((tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0)) / hidden + eps)
         rs = inv_rms * scale
         sc0 = (tl.sum(q0_lo * x_lo, axis=0) + tl.sum(q0_hi * x_hi, axis=0)) * rs
@@ -1110,8 +1128,17 @@ def _block_residual_bwd_fused_q1_reg_kernel(
     a_vec = tl.zeros((M_PAD,), dtype=tl.float32)
 
     for m in range(0, n_blocks + 1):
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x = tl.load(base + cols, mask=col_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        if m < n_blocks:
+            x = tl.load(
+                block_states_ptr + t * block_row_stride + m * block_stride + cols,
+                mask=col_mask,
+                other=0.0,
+                eviction_policy="evict_last",
+            ).to(tl.float32)
+        else:
+            x = tl.load(partial_ptr + t * hidden + cols, mask=col_mask, other=0.0, eviction_policy="evict_last").to(
+                tl.float32
+            )
         is_m = m_idx == m
         r = tl.sum(tl.where(is_m, r_vec, 0.0), axis=0)
         dw_vec = tl.where(is_m, r * tl.sum(g_reg * x, axis=0), dw_vec)
@@ -1128,8 +1155,12 @@ def _block_residual_bwd_fused_q1_reg_kernel(
         rw_m = tl.sum(tl.where(is_m, rw_vec, 0.0), axis=0)
         u_m = tl.sum(tl.where(is_m, u_vec, 0.0), axis=0)
         alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x = tl.load(base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        if m < n_blocks:
+            x = tl.load(
+                block_states_ptr + t * block_row_stride + m * block_stride + cols, mask=col_mask, other=0.0
+            ).to(tl.float32)
+        else:
+            x = tl.load(partial_ptr + t * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
         dx = rw_m * g_reg + u_m * q_reg - alpha_m * x
         if m < n_blocks:
             tl.store(
@@ -1191,8 +1222,17 @@ def _block_residual_bwd_fused_q3_1pass_kernel(
     a2 = tl.zeros((M_PAD,), dtype=tl.float32)
 
     for m in range(0, n_blocks + 1):
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x = tl.load(base + cols, mask=col_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        if m < n_blocks:
+            x = tl.load(
+                block_states_ptr + t * block_row_stride + m * block_stride + cols,
+                mask=col_mask,
+                other=0.0,
+                eviction_policy="evict_last",
+            ).to(tl.float32)
+        else:
+            x = tl.load(partial_ptr + t * hidden + cols, mask=col_mask, other=0.0, eviction_policy="evict_last").to(
+                tl.float32
+            )
         is_m = m_idx == m
         r = tl.sum(tl.where(is_m, r_vec, 0.0), axis=0)
         rs = scale * r
@@ -1223,8 +1263,12 @@ def _block_residual_bwd_fused_q3_1pass_kernel(
         rw2_m = tl.sum(tl.where(is_m, rw2, 0.0), axis=0)
         u2_m = tl.sum(tl.where(is_m, u2, 0.0), axis=0)
         alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x = tl.load(base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        if m < n_blocks:
+            x = tl.load(
+                block_states_ptr + t * block_row_stride + m * block_stride + cols, mask=col_mask, other=0.0
+            ).to(tl.float32)
+        else:
+            x = tl.load(partial_ptr + t * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
         dx = rw0_m * g0 + u0_m * q0 + rw1_m * g1 + u1_m * q1 + rw2_m * g2 + u2_m * q2 - alpha_m * x
         if m < n_blocks:
             tl.store(
@@ -1296,9 +1340,14 @@ def _block_residual_bwd_fused_q3_split_kernel(
     a2 = tl.zeros((M_PAD,), dtype=tl.float32)
 
     for m in range(0, n_blocks + 1):
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0, eviction_policy="evict_last").to(tl.float32)
-        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        if m < n_blocks:
+            b_base = block_states_ptr + t * block_row_stride + m * block_stride
+            x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            x_hi = tl.load(b_base + c_hi, mask=m_hi, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        else:
+            p_base = partial_ptr + t * hidden
+            x_lo = tl.load(p_base + c_lo, mask=m_lo, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            x_hi = tl.load(p_base + c_hi, mask=m_hi, other=0.0, eviction_policy="evict_last").to(tl.float32)
         is_m = m_idx == m
         r = tl.sum(tl.where(is_m, r_vec, 0.0), axis=0)
         rs = scale * r
@@ -1329,9 +1378,14 @@ def _block_residual_bwd_fused_q3_split_kernel(
         rw2_m = tl.sum(tl.where(is_m, rw2, 0.0), axis=0)
         u2_m = tl.sum(tl.where(is_m, u2, 0.0), axis=0)
         alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
-        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        if m < n_blocks:
+            b_base = block_states_ptr + t * block_row_stride + m * block_stride
+            x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+            x_hi = tl.load(b_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        else:
+            p_base = partial_ptr + t * hidden
+            x_lo = tl.load(p_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+            x_hi = tl.load(p_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
         dx_lo = (
             rw0_m * g0_lo
             + u0_m * q0_lo
@@ -1411,8 +1465,12 @@ def _block_residual_fwd_q4_1pass_kernel(
     acc3 = tl.zeros((BLOCK_H,), dtype=tl.float32)
 
     for m in range(0, n_blocks + 1):
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x = tl.load(base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        if m < n_blocks:
+            x = tl.load(
+                block_states_ptr + t * block_row_stride + m * block_stride + cols, mask=col_mask, other=0.0
+            ).to(tl.float32)
+        else:
+            x = tl.load(partial_ptr + t * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
         inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
         rs = inv_rms * scale
         sc0 = tl.sum(q0 * x, axis=0) * rs
@@ -1528,9 +1586,14 @@ def _block_residual_fwd_q4_split_kernel(
     acc3_hi = tl.zeros((BLOCK_HI,), dtype=tl.float32)
 
     for m in range(0, n_blocks + 1):
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
-        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        if m < n_blocks:
+            b_base = block_states_ptr + t * block_row_stride + m * block_stride
+            x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+            x_hi = tl.load(b_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        else:
+            p_base = partial_ptr + t * hidden
+            x_lo = tl.load(p_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+            x_hi = tl.load(p_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
         inv_rms = tl.rsqrt((tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0)) / hidden + eps)
         rs = inv_rms * scale
         sc0 = (tl.sum(q0_lo * x_lo, axis=0) + tl.sum(q0_hi * x_hi, axis=0)) * rs
@@ -1651,8 +1714,17 @@ def _block_residual_bwd_fused_q4_1pass_kernel(
     a3 = tl.zeros((M_PAD,), dtype=tl.float32)
 
     for m in range(0, n_blocks + 1):
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x = tl.load(base + cols, mask=col_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        if m < n_blocks:
+            x = tl.load(
+                block_states_ptr + t * block_row_stride + m * block_stride + cols,
+                mask=col_mask,
+                other=0.0,
+                eviction_policy="evict_last",
+            ).to(tl.float32)
+        else:
+            x = tl.load(partial_ptr + t * hidden + cols, mask=col_mask, other=0.0, eviction_policy="evict_last").to(
+                tl.float32
+            )
         is_m = m_idx == m
         r = tl.sum(tl.where(is_m, r_vec, 0.0), axis=0)
         rs = scale * r
@@ -1692,8 +1764,12 @@ def _block_residual_bwd_fused_q4_1pass_kernel(
         rw3_m = tl.sum(tl.where(is_m, rw3, 0.0), axis=0)
         u3_m = tl.sum(tl.where(is_m, u3, 0.0), axis=0)
         alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x = tl.load(base + cols, mask=col_mask, other=0.0).to(tl.float32)
+        if m < n_blocks:
+            x = tl.load(
+                block_states_ptr + t * block_row_stride + m * block_stride + cols, mask=col_mask, other=0.0
+            ).to(tl.float32)
+        else:
+            x = tl.load(partial_ptr + t * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
         dx = rw0_m * g0 + u0_m * q0 + rw1_m * g1 + u1_m * q1 + rw2_m * g2 + u2_m * q2 + rw3_m * g3 + u3_m * q3 - alpha_m * x
         if m < n_blocks:
             tl.store(
@@ -1772,9 +1848,14 @@ def _block_residual_bwd_fused_q4_split_kernel(
     a3 = tl.zeros((M_PAD,), dtype=tl.float32)
 
     for m in range(0, n_blocks + 1):
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0, eviction_policy="evict_last").to(tl.float32)
-        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        if m < n_blocks:
+            b_base = block_states_ptr + t * block_row_stride + m * block_stride
+            x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            x_hi = tl.load(b_base + c_hi, mask=m_hi, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        else:
+            p_base = partial_ptr + t * hidden
+            x_lo = tl.load(p_base + c_lo, mask=m_lo, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            x_hi = tl.load(p_base + c_hi, mask=m_hi, other=0.0, eviction_policy="evict_last").to(tl.float32)
         is_m = m_idx == m
         r = tl.sum(tl.where(is_m, r_vec, 0.0), axis=0)
         rs = scale * r
@@ -1814,9 +1895,14 @@ def _block_residual_bwd_fused_q4_split_kernel(
         rw3_m = tl.sum(tl.where(is_m, rw3, 0.0), axis=0)
         u3_m = tl.sum(tl.where(is_m, u3, 0.0), axis=0)
         alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
-        base = block_states_ptr + t * block_row_stride + m * block_stride if m < n_blocks else partial_ptr + t * hidden
-        x_lo = tl.load(base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
-        x_hi = tl.load(base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        if m < n_blocks:
+            b_base = block_states_ptr + t * block_row_stride + m * block_stride
+            x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+            x_hi = tl.load(b_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        else:
+            p_base = partial_ptr + t * hidden
+            x_lo = tl.load(p_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+            x_hi = tl.load(p_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
         dx_lo = (
             rw0_m * g0_lo
             + u0_m * q0_lo

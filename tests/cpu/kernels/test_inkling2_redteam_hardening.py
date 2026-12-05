@@ -315,6 +315,39 @@ def test_wave5_block_residual_parity_all_regimes(hidden: int, num_queries: int, 
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("hidden", [128, 2304])
+@pytest.mark.parametrize("num_queries", [1, 3, 4])
+@pytest.mark.parametrize("pair", [(torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16)])
+def test_wave5_block_residual_mixed_dtypes(
+    hidden: int, num_queries: int, pair: tuple[torch.dtype, torch.dtype]
+):
+    """Mixed (block_states, partial) dtypes under autocast (bf16+fp32 and fp32+bf16) must compile & match eager."""
+    dev = torch.device("cuda:0")
+    b_dt, p_dt = pair
+    torch.manual_seed(hidden + num_queries * 17 + (0 if b_dt == torch.bfloat16 else 1))
+    bs = torch.randn((11, 4, hidden), device=dev, dtype=b_dt, requires_grad=True)
+    pt = torch.randn((11, hidden), device=dev, dtype=p_dt, requires_grad=True)
+    qr = torch.randn((num_queries, hidden), device=dev, dtype=torch.bfloat16)
+    go = torch.randn((11, num_queries, hidden), device=dev, dtype=torch.float32)
+
+    y = fused_block_attention_residual(bs, pt, qr, 1e-6)
+    db, dp = torch.autograd.grad(y, (bs, pt), go)
+
+    b_ref = bs.detach().float().requires_grad_(True)
+    p_ref = pt.detach().float().requires_grad_(True)
+    stacked = torch.cat([b_ref, p_ref.unsqueeze(-2)], dim=-2)
+    normed = F.rms_norm(stacked, (hidden,), None, 1e-6)
+    w_ref = (normed @ qr.float().T * (hidden**-0.5)).softmax(dim=-2)
+    y_ref = w_ref.transpose(-1, -2) @ normed
+    db_ref, dp_ref = torch.autograd.grad(y_ref, (b_ref, p_ref), go)
+
+    assert torch.isfinite(y).all() and torch.isfinite(db).all() and torch.isfinite(dp).all()
+    torch.testing.assert_close(y, y_ref, rtol=1e-3, atol=2e-3)
+    torch.testing.assert_close(db.float(), db_ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(dp.float(), dp_ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("width", [64, 127, 2048, 2304, 2500])
 @pytest.mark.parametrize("with_bias", [True, False])
 def test_wave5_message_gate_v2_parity_and_version_cache(width: int, with_bias: bool, monkeypatch):
