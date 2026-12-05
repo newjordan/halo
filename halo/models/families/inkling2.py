@@ -163,10 +163,11 @@ def _estimate_layer_part_bytes(
     # Looped passes 2+: fp32 messages [4, H]; fused gate+RMSNorm+cast drops all 4 fp32 post-gate buffers (16*H B/tok).
     fused_msg_norm = env_flag("HALO_FUSED_MESSAGE_GATE", True) and env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
     msg_bytes = num_tokens * (hidden * (12 if fused_msg_norm else 24)) if has_messages else 0
-    # Frozen experts retain gate_up [T*K, 2*I] + expert_out [T*K, H] + routing maps; trainable also keep inputs & GLU.
+    # Frozen experts retain gate_up [T*K, 2*I] + expert_out [T*K, H] + routing maps; trainable MoE/expert-LoRA also
+    # keep per-projection inputs, GLU intermediates, and grouped_mm LoRA buffers.
     moe_per_tok = top_k * (2 * intermediate * 2 + hidden * 2) + hidden * 4
     if not experts_frozen:
-        moe_per_tok += top_k * (hidden * 2 + intermediate * 2)
+        moe_per_tok += top_k * (2 * hidden * 2 + 3 * intermediate * 2)
     moe_bytes = num_tokens * moe_per_tok
     return (
         int((attn_bytes + msg_bytes) * _SELECTIVE_GC_SAFETY_FACTOR),
