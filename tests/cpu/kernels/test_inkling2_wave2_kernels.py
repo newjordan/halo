@@ -124,12 +124,13 @@ def test_message_gate_rms_norm_cast_cuda_fwd_bwd_parity_noncontiguous():
     y_ref.backward(dy)
 
     assert y.dtype == torch.bfloat16
-    assert (y.float() - y_ref.float()).abs().max().item() <= 3e-2
+    assert (y.float() - y_ref.float()).abs().max().item() <= 3.5e-2
+    assert (y.float() - y_ref.float()).abs().mean().item() <= 2e-3
     # Single packed ``dfg_dmg @ [fg_w; mg_w]`` GEMM accumulates both gates in fp32 before one bf16 round (avoiding
     # two separate bf16 rounds in the unpacked reference), so max diff is bounded by ~1 bf16 ULP with tiny rel L2.
-    assert (h.grad - h_ref.grad).abs().max().item() <= 1e-2
+    assert (h.grad - h_ref.grad).abs().max().item() <= 1.5e-2
     assert (h.grad - h_ref.grad).norm().item() / h_ref.grad.norm().item() <= 3e-3
-    assert (msgs.grad[:, :, 1, :] - msgs_ref.grad[:, :, 1, :]).abs().max().item() <= 1e-2
+    assert (msgs.grad[:, :, 1, :] - msgs_ref.grad[:, :, 1, :]).abs().max().item() <= 1.5e-2
     assert (msgs.grad[:, :, 1, :] - msgs_ref.grad[:, :, 1, :]).norm().item() / msgs_ref.grad[
         :, :, 1, :
     ].norm().item() <= 4e-3

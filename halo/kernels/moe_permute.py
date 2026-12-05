@@ -72,6 +72,44 @@ def _weighted_unpermute_bwd_kernel(
         tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
 
 
+# Token-centric zero-waste split-vector backward for 2048 < hidden <= 4096 (reads grad_out[t] once instead of top_k
+# scattered times; 0% wasted lanes on H=2304). ``n_src``, ``grad_out_stride``, and ``weight_grad`` are unspecialized so
+# one compiled binary covers every dispatch size, transport buffer stride, and weight-grad toggle.
+@triton.jit(do_not_specialize=["n_src", "grad_out_stride", "weight_grad"])
+def _weighted_unpermute_bwd_tok_split_kernel(
+    grad_out_ptr,
+    expert_out_ptr,
+    weight_ptr,
+    inv_map_ptr,
+    grad_expert_ptr,
+    grad_weight_ptr,
+    n_src,
+    hidden,
+    grad_out_stride,
+    weight_grad,
+    TOP_K: tl.constexpr,
+    H_LO: tl.constexpr,
+    H_HI: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    c_lo = tl.arange(0, H_LO)
+    c_hi = H_LO + tl.arange(0, H_HI)
+    m_hi = c_hi < hidden
+    g_lo = tl.load(grad_out_ptr + token * grad_out_stride + c_lo).to(tl.float32)
+    g_hi = tl.load(grad_out_ptr + token * grad_out_stride + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    for k in tl.static_range(TOP_K):
+        row = tl.load(inv_map_ptr + token * TOP_K + k).to(tl.int64)
+        valid = (row >= 0) & (row < n_src)
+        weight = tl.load(weight_ptr + row, mask=valid, other=0.0).to(tl.float32)
+        tl.store(grad_expert_ptr + row * hidden + c_lo, g_lo * weight, mask=valid)
+        tl.store(grad_expert_ptr + row * hidden + c_hi, g_hi * weight, mask=valid & m_hi)
+        if weight_grad:
+            y_lo = tl.load(expert_out_ptr + row * hidden + c_lo, mask=valid, other=0.0).to(tl.float32)
+            y_hi = tl.load(expert_out_ptr + row * hidden + c_hi, mask=valid & m_hi, other=0.0).to(tl.float32)
+            dot = tl.sum(g_lo * y_lo, axis=0) + tl.sum(g_hi * y_hi, axis=0)
+            tl.store(grad_weight_ptr + row, dot, mask=valid)
+
+
 def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> torch.Tensor:
     """``inv_map[r, j]`` = the j-th sorted position whose recv token is ``r``, padded to ``width`` cols with sentinel
     ``N_sorted``. Sync-free (stable argsort + cumulative counts, no host round-trip)."""
@@ -150,13 +188,19 @@ class MoEWeightedUnpermute(torch.autograd.Function):
     def forward(ctx, expert_out, weights, sorted_token_idx, inv_map):
         # The backward kernel indexes both by row with unit strides.
         expert_out, weights = expert_out.contiguous(), weights.contiguous()
+        inv_map_c = inv_map.contiguous()
         ctx.weight_grad = ctx.needs_input_grad[1]
-        ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sorted_token_idx.contiguous())
-        return gather_reduce_rows(expert_out, inv_map, weights)
+        ctx.save_for_backward(
+            expert_out if ctx.weight_grad else None,
+            weights,
+            sorted_token_idx.contiguous(),
+            inv_map_c,
+        )
+        return gather_reduce_rows(expert_out, inv_map_c, weights)
 
     @staticmethod
     def backward(ctx, grad_out):
-        expert_out, weights, sorted_token_idx = ctx.saved_tensors
+        expert_out, weights, sorted_token_idx, inv_map = ctx.saved_tensors
         if not grad_out.is_cuda:
             gathered = grad_out.index_select(0, sorted_token_idx)
             grad_expert = gathered * weights.unsqueeze(-1).to(gathered.dtype)
@@ -173,19 +217,38 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
         if n_sorted:
-            _weighted_unpermute_bwd_kernel[(n_sorted,)](
-                grad_out,
-                # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
-                expert_out if ctx.weight_grad else grad_expert,
-                weights,
-                sorted_token_idx,
-                grad_expert,
-                grad_weights,
-                hidden,
-                grad_out.stride(0),
-                int(ctx.weight_grad),
-                BLOCK_H=_BLOCK_H,
-            )
+            n_tokens, top_k = inv_map.shape
+            if 2048 < hidden <= 4096 and 1 <= top_k <= 16 and n_tokens > 0:
+                _weighted_unpermute_bwd_tok_split_kernel[(n_tokens,)](
+                    grad_out,
+                    expert_out if ctx.weight_grad else grad_expert,
+                    weights,
+                    inv_map,
+                    grad_expert,
+                    grad_weights,
+                    n_sorted,
+                    hidden,
+                    grad_out.stride(0),
+                    int(ctx.weight_grad),
+                    TOP_K=top_k,
+                    H_LO=2048,
+                    H_HI=max(64, triton.next_power_of_2(hidden - 2048)),
+                    num_warps=4,
+                )
+            else:
+                _weighted_unpermute_bwd_kernel[(n_sorted,)](
+                    grad_out,
+                    # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
+                    expert_out if ctx.weight_grad else grad_expert,
+                    weights,
+                    sorted_token_idx,
+                    grad_expert,
+                    grad_weights,
+                    hidden,
+                    grad_out.stride(0),
+                    int(ctx.weight_grad),
+                    BLOCK_H=_BLOCK_H,
+                )
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
 
 

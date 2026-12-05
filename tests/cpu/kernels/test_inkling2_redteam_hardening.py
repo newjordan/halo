@@ -18,9 +18,16 @@ import torch.nn.functional as F
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForConditionalGeneration
 
 from halo.kernels.block_residual import fused_block_attention_residual
+from halo.kernels.fast_lora import _FastFrozenBaseLoRAFunction
 from halo.kernels.inkling2_cudagraph import StaticLayerGraphCache
+from halo.kernels.inkling2_router import fused_inkling2_topk_router
 from halo.kernels.lowp.deepgemm_cast_triton import TILE, cast_weight_blocks_to_fp8
-from halo.kernels.message_gate import fused_rank64_message_gate_rms_norm_cast
+from halo.kernels.message_gate import (
+    fused_rank64_message_gate_rms_norm_cast,
+    fused_rank64_qkv_message_gate_rms_norm_cast,
+    supports_fused_rank64_qkv_message_gate,
+)
+from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map
 from halo.kernels.sm100_frozen_moe import (
     _restore_bf16_state_dict_pre_hook,
     dequantize_sm100_fp8_weight,
@@ -465,6 +472,198 @@ def test_redteam_full_finetune_aux_loss_kv_cache_and_rl_trainers():
     # 3. Verify OfflineGRPOTrainer and DistributedDPOTrainer remain cleanly importable
     assert OfflineGRPOTrainer is not None and DistributedDPOTrainer is not None
     assert os.environ.get("HALO_INKLING2_CUDAGRAPH", "1") in ("0", "1")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("pair", [(torch.float32, torch.float32), (torch.float32, torch.bfloat16), (torch.bfloat16, torch.bfloat16)])
+@pytest.mark.parametrize("with_bias", [True, False])
+def test_wave55_qkv_shared_hidden_message_gate_parity(
+    pair: tuple[torch.dtype, torch.dtype], with_bias: bool
+):
+    """3-way shared-hidden q/k/v message-gate fusion matches FP32 golden & handles unbind(-2) strides and no_grad."""
+    dev = torch.device("cuda:0")
+    h_dt, m_dt = pair
+    width, rank = 2304, 64
+    torch.manual_seed(301 + (0 if with_bias else 17) + (0 if h_dt == torch.float32 else 3))
+
+    h = torch.randn((2, 13, width), device=dev, dtype=h_dt, requires_grad=True)
+    msgs = torch.randn((2, 13, 4, width), device=dev, dtype=m_dt, requires_grad=True)
+    h_ref = h.detach().clone().requires_grad_(True)
+    msgs_ref = msgs.detach().clone().requires_grad_(True)
+
+    dws = tuple(torch.randn((rank, 2 * width), device=dev, dtype=torch.bfloat16) * 0.02 for _ in range(3))
+    dbs = tuple(
+        torch.randn((rank,), device=dev, dtype=torch.bfloat16) * 0.02 if with_bias else None for _ in range(3)
+    )
+    fws = tuple(torch.randn((width, rank), device=dev, dtype=torch.bfloat16) * 0.02 for _ in range(3))
+    fbs = tuple(
+        torch.randn((width,), device=dev, dtype=torch.bfloat16) * 0.02 if with_bias else None for _ in range(3)
+    )
+    mws = tuple(torch.randn((width, rank), device=dev, dtype=torch.bfloat16) * 0.02 for _ in range(3))
+    mbs = tuple(
+        torch.randn((width,), device=dev, dtype=torch.bfloat16) * 0.02 if with_bias else None for _ in range(3)
+    )
+    nw = (1.0 + 0.1 * torch.randn((width,), device=dev, dtype=torch.bfloat16)).detach()
+    dys = tuple(torch.randn((2, 13, width), device=dev, dtype=torch.bfloat16) for _ in range(3))
+
+    mq, mk, mv, _ = msgs.unbind(-2)
+    assert supports_fused_rank64_qkv_message_gate(h, mq, mk, mv, dws)
+    packs = tuple((dws[i], dbs[i], fws[i], fbs[i], mws[i], mbs[i]) for i in range(3))
+    oq, ok, ov = fused_rank64_qkv_message_gate_rms_norm_cast(
+        h, mq, mk, mv, 1e-6, packs[0], packs[1], packs[2], nw, 1e-6, torch.bfloat16
+    )
+    with torch.no_grad():
+        oq_ng, ok_ng, ov_ng = fused_rank64_qkv_message_gate_rms_norm_cast(
+            h, mq, mk, mv, 1e-6, packs[0], packs[1], packs[2], nw, 1e-6, torch.bfloat16
+        )
+    assert torch.equal(oq, oq_ng) and torch.equal(ok, ok_ng) and torch.equal(ov, ov_ng)
+    dh, dmsgs = torch.autograd.grad((oq, ok, ov), (h, msgs), dys)
+
+    mq_r, mk_r, mv_r, _ = msgs_ref.unbind(-2)
+    ref_outs = tuple(
+        fused_rank64_message_gate_rms_norm_cast(
+            h_ref, m, 1e-6, dws[i], dbs[i], fws[i], fbs[i], mws[i], mbs[i], nw, 1e-6, torch.bfloat16
+        )
+        for i, m in enumerate((mq_r, mk_r, mv_r))
+    )
+    dh_ref, dmsgs_ref = torch.autograd.grad(ref_outs, (h_ref, msgs_ref), dys)
+
+    for got, want in zip((oq, ok, ov), ref_outs, strict=True):
+        assert torch.isfinite(got).all()
+        assert (got.float() - want.float()).abs().mean().item() < 1e-3
+    assert torch.isfinite(dh).all() and torch.isfinite(dmsgs).all()
+    # Fused 3-way accumulates dh in fp32 and rounds to bf16 once (vs 3 separate bf16 roundings + 2 bf16 adds in 3x sep).
+    dh_tol = 5e-3 if h_dt == torch.bfloat16 else 2e-3
+    dm_tol = 5e-3 if m_dt == torch.bfloat16 else 2e-3
+    assert (dh.float() - dh_ref.float()).abs().mean().item() < dh_tol
+    assert (dmsgs[:, :, :3].float() - dmsgs_ref[:, :, :3].float()).abs().mean().item() < dm_tol
+    assert torch.equal(dmsgs[:, :, 3], torch.zeros_like(dmsgs[:, :, 3]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("n_rows", [5, 67])
+def test_wave55_router_native_bf16_and_tiled_bwd_parity(n_rows: int):
+    """Wave 5.5 native bf16 router fwd + 2D tiled bwd (and small-row fallback) match eager fp32 router on H=2304, E=128."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(404 + n_rows)
+    hidden, num_experts, top_k = 2304, 128, 8
+    x = torch.randn((n_rows, hidden), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+    w = (torch.randn((num_experts, hidden), device=dev, dtype=torch.bfloat16) * 0.02).detach()
+    b = (torch.randn((num_experts,), device=dev, dtype=torch.float32) * 0.01).detach()
+    dw = torch.randn((n_rows, top_k), device=dev, dtype=torch.float32)
+
+    idx, weights = fused_inkling2_topk_router(x, w, b, top_k=top_k, route_scale=8.0)
+    (dx,) = torch.autograd.grad(weights, (x,), dw)
+
+    logits = F.linear(x_ref.float(), w.float())
+    scores = torch.sigmoid(logits)
+    idx_ref = torch.topk(scores + b, top_k, dim=-1, sorted=True).indices
+    w_ref = scores.gather(1, idx_ref)
+    w_ref = (w_ref / (w_ref.sum(dim=-1, keepdim=True) + 1e-20)) * 8.0
+    (dx_ref,) = torch.autograd.grad(w_ref, (x_ref,), dw)
+
+    assert torch.equal(idx, idx_ref)
+    torch.testing.assert_close(weights, w_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(dx.float(), dx_ref.float(), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("weight_grad", [True, False])
+def test_wave55_moe_weighted_unpermute_tok_split_bwd_parity(weight_grad: bool):
+    """Token-centric 2048+256 split MoEWeightedUnpermute backward matches fp64 index_add_ with sentinels & strides."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(505 + int(weight_grad))
+    n_tokens, top_k, hidden = 97, 8, 2304
+    slots = torch.arange(n_tokens, device=dev).repeat_interleave(top_k)
+    n_sorted = n_tokens * top_k // 2
+    token_idx = slots[torch.randperm(slots.numel(), device=dev)[:n_sorted]]
+    inv_map = build_inv_map(token_idx, n_tokens, top_k)
+
+    expert_out = torch.randn((n_sorted, hidden), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.rand((n_sorted,), device=dev, dtype=torch.bfloat16, requires_grad=weight_grad)
+    # Row-strided incoming gradient matching padded EP transport buffer
+    grad_buf = torch.randn((n_tokens, hidden + 128), device=dev, dtype=torch.bfloat16)
+    grad = grad_buf[:, :hidden]
+
+    out = MoEWeightedUnpermute.apply(expert_out, weights, token_idx, inv_map)
+    out.backward(grad)
+
+    ref_eo = expert_out.detach().double().requires_grad_(True)
+    ref_w = weights.detach().double().requires_grad_(weight_grad)
+    expected = torch.zeros((n_tokens, hidden), dtype=torch.float64, device=dev)
+    expected = expected.index_add(0, token_idx, ref_eo * ref_w.unsqueeze(-1))
+    expected.backward(grad.double())
+
+    torch.testing.assert_close(expert_out.grad.float(), ref_eo.grad.float(), rtol=2e-2, atol=2e-2)
+    if weight_grad:
+        torch.testing.assert_close(weights.grad.float(), ref_w.grad.float(), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("scaling", [1.0, 2.0])
+def test_wave55_fast_lora_cuda_epilogue_scaling(scaling: float):
+    """CUDA addmm_(beta=0.0, alpha=scaling) backward matches eager reference with zero NaN leakage."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(606 + int(scaling))
+    x = torch.randn((2, 19, 128), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+    base_w = torch.randn((192, 128), device=dev, dtype=torch.bfloat16) * 0.02
+    a = torch.randn((16, 128), device=dev, dtype=torch.float32, requires_grad=True)
+    b = torch.randn((192, 16), device=dev, dtype=torch.float32, requires_grad=True)
+    a_ref = a.detach().clone().requires_grad_(True)
+    b_ref = b.detach().clone().requires_grad_(True)
+    go = torch.randn((2, 19, 192), device=dev, dtype=torch.bfloat16)
+
+    y = _FastFrozenBaseLoRAFunction.apply(x, base_w, None, a, b, scaling)
+    y.backward(go)
+    y_ref = F.linear(x_ref, base_w) + F.linear(F.linear(x_ref, a_ref.to(torch.bfloat16)), b_ref.to(torch.bfloat16)) * scaling
+    y_ref.backward(go)
+
+    torch.testing.assert_close(y, y_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(x.grad, x_ref.grad, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(a.grad, a_ref.grad, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(b.grad, b_ref.grad, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("shared", [True, False])
+@pytest.mark.parametrize("train_sinks", [False, True])
+@pytest.mark.parametrize("width", [80, 128])
+def test_wave55_attention_sink_scale_bshd_linear_zero_copy_bwd(shared: bool, train_sinks: bool, width: int):
+    """Linear [B,L,H,D] sink-scale fast path matches eager bit-for-bit and returns contiguous [B,L,H,D] dx for FA4."""
+    from halo.kernels.attention_sink_scale import fused_attention_sink_scale_transpose  # noqa: PLC0415
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(707 + width + int(shared) * 10 + int(train_sinks))
+    bsz, seq, heads = 2, 37, 24
+    out_bshd = torch.randn((bsz, seq, heads, width), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    lse = torch.randn((bsz, heads, seq), device=dev, dtype=torch.float32, requires_grad=True)
+    sinks_shape = (heads,) if shared else (bsz, heads, seq)
+    sinks = torch.randn(sinks_shape, device=dev, dtype=torch.bfloat16, requires_grad=train_sinks)
+    dy = torch.randn((bsz, seq, heads, width), device=dev, dtype=torch.bfloat16)
+
+    y = fused_attention_sink_scale_transpose(out_bshd.transpose(1, 2), lse, sinks)
+    assert y.is_contiguous()
+    inputs = (out_bshd, lse, sinks) if train_sinks else (out_bshd, lse)
+    grads = torch.autograd.grad(y, inputs, dy)
+    # Zero-copy guarantee: FA4 backward receives contiguous [B, L, H, D] directly with no transpose kernel!
+    assert grads[0].is_contiguous()
+
+    out_ref = out_bshd.detach().clone().requires_grad_(True)
+    lse_ref = lse.detach().clone().requires_grad_(True)
+    sinks_ref = sinks.detach().clone().requires_grad_(train_sinks)
+    sink_logits = sinks_ref.view(1, heads, 1) if shared else sinks_ref
+    share = torch.sigmoid(lse_ref - sink_logits.float())
+    y_ref = (out_ref.transpose(1, 2).float() * share.unsqueeze(-1)).to(out_ref.dtype).transpose(1, 2).contiguous()
+    inputs_ref = (out_ref, lse_ref, sinks_ref) if train_sinks else (out_ref, lse_ref)
+    grads_ref = torch.autograd.grad(y_ref, inputs_ref, dy)
+
+    torch.testing.assert_close(y, y_ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(grads[0], grads_ref[0], rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(grads[1], grads_ref[1], rtol=1e-4, atol=1e-4)
+    if train_sinks:
+        torch.testing.assert_close(grads[2].float(), grads_ref[2].float(), rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":

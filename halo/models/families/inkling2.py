@@ -41,8 +41,10 @@ from halo.kernels.message_gate import (
     fused_dual_rms_norm_cat,
     fused_rank64_message_gate,
     fused_rank64_message_gate_rms_norm_cast,
+    fused_rank64_qkv_message_gate_rms_norm_cast,
     fused_tanh_message_blend,
     supports_fused_message_gate,
+    supports_fused_rank64_qkv_message_gate,
 )
 from halo.kernels.sm100_frozen_moe import prepare_sm100_frozen_fp8_weights
 from halo.kernels.static_conv import (
@@ -935,6 +937,79 @@ def _apply_message_gate_rms_norm_cast(
     return _apply_weighted_rms_norm_cast(norm, gate(hidden_states, message), out_dtype)
 
 
+def _apply_qkv_message_gate_rms_norm_cast(
+    q_gate: nn.Module,
+    k_gate: nn.Module,
+    v_gate: nn.Module,
+    norm: nn.Module,
+    hidden_states: torch.Tensor,
+    q_message: torch.Tensor,
+    k_message: torch.Tensor,
+    v_message: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse all 3 shared-``hidden_states`` (q/k/v) message gates + shared ``input_layernorm`` in one pass."""
+    gates = (q_gate, k_gate, v_gate)
+    if (
+        env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
+        and not torch.compiler.is_compiling()
+        and not _has_hooks(norm)
+        and hasattr(norm, "weight")
+        and isinstance(norm.weight, torch.Tensor)
+        and supports_fused_rms_norm_cast(hidden_states, norm.weight, out_dtype)
+        and all(not _has_hooks(g) for g in gates)
+    ):
+        norm_eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
+        norm_infos = tuple(_unweighted_rms_norm_eps(g.norm) for g in gates)
+        if (
+            isinstance(norm_eps, (int, float))
+            and all(plain for plain, _ in norm_infos)
+            and norm_infos[0][1] == norm_infos[1][1] == norm_infos[2][1]
+            and all(
+                torch.float64 not in (g.forget_gate_proj.weight.dtype, g.message_gate_proj.weight.dtype)
+                and _is_plain_frozen_linear(g.down_proj)
+                and _is_plain_frozen_linear(g.forget_gate_proj)
+                and _is_plain_frozen_linear(g.message_gate_proj)
+                for g in gates
+            )
+            and supports_fused_rank64_qkv_message_gate(
+                hidden_states,
+                q_message,
+                k_message,
+                v_message,
+                (q_gate.down_proj.weight, k_gate.down_proj.weight, v_gate.down_proj.weight),
+            )
+        ):
+
+            def _pack(g: nn.Module):
+                return (
+                    g.down_proj.weight,
+                    g.down_proj.bias,
+                    g.forget_gate_proj.weight,
+                    g.forget_gate_proj.bias,
+                    g.message_gate_proj.weight,
+                    g.message_gate_proj.bias,
+                )
+
+            return fused_rank64_qkv_message_gate_rms_norm_cast(
+                hidden_states,
+                q_message,
+                k_message,
+                v_message,
+                norm_infos[0][1],
+                _pack(q_gate),
+                _pack(k_gate),
+                _pack(v_gate),
+                norm.weight,
+                float(norm_eps),
+                out_dtype,
+            )
+    q_in = _apply_message_gate_rms_norm_cast(q_gate, norm, hidden_states, q_message, out_dtype)
+    k_in = _apply_message_gate_rms_norm_cast(k_gate, norm, hidden_states, k_message, out_dtype)
+    v_in = _apply_message_gate_rms_norm_cast(v_gate, norm, hidden_states, v_message, out_dtype)
+    return q_in, k_in, v_in
+
+
 def _apply_post_sublayer_conv_add(
     conv: nn.Module,
     hidden_states: torch.Tensor,
@@ -1027,14 +1102,16 @@ def _decoder_layer_forward(upstream):
                     q_in = k_in = v_in = qkv_in
                 else:
                     query_message, key_message, value_message, mlp_message = messages.unbind(-2)
-                    q_in = _apply_message_gate_rms_norm_cast(
-                        self.q_message_gate, self.input_layernorm, hidden_states, query_message, dtype
-                    )
-                    k_in = _apply_message_gate_rms_norm_cast(
-                        self.k_message_gate, self.input_layernorm, hidden_states, key_message, dtype
-                    )
-                    v_in = _apply_message_gate_rms_norm_cast(
-                        self.v_message_gate, self.input_layernorm, hidden_states, value_message, dtype
+                    q_in, k_in, v_in = _apply_qkv_message_gate_rms_norm_cast(
+                        self.q_message_gate,
+                        self.k_message_gate,
+                        self.v_message_gate,
+                        self.input_layernorm,
+                        hidden_states,
+                        query_message,
+                        key_message,
+                        value_message,
+                        dtype,
                     )
                 attn_kwargs = {k: v for k, v in kwargs.items() if k != "messages"}
                 hidden_states, _ = self.self_attn(

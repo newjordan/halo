@@ -146,31 +146,153 @@ def _sum_sink_partials(partials, dsinks, tiles, BLOCK: tl.constexpr):
     tl.store(dsinks + h, tl.sum(acc, 0))
 
 
+@triton.jit(do_not_specialize=["batch", "length", "lb", "lh", "ll", "sb", "sh", "sl"])
+def _scale_bshd_fwd_kernel(
+    out_ptr,
+    lse_ptr,
+    sinks_ptr,
+    y_ptr,
+    batch,
+    length,
+    lb,
+    lh,
+    ll,
+    sb,
+    sh,
+    sl,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    COLS: tl.constexpr,
+):
+    """Linear coalesced ``[B*L, H, D]`` forward when ``out`` is a ``.transpose(1, 2)`` view of contiguous ``[B,L,H,D]``."""
+    tok = tl.program_id(0).to(tl.int64)
+    hs = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = hs < H
+    b = tok // length
+    pos = tok % length
+
+    log_norm = tl.load(lse_ptr + b * lb + hs * lh + pos * ll, mask=h_mask, other=0.0)
+    sink = tl.load(sinks_ptr + b * sb + hs * sh + pos * sl, mask=h_mask, other=0.0).to(tl.float32)
+    share = tl.sigmoid(log_norm - sink)
+
+    cols = tl.arange(0, COLS)
+    mask = h_mask[:, None] & (cols[None, :] < D)
+    offs = (tok * H + hs[:, None]) * D + cols[None, :]
+    x = tl.load(out_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    tl.store(y_ptr + offs, x * share[:, None], mask=mask)
+
+
+@triton.jit(do_not_specialize=["batch", "length", "lb", "lh", "ll", "sb", "sh", "sl"])
+def _scale_bshd_bwd_kernel(
+    out_ptr,
+    lse_ptr,
+    sinks_ptr,
+    dy_ptr,
+    dx_ptr,
+    dlse_ptr,
+    dsinks_ptr,
+    batch,
+    length,
+    lb,
+    lh,
+    ll,
+    sb,
+    sh,
+    sl,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    COLS: tl.constexpr,
+    NEED_SINK: tl.constexpr,
+    SHARED: tl.constexpr,
+):
+    """Linear coalesced ``[B*L, H, D]`` backward: writes contiguous ``[B,L,H,D]`` so FA4 backward avoids transpose copy."""
+    tok = tl.program_id(0).to(tl.int64)
+    hs = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = hs < H
+    b = tok // length
+    pos = tok % length
+
+    log_norm = tl.load(lse_ptr + b * lb + hs * lh + pos * ll, mask=h_mask, other=0.0)
+    sink = tl.load(sinks_ptr + b * sb + hs * sh + pos * sl, mask=h_mask, other=0.0).to(tl.float32)
+    share = tl.sigmoid(log_norm - sink)
+
+    cols = tl.arange(0, COLS)
+    mask = h_mask[:, None] & (cols[None, :] < D)
+    offs = (tok * H + hs[:, None]) * D + cols[None, :]
+    grad = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    tl.store(dx_ptr + offs, grad * share[:, None], mask=mask)
+    x = tl.load(out_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dshare = tl.sum(grad * x, axis=1)
+    delta = dshare * ((1.0 - share) * share)
+
+    lse_offs = (b * H + hs) * length + pos
+    tl.store(dlse_ptr + lse_offs, delta, mask=h_mask)
+    if NEED_SINK:
+        if SHARED:
+            n_toks = batch.to(tl.int64) * length.to(tl.int64)
+            tl.store(dsinks_ptr + hs * n_toks + tok, -delta, mask=h_mask)
+        else:
+            tl.store(dsinks_ptr + lse_offs, -delta, mask=h_mask)
+
+
+def _bshd_linear_params(heads: int, width: int) -> tuple[int, int, int]:
+    cols = triton.next_power_of_2(width)
+    block_h = min(32, triton.next_power_of_2(heads))
+    while block_h > 4 and block_h * cols > 4096:
+        block_h //= 2
+    num_warps = 8 if block_h * cols >= 2048 else 4
+    return block_h, cols, num_warps
+
+
 class _AttentionSinkScaleTranspose(torch.autograd.Function):
     @staticmethod
     def forward(ctx, out, lse, sinks, shared):
         batch, heads, length, width = out.shape
         result = torch.empty((batch, length, heads, width), device=out.device, dtype=out.dtype)
         sink_strides = (0, sinks.stride(0), 0) if shared else sinks.stride()
-        _scale_forward[(triton.cdiv(batch * length, _ROWS), heads)](
-            out,
-            lse,
-            sinks,
-            result,
-            batch,
-            length,
-            *out.stride(),
-            *lse.stride(),
-            *sink_strides,
-            heads,
-            width,
-            _ROWS,
-            triton.next_power_of_2(width),
-            enable_fp_fusion=False,
-        )
+        out_bshd = out.transpose(1, 2)
+        bshd_linear = out_bshd.is_contiguous() and width <= 256
+        if bshd_linear:
+            block_h, cols, num_warps = _bshd_linear_params(heads, width)
+            _scale_bshd_fwd_kernel[(batch * length, triton.cdiv(heads, block_h))](
+                out_bshd,
+                lse,
+                sinks,
+                result,
+                batch,
+                length,
+                *lse.stride(),
+                *sink_strides,
+                heads,
+                width,
+                block_h,
+                cols,
+                num_warps=num_warps,
+                enable_fp_fusion=False,
+            )
+        else:
+            _scale_forward[(triton.cdiv(batch * length, _ROWS), heads)](
+                out,
+                lse,
+                sinks,
+                result,
+                batch,
+                length,
+                *out.stride(),
+                *lse.stride(),
+                *sink_strides,
+                heads,
+                width,
+                _ROWS,
+                triton.next_power_of_2(width),
+                enable_fp_fusion=False,
+            )
         if ctx is not None:
             ctx.save_for_backward(out, lse, sinks)
             ctx.shared = shared
+            ctx.bshd_linear = bshd_linear
         return result
 
     @staticmethod
@@ -178,15 +300,50 @@ class _AttentionSinkScaleTranspose(torch.autograd.Function):
     def backward(ctx, grad):
         out, lse, sinks = ctx.saved_tensors
         batch, heads, length, width = out.shape
-        tiles = triton.cdiv(batch * length, _ROWS)
-        dx = torch.empty_like(out, memory_format=torch.contiguous_format)
         dlse = torch.empty_like(lse, memory_format=torch.contiguous_format)
         dsinks = None
         sink_grad = dlse  # Not accessed when the sink is frozen.
+        sink_strides = (0, sinks.stride(0), 0) if ctx.shared else sinks.stride()
+        if ctx.bshd_linear and grad.is_contiguous():
+            n_toks = batch * length
+            dx_bshd = torch.empty((batch, length, heads, width), device=out.device, dtype=out.dtype)
+            dx = dx_bshd.transpose(1, 2)
+            if ctx.needs_input_grad[2]:
+                dsinks = torch.empty_like(sinks, memory_format=torch.contiguous_format)
+                sink_grad = (
+                    torch.empty((heads, n_toks), device=out.device, dtype=torch.float32) if ctx.shared else dsinks
+                )
+            block_h, cols, num_warps = _bshd_linear_params(heads, width)
+            _scale_bshd_bwd_kernel[(n_toks, triton.cdiv(heads, block_h))](
+                out.transpose(1, 2),
+                lse,
+                sinks,
+                grad,
+                dx_bshd,
+                dlse,
+                sink_grad,
+                batch,
+                length,
+                *lse.stride(),
+                *sink_strides,
+                heads,
+                width,
+                block_h,
+                cols,
+                dsinks is not None,
+                ctx.shared,
+                num_warps=num_warps,
+                enable_fp_fusion=False,
+            )
+            if dsinks is not None and ctx.shared:
+                _sum_sink_partials[(heads,)](sink_grad, dsinks, n_toks, _REDUCE_BLOCK)
+            return dx, dlse, dsinks, None
+
+        tiles = triton.cdiv(batch * length, _ROWS)
+        dx = torch.empty_like(out, memory_format=torch.contiguous_format)
         if ctx.needs_input_grad[2]:
             dsinks = torch.empty_like(sinks, memory_format=torch.contiguous_format)
             sink_grad = torch.empty((heads, tiles), device=out.device, dtype=torch.float32) if ctx.shared else dsinks
-        sink_strides = (0, sinks.stride(0), 0) if ctx.shared else sinks.stride()
         _scale_backward[(tiles, heads)](
             out,
             lse,

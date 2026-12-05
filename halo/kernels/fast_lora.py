@@ -73,18 +73,28 @@ class _FastFrozenBaseLoRAFunction(torch.autograd.Function):
         need_da = ctx.needs_input_grad[3]
         need_db = ctx.needs_input_grad[4]
 
+        use_epilogue_scale = scaling != 1.0 and dout_2d.is_cuda
+
         d_lora_b = None
         if need_db:
-            db = torch.mm(dout_2d.t(), h)
-            if scaling != 1.0:
-                db.mul_(scaling)
+            if use_epilogue_scale:
+                db = torch.empty((dout_2d.shape[1], h.shape[1]), device=dout_2d.device, dtype=dout_2d.dtype)
+                db.addmm_(dout_2d.t(), h, beta=0.0, alpha=scaling)
+            else:
+                db = torch.mm(dout_2d.t(), h)
+                if scaling != 1.0:
+                    db.mul_(scaling)
             d_lora_b = db if db.dtype == ctx.lora_b_dtype else db.to(ctx.lora_b_dtype)
 
         d_h = None
         if need_dx or need_da:
-            d_h = torch.mm(dout_2d, b_t)
-            if scaling != 1.0:
-                d_h.mul_(scaling)
+            if use_epilogue_scale:
+                d_h = torch.empty((dout_2d.shape[0], b_t.shape[1]), device=dout_2d.device, dtype=dout_2d.dtype)
+                d_h.addmm_(dout_2d, b_t, beta=0.0, alpha=scaling)
+            else:
+                d_h = torch.mm(dout_2d, b_t)
+                if scaling != 1.0:
+                    d_h.mul_(scaling)
 
         d_lora_a = None
         if need_da:
