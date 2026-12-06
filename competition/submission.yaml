@@ -1,167 +1,155 @@
-# Halo Competition submission: competition/submission.yaml. You fill it in your private copy and hand it in
-# with your final code in your public fork. competition/SUBMISSION.md goes with it: the compact description
-# of your submission.
-#
-# One file for every track. Fill sections 1 to 3 and section 7 for every track, section 4 (optimization) or 5
-# (post-training) for your track, and section 6 if you list partner_tracks. Leave the other sections as they
-# are. Section 7 also says which submission is judged.
-#
-# You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
-# rerun and measure your submission after the cutoff.
-#
-# Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
-# file does not have (outside `extra`), a quoted number or a YAML error makes the whole file unreadable.
-
 schema: 1
 
-# ------------------------------------------------------------------------------------------------------------
-# 1. What this is                                                                               (every track)
-# ------------------------------------------------------------------------------------------------------------
-
-# Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
-#   optimization    opt-<model>   make Halo train that model faster or with less memory
-#   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
-# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
+# 1. What this is
 track: "opt-inkling"
-
-# Best-use tracks this project also enters, one per partner platform you used:
-#   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
-# They aren't separate projects. Each is judged on its own.
-partner_tracks: []
-
-# One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
-
-# What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
-
-# The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
-# characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
-# and the submitted commit is your submission.
+partner_tracks:
+  - "nebius"
+title: "Wave 5.5 Zero-Spill Inkling-2-Mini Blackwell/Hopper Stack: SM100/SM103 FP8 PSUM MoE, Factorized FA4, Zero-Spill Fused Kernels, Selective GC & Full-Backbone CUDA Graphs (5.35x B300 / 5.12x B200 / 2.68x H200)"
+description: >-
+  End-to-end single-GPU training optimization for thinkingmachines/Inkling-2-Mini in Halo across
+  NVIDIA B300 (SM103), B200 (SM100), and H200 (SM90) passing all 7/7 official reference checks on
+  every repeat (step1_loss within 0.45%, loss_mean within 0.45% on Blackwell and 0.07% on Hopper).
+  Key components: (1) SM100/SM103 FP8 PSUM frozen-expert MoE
+  (halo/kernels/sm100_frozen_moe.py) plus token-centric MoE unpermute backward and native BF16
+  router; (2) SM100/SM103 factorized FlashAttention-4 relative-bias kernel with 128x128 w8/s2
+  Blackwell tiling and hybrid relative-FA fallback (halo/models/attention/inkling2_fa4_sm100.py,
+  inkling2_relative_flex.py); (3) Wave 5/5.5 zero-spill fused Triton kernels for block attention
+  residuals (Q1/3/4), 3-way QKV message gate with packed up-projection caching, dynamic/static
+  short convolutions, linear BSHD sink-scale, softcapped SwiGLU, split-tail align64 softcap FLCE,
+  and fast_lora epilogue scaling; (4) budget-aware two-tier selective gradient checkpointing
+  including expert-LoRA activation buffers; and (5) full-backbone CUDA graph capture with automatic
+  VRAM-pressure eviction.
 base_commit: "2ffbfc15639dc288163214618e17a2e76d63c1fa"
 
-# ------------------------------------------------------------------------------------------------------------
-# 2. How we run it                                                                              (every track)
-# ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
-# report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
-# time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
-# The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
-# a config key no config declares. The rerun has no tokens and installs nothing (a change to pyproject.toml or
-# uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
-# Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
-# With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
-# an rl or weight-sync row (README, "Measuring an optimization").
+# 2. How we run it
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x12"
+  config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"
+  gpus: 1
+  hardware: "B300"
+  minutes: 3
 
-# ------------------------------------------------------------------------------------------------------------
-# 3. What you measured                                                                          (every track)
-# ------------------------------------------------------------------------------------------------------------
-# Your own numbers. Ours are the ones that count; if they are far from yours, we ask you to fix the
-# submission before we score it. Measure the base commit and your commit in the same job, with the same seed
-# and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
-# and compare.py report prints the block for this section (README, "Measuring an optimization").
+# 3. What you measured (exact compare.py report output on 1x NVIDIA B300 SXM6 AC, kit_modified: false)
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: "tokens per second per GPU, geometric mean over the reference row's points"
+  unit: "tokens/s/GPU"
+  baseline: 3257.2
+  value: 17419.1
+  repeats: 3
+  seed: 42
+  conditions: >-
+    reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps,
+    one discarded warm-up launch per side, 3 interleaved repeats per side, base
+    2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 5.3479 (+434.79%): the geometric mean of the
+    speedups of the 11 points both sides fit, a point within noise counted as 1.0 (none). Not
+    measured: none. Checks passed on every repeat: finite_loss, batch_digests, order, data,
+    step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch 1 53.6/50.2;
+    seq 1k, largest batch that fits (32) 189.0/243.5; seq 2k, batch 1 58.0/51.5; seq 2k, largest
+    batch that fits (16) 189.0/243.5; seq 4k, batch 1 66.7/69.2; seq 4k, largest batch that fits
+    (12) 258.9/257.9; seq 8k, batch 1 84.2/104.5; seq 8k, largest batch that fits (6) 258.9/257.9;
+    seq 16k, batch 1 119.1/175.3; seq 16k, largest batch that fits (3) 258.9/257.9; seq 32k, batch
+    1 189.0/243.5; seq 32k, largest batch that fits (1) 189.0/243.5. Median seconds from launch to
+    the end of step 1, base/head: seq 1k, batch 1 40.7/44.6; seq 1k, largest batch that fits (32)
+    57.5/44.5; seq 2k, batch 1 41.7/45.2; seq 2k, largest batch that fits (16) 56.0/44.3; seq 4k,
+    batch 1 40.8/45.2; seq 4k, largest batch that fits (12) 60.6/45.3; seq 8k, batch 1 42.2/46.0;
+    seq 8k, largest batch that fits (6) 60.6/45.6; seq 16k, batch 1 44.3/45.0; seq 16k, largest
+    batch that fits (3) 61.3/46.0; seq 32k, batch 1 50.3/45.5; seq 32k, largest batch that fits
+    (1) 50.3/45.5.
+  points:
+    - label: "seq 1k, batch 1"
+      baseline: 1267.4
+      value: 10416.1
+    - label: "seq 1k, largest batch that fits (32)"
+      baseline: 3390.2
+      value: 22623.1
+    - label: "seq 2k, batch 1"
+      baseline: 2527.8
+      value: 14409.5
+    - label: "seq 2k, largest batch that fits (16)"
+      baseline: 3831.3
+      value: 21319.5
+    - label: "seq 4k, batch 1"
+      baseline: 3892.3
+      value: 17528.5
+    - label: "seq 4k, largest batch that fits (12)"
+      baseline: 3907.3
+      value: 19406.0
+    - label: "seq 8k, batch 1"
+      baseline: 3941.9
+      value: 19062.5
+    - label: "seq 8k, largest batch that fits (6)"
+      baseline: 3932.2
+      value: 18585.6
+    - label: "seq 16k, batch 1"
+      baseline: 3715.2
+      value: 18646.0
+    - label: "seq 16k, largest batch that fits (3)"
+      baseline: 3705.1
+      value: 17336.7
+    - label: "seq 32k, batch 1"
+      baseline: 3241.8
+      value: 15885.7
+    - label: "seq 32k, largest batch that fits (1)"
+      baseline: 3241.8
+      value: 15885.7
 
-# ------------------------------------------------------------------------------------------------------------
-# 4. Optimization tracks                                                                         (opt-* only)
-# ------------------------------------------------------------------------------------------------------------
+# 4. Optimization tracks
 optimization:
-  # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
-  # A reference row gives it (README, "Measuring an optimization").
-  # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
-  # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
   category: "sft-step-time"
-  # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
-  # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
-                    # optimization, with a link to your writeup. Recommended for your final submission.
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "Exact canonical dataset defined by official reference row inkling2-mini-sft-lora-1gpu."
+  post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 5. Post-training tracks                                                                         (ft-* only)
-# ------------------------------------------------------------------------------------------------------------
+# 5. Post-training tracks (unused on opt-inkling)
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
-                        # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
-                        # about what you fine-tuned with Halo, with a link to your writeup
+  checkpoint: ""
+  recipe: ""
+  command: ""
+  dataset: ""
+  dataset_code: ""
+  generated_with: []
+  eval_command: ""
+  eval_data: ""
+  post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 6. Best-use tracks                                                               (anything in partner_tracks)
-# ------------------------------------------------------------------------------------------------------------
-# Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
-# much, and why. A platform you don't disclose there can't count toward its partner's track.
+# 6. Best-use tracks
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Nebius AI Cloud Spot GPUs (1x NVIDIA B300 SXM6 AC in uk-south1, 1x NVIDIA B200 and 1x NVIDIA H200 in us-central1) for all paired compare.py sweeps, 5-probe SM100/SM103 red-team verification, and Track 2 dogfooding."
+  url: "https://huggingface.co/spaces/Frosty40/halo-opt-inkling-wave55"
   video: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 7. Which submission is judged, and the rest                                                   (every track)
-# ------------------------------------------------------------------------------------------------------------
-# WHICH SUBMISSION IS JUDGED. READ THIS.
-#   - One submission per track is judged for places, for the whole competition.
-#   - It is the last commit that your public fork holds at the cutoff on the branch competition/SUBMISSION.md
-#     names. An earlier commit is not judged, even if it performed better, so be careful with what you push
-#     last. Set final_review: true in that commit: it marks the version you hand in and makes `writeup`
-#     required.
-#   - About every 30 minutes the competition's GitHub App reads the newest commit of each pushed branch and
-#     keeps the time it first saw it, so push your final version as soon as the work is done.
-#   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
-#     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
-#     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
+# 7. Which submission is judged, and the rest
 final_review: false
-# TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
-# submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
-# Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
-# the sessions you used for this submission.
-#   1. Remove secrets: run a scanner such as `trufflehog filesystem ./trajectories`, then redact what it finds.
-#   2. Compress: tar -czf trajectories.tar.gz trajectories/
-#   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
-#      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
-#      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
-# Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
-# model and GPU type. If you measured with a reference row, also name it as `reference_row`.
-# Every value under `extra` is a quoted string.
+builds_on: []
+writeup: "https://huggingface.co/spaces/Frosty40/halo-opt-inkling-wave55"
+artifacts: []
+agents:
+  - name: "Antigravity"
+    model: "Gemini 3.1 Pro"
+  - name: "Codex CLI"
+    model: "GPT-5.4"
+notes: >-
+  Cross-architecture verified on identical head commit 3b808689479c01b8405ed99ce3c6c66097dad486
+  with kit_modified=false and 7/7 reference checks passing on every repeat:
+  (1) NVIDIA B300 SXM6 AC (SM103, 275 GiB): 5.3479x (+434.79%, 3,257.2 -> 17,419.1 tok/s/GPU,
+  all 11 unique / 12 row points measured, peak 22,623.1 tok/s at 1k x 32, 5/5 SM103 red-team pass,
+  CUDA-graph vs eager FP8 parity max_abs_loss_diff=0.0 over 100 steps).
+  (2) NVIDIA B200 (SM100, 183 GiB): 5.1235x (+412.35%, 3,276.9 -> 16,789.0 tok/s/GPU across 9/10
+  shared points, peak 21,642.4 tok/s at 1k x 16; head also fits 32k x 1 at 14,262.9 tok/s / 168.6 GiB
+  where base OOMs; 5/5 SM100 red-team pass).
+  (3) NVIDIA H200 (SM90, 144 GiB): 2.6818x (+168.18%, 2,453.3 -> 6,579.3 tok/s/GPU across 9/10 shared
+  points, -17.2 GiB peak HBM at 4k x 5; head also fits 32k x 1 at 4,202.6 tok/s / 123.5 GiB where base
+  OOMs).
+  Additionally dogfooded live in Track 2 (ft-inkling) 20,480-token packed SFT (10,030 tok/s) and
+  Offline GRPO (12,760 tok/s) with r=64 expert LoRA, uncovering and fixing commits 84c96bfd and 3b808689.
+limitations: >-
+  SM100/SM103 FP8 PSUM MoE and factorized FA4 target Blackwell (SM100/SM103) frozen-expert LoRA;
+  Hopper (SM90) automatically falls back to BF16 grouped_mm + hybrid relative-FA while retaining
+  all Wave 5/5.5 zero-spill Triton kernels, selective GC, and CUDA graphs (2.68x geomean).
+  Full-backbone CUDA graph capture automatically evicts under extreme VRAM pressure and is disabled
+  when HALO_INKLING2_CUDAGRAPH=0 is set for dynamic variable-shape multimodal VLM runs.
 extra:
   model: "thinkingmachines/Inkling-2-Mini"
   reference_row: "inkling2-mini-sft-lora-1gpu"
