@@ -49,6 +49,75 @@ def _sigmoid_gate_mul_bwd_kernel(
         tl.store(dg_ptr + idx, dout * a * s * (1.0 - s), mask=mask)
 
 
+@triton.jit(do_not_specialize=["n"])
+def _sigmoid_gate_mul_bwd_recompute_kernel(
+    a_ptr,
+    g_ptr,
+    dout_ptr,
+    da_ptr,
+    dg_ptr,
+    gated_ptr,
+    n,
+    NEED_DA: tl.constexpr,
+    NEED_DG: tl.constexpr,
+    NEED_GATED: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < n
+    a = tl.load(a_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(g_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+    s = tl.sigmoid(g)
+    if NEED_GATED:
+        tl.store(gated_ptr + idx, a * s, mask=mask)
+    if NEED_DA or NEED_DG:
+        dout = tl.load(dout_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+        if NEED_DA:
+            tl.store(da_ptr + idx, dout * s, mask=mask)
+        if NEED_DG:
+            tl.store(dg_ptr + idx, dout * a * s * (1.0 - s), mask=mask)
+
+
+def sigmoid_gate_mul_fwd_raw(a_c: torch.Tensor, g_c: torch.Tensor) -> torch.Tensor:
+    """Raw CUDA forward ``(a * sigmoid(g)).to(a.dtype)`` without autograd tape (for fused gated-output LoRA)."""
+    out = torch.empty_like(a_c)
+    n = a_c.numel()
+    if n > 0:
+        _sigmoid_gate_mul_fwd_kernel[(triton.cdiv(n, _GATE_BLOCK),)](a_c, g_c, out, n, BLOCK=_GATE_BLOCK)
+    return out
+
+
+def sigmoid_gate_mul_bwd_with_recompute_raw(
+    a_c: torch.Tensor,
+    g_c: torch.Tensor,
+    dout_c: torch.Tensor | None,
+    *,
+    need_da: bool,
+    need_dg: bool,
+    need_gated: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Single-pass CUDA backward + transient ``gated`` rematerialization for fused gated-output LoRA."""
+    da = torch.empty_like(a_c) if need_da else None
+    dg = torch.empty_like(g_c) if need_dg else None
+    gated = torch.empty_like(a_c) if need_gated else None
+    n = a_c.numel()
+    if n > 0 and (need_da or need_dg or need_gated):
+        _sigmoid_gate_mul_bwd_recompute_kernel[(triton.cdiv(n, _GATE_BLOCK),)](
+            a_c,
+            g_c,
+            dout_c if (need_da or need_dg) and dout_c is not None else a_c,
+            da if need_da and da is not None else a_c,
+            dg if need_dg and dg is not None else g_c,
+            gated if need_gated and gated is not None else a_c,
+            n,
+            NEED_DA=need_da,
+            NEED_DG=need_dg,
+            NEED_GATED=need_gated,
+            BLOCK=_GATE_BLOCK,
+        )
+    return da, dg, gated
+
+
 def sigmoid_gate_mul_eager(attn_output: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
     return (attn_output.float() * torch.sigmoid(gate_logits.float())).to(attn_output.dtype)
 
@@ -616,6 +685,9 @@ def warm_inkling2_elementwise_kernels(
         g = torch.zeros((1, 8, 64), device=device, dtype=dtype, requires_grad=True)
         out = fused_sigmoid_gate_mul(a, g)
         torch.autograd.grad(out.sum(), (a, g))
+        sigmoid_gate_mul_bwd_with_recompute_raw(
+            a.detach(), g.detach(), out.detach(), need_da=True, need_dg=True, need_gated=True
+        )
 
         for out_dt in dict.fromkeys((torch.float32, dtype)):
             ma = torch.zeros((1, 8, 64), device=device, dtype=dtype, requires_grad=True)

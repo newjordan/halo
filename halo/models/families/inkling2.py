@@ -20,11 +20,11 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.env import env_flag, env_float, env_int
 from halo.kernels.block_residual import fused_block_attention_residual, warm_block_residual_kernels
 from halo.kernels.dynamic_conv import fused_decomposed_dynamic_short_conv
-from halo.kernels.fast_lora import apply_fast_lora_patch, fast_lora_enabled
+from halo.kernels.fast_lora import apply_fast_lora_patch, fast_lora_enabled, try_fused_gated_output_lora
 from halo.kernels.inkling2_cudagraph import (
-    _DEFAULT_MAX_BACKBONE_GRAPH_TOKENS,
     cudagraph_enabled,
     get_inkling2_graph_cache,
+    max_backbone_graph_tokens,
 )
 from halo.kernels.inkling2_elementwise import (
     fused_mixed_add,
@@ -52,7 +52,12 @@ from halo.kernels.static_conv import (
     supports_fused_static_short_conv,
     warm_static_short_conv_kernels,
 )
-from halo.models.attention.inkling2_fa4_sm100 import CompactRelativeBias, fa4_enabled
+from halo.models.attention.inkling2_fa4_sm100 import (
+    CompactRelativeBias,
+    fa4_enabled,
+    triton_rel_fa_fwd_enabled,
+    warm_inkling2_fa4_kernels,
+)
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     SINGLE_DOCUMENT_VERSION_ATTR,
@@ -155,8 +160,9 @@ def _estimate_layer_part_bytes(
     intermediate = int(getattr(config, "intermediate_size", 1152))
 
     # Relative states/logits + Q/K/V/O + residuals/norms/short-convs/LoRA (empirically calibrated on B200).
-    # Fast BF16 LoRA drops fp32 input copies across all 5 attention projections.
-    shell_factor = 28 if fast_lora_enabled() else 36
+    # Fast BF16 LoRA drops fp32 input copies across all 5 attention projections; fused gated-output LoRA also drops
+    # the persistent [B, S, 3072] gated saved-activation buffer (-6,144 B/tok across all 48 layer calls).
+    shell_factor = (25 if env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True) else 28) if fast_lora_enabled() else 36
     attn_bytes = num_tokens * (
         num_heads * rel_dim * 2 + (num_heads + 2 * num_kv_heads) * head_dim * 5 + hidden * shell_factor
     )
@@ -212,7 +218,7 @@ def _plan_selective_gc_schedule(
         fa4_enabled()
         and device.type == "cuda"
         and getattr(config, "_attn_implementation", None) == INKLING2_RELATIVE_FLEX
-        and torch.cuda.get_device_capability(device)[0] >= 10
+        and torch.cuda.get_device_capability(device)[0] >= (9 if triton_rel_fa_fwd_enabled() else 10)
     )
     has_sm100_fp8_frozen = any(
         getattr(getattr(layer, "mlp", None), "_sm100_fp8_w1", None) is not None for layer in layers
@@ -686,9 +692,9 @@ def _loop_text_model_forward(upstream):
             and cudagraph_enabled()
             and selective_state is not None
             and len(selective_state.skip_calls) == total_dynamic_calls
-            and 0 < num_tokens <= _DEFAULT_MAX_BACKBONE_GRAPH_TOKENS
             and isinstance(graph_input, torch.Tensor)
             and graph_input.is_cuda
+            and 0 < num_tokens <= max_backbone_graph_tokens(graph_input.device)
             and torch.cuda.get_device_capability(graph_input.device)[0] >= 9
             and not has_attn_mask
             and not has_pos_ids
@@ -1443,6 +1449,9 @@ def _gated_output_projection_forward(upstream):
         if env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True) and not torch.compiler.is_compiling():
             gate_logits = self.gate_proj(hidden_states)
             if supports_fused_sigmoid_gate_mul(attn_output, gate_logits):
+                fused_out = try_fused_gated_output_lora(self.linear, attn_output, gate_logits)
+                if fused_out is not None:
+                    return fused_out
                 return self.linear(fused_sigmoid_gate_mul(attn_output, gate_logits))
             attn_output = (attn_output.float() * torch.sigmoid(gate_logits.float())).to(attn_output.dtype)
             return self.linear(attn_output)
@@ -1790,6 +1799,39 @@ def _warm_inkling2_routers(model: nn.Module) -> None:
         warm_inkling2_router_kernels(*sig)
 
 
+def _warm_inkling2_fa4(model: nn.Module) -> None:
+    """Pre-probe CuTe FA4 backward and warm Triton relative-FA kernels on default stream before CUDA Graph capture."""
+    if not fa4_enabled() or not torch.cuda.is_available():
+        return
+    signatures = set()
+    for text in model.modules():
+        if not isinstance(text, (inkling2_modeling.Inkling2TextModel, inkling2_loop_modeling.Inkling2LoopTextModel)):
+            continue
+        emb_w = text.embed_tokens.weight
+        dtypes = _forward_dtypes(emb_w.dtype)
+        cfg = text.config
+        device = emb_w.device if emb_w.is_cuda else torch.device("cuda", torch.cuda.current_device())
+        head_pairs = {
+            (
+                int(getattr(cfg, "num_attention_heads", 24)),
+                int(getattr(cfg, "num_key_value_heads", 8)),
+                int(getattr(cfg, "head_dim", 128)),
+            ),
+            (
+                int(getattr(cfg, "swa_num_attention_heads", getattr(cfg, "num_attention_heads", 24))),
+                int(getattr(cfg, "swa_num_key_value_heads", getattr(cfg, "num_key_value_heads", 8))),
+                int(getattr(cfg, "swa_head_dim", getattr(cfg, "head_dim", 128))),
+            ),
+        }
+        for h, hkv, hd in head_pairs:
+            if hd == 128:
+                for dt in dtypes:
+                    if dt in (torch.bfloat16, torch.float16):
+                        signatures.add((device, dt, h, hkv))
+    for sig in sorted(signatures, key=str):
+        warm_inkling2_fa4_kernels(*sig)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     apply_fast_lora_patch(patch_layer_forward)
@@ -1798,6 +1840,7 @@ def apply_inkling2_patches() -> None:
     register_kernel_warmup(_warm_static_short_convs)
     register_kernel_warmup(_warm_inkling2_elementwise)
     register_kernel_warmup(_warm_inkling2_routers)
+    register_kernel_warmup(_warm_inkling2_fa4)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

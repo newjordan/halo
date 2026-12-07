@@ -490,7 +490,8 @@ def build_psum_layout_gpu(
     """Zero-sync GPU PSUM layout: returns ``(psum_ends, src_tok_psum, weights_psum, psum_inv_map, m_cap)``."""
     device = offs.device
     n_sorted = int(sorted_token_idx.shape[0])
-    m_cap = ((n_sorted + num_experts * _PSUM_ALIGN + _PSUM_ALIGN - 1) // _PSUM_ALIGN) * _PSUM_ALIGN
+    max_pad = min(num_experts, n_sorted) * (_PSUM_ALIGN - 1)
+    m_cap = max(_PSUM_ALIGN, ((n_sorted + max_pad + _PSUM_ALIGN - 1) // _PSUM_ALIGN) * _PSUM_ALIGN)
 
     psum_ends = torch.empty((num_experts,), dtype=torch.int32, device=device)
     shifts = torch.empty((num_experts,), dtype=torch.int32, device=device)
@@ -623,8 +624,10 @@ def dequantize_sm100_fp8_weight(data: torch.Tensor, sf: torch.Tensor, dtype: tor
     """Reconstruct ``[E, K, N]`` BF16/FP16 weight from 128x128 block-quantized FP8 ``data`` and fp32 ``sf``."""
     num_experts, k, n = data.shape
     return (
-        data.to(torch.float32).view(num_experts, k // TILE, TILE, n // TILE, TILE) * sf[:, :, None, :, None]
-    ).reshape(num_experts, k, n).to(dtype)
+        (data.to(torch.float32).view(num_experts, k // TILE, TILE, n // TILE, TILE) * sf[:, :, None, :, None])
+        .reshape(num_experts, k, n)
+        .to(dtype)
+    )
 
 
 def restore_sm100_frozen_bf16_weights(mlp: nn.Module) -> bool:
@@ -945,7 +948,7 @@ class _DeepGEMMPSUMFrozenMoE(Function):
             TILE=TILE,
             FLOOR=GRADIENT_AMAX_FLOOR,
             FMAX=E4M3_MAX,
-            num_warps=1,
+            num_warps=4,
         )
 
         # B2: DeepGEMM PSUM down dgrad (NT on pre-packed SFB).

@@ -19,6 +19,24 @@ logger = logging.getLogger(__name__)
 
 # Maximum tokens per micro-batch for full-backbone CUDA Graph capture so private graph pools fit cleanly in HBM.
 _DEFAULT_MAX_BACKBONE_GRAPH_TOKENS = 8192
+_B200_HBM_BYTES_FLOOR = 170 * (1024**3)
+_B300_HBM_BYTES_FLOOR = 240 * (1024**3)
+
+
+def max_backbone_graph_tokens(device: torch.device | int | str | None = None) -> int:
+    """Device-HBM-aware token ceiling for full-backbone CUDA Graph capture (16k on 275 GiB B300, 12k on 183 GiB B200)."""
+    override = env_int("HALO_INKLING2_CUDAGRAPH_MAX_TOKENS", None)
+    if override is not None:
+        return max(0, int(override))
+    if device is not None and torch.cuda.is_available():
+        dev = torch.device(device)
+        if dev.type == "cuda":
+            total_bytes = int(torch.cuda.get_device_properties(dev).total_memory)
+            if total_bytes >= _B300_HBM_BYTES_FLOOR:
+                return 16384
+            if total_bytes >= _B200_HBM_BYTES_FLOOR:
+                return 12288
+    return _DEFAULT_MAX_BACKBONE_GRAPH_TOKENS
 
 
 def cudagraph_enabled() -> bool:
@@ -33,14 +51,15 @@ def _tensor_signature(t: torch.Tensor) -> tuple[tuple[int, ...], torch.dtype, to
 class StaticLayerGraphCache:
     """Per-signature cache of ``torch.cuda.make_graphed_callables`` wrappers with automatic eager fallback."""
 
-    def __init__(
-        self, *, max_entries: int | None = None, warmup_iters: int = 2, max_evictions: int | None = None
-    ):
+    def __init__(self, *, max_entries: int | None = None, warmup_iters: int = 2, max_evictions: int | None = None):
         env_max = env_int("HALO_INKLING2_CUDAGRAPH_MAX_ENTRIES", None)
         self.max_entries = env_max if env_max is not None else (max_entries if max_entries is not None else 1)
         env_evict = env_int("HALO_INKLING2_CUDAGRAPH_MAX_EVICTIONS", None)
-        self.max_evictions = env_evict if env_evict is not None else (max_evictions if max_evictions is not None else 3)
-        self.warmup_iters = max(1, int(warmup_iters))
+        self.max_evictions = (
+            env_evict if env_evict is not None else (max_evictions if max_evictions is not None else 3)
+        )
+        env_warmup = env_int("HALO_INKLING2_CUDAGRAPH_WARMUP_ITERS", None)
+        self.warmup_iters = max(1, int(env_warmup if env_warmup is not None else warmup_iters))
         self._graphs: dict[tuple[Any, ...], Callable[..., Any]] = {}
         self._seen_counts: dict[tuple[Any, ...], int] = {}
         self._failed_keys: set[tuple[Any, ...]] = set()

@@ -1,10 +1,10 @@
 #!/usr/bin/env python
 """Adversarial Red-Team hardening tests for Inkling-2 Wave 4 optimizations:
-  1. StaticLayerGraphCache variable-length bypass eviction & churn guard (prevents private-pool OOMs)
-  2. SM100 frozen MoE BF16 storage release transparent restoration (state_dict / save / eager fallback)
-  3. Coalesced Triton rel-bias FA forward across odd lengths S=1..1025 including WINDOW > EXTENT > 0
-  4. All-ignored-label (labels == -100) split-tail 64-aligned FLCE (zero NaN loss/grads)
-  5. Packed multi-document & left/right padding isolation (0.0 cross-doc / pad leakage)
+1. StaticLayerGraphCache variable-length bypass eviction & churn guard (prevents private-pool OOMs)
+2. SM100 frozen MoE BF16 storage release transparent restoration (state_dict / save / eager fallback)
+3. Coalesced Triton rel-bias FA forward across odd lengths S=1..1025 including WINDOW > EXTENT > 0
+4. All-ignored-label (labels == -100) split-tail 64-aligned FLCE (zero NaN loss/grads)
+5. Packed multi-document & left/right padding isolation (0.0 cross-doc / pad leakage)
 """
 
 from __future__ import annotations
@@ -18,8 +18,14 @@ import torch.nn.functional as F
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForConditionalGeneration
 
 from halo.kernels.block_residual import fused_block_attention_residual
-from halo.kernels.fast_lora import _FastFrozenBaseLoRAFunction
-from halo.kernels.inkling2_cudagraph import StaticLayerGraphCache
+from halo.kernels.fast_lora import (
+    _FastFrozenBaseLoRAFunction,
+    _FusedGatedOutputLoRAFunction,
+    _get_cast_lora_weight,
+    try_fused_gated_output_lora,
+)
+from halo.kernels.inkling2_cudagraph import StaticLayerGraphCache, max_backbone_graph_tokens
+from halo.kernels.inkling2_elementwise import fused_sigmoid_gate_mul
 from halo.kernels.inkling2_router import fused_inkling2_topk_router
 from halo.kernels.lowp.deepgemm_cast_triton import TILE, cast_weight_blocks_to_fp8
 from halo.kernels.message_gate import (
@@ -35,7 +41,13 @@ from halo.kernels.sm100_frozen_moe import (
 )
 from halo.kernels.softcap_flce import supports_align64_softcap_flce
 from halo.model_loading.liger.cross_entropy import fused_head_ce_sum
-from halo.models.attention.inkling2_fa4_sm100 import triton_rel_fa_fwd
+from halo.models.attention.inkling2_fa4_sm100 import (
+    CompactRelativeBias,
+    inkling2_fa4_attention,
+    supports_inkling2_fa4,
+    triton_rel_fa_bwd,
+    triton_rel_fa_fwd,
+)
 from halo.models.attention.inkling2_relative_flex import (
     inkling2_relative_flex_attention,
     register_inkling2_relative_flex,
@@ -92,8 +104,12 @@ def test_sm100_bf16_release_state_dict_and_fallback_restore():
     class _DummyMLP(nn.Module):
         def __init__(self):
             super().__init__()
-            self.gate_up_proj = nn.Parameter(torch.randn((4, 256, 256), device=dev, dtype=torch.bfloat16), requires_grad=False)
-            self.down_proj = nn.Parameter(torch.randn((4, 128, 256), device=dev, dtype=torch.bfloat16), requires_grad=False)
+            self.gate_up_proj = nn.Parameter(
+                torch.randn((4, 256, 256), device=dev, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.down_proj = nn.Parameter(
+                torch.randn((4, 128, 256), device=dev, dtype=torch.bfloat16), requires_grad=False
+            )
 
     mlp = _DummyMLP()
     w1_orig = mlp.gate_up_proj.detach().clone()
@@ -219,10 +235,28 @@ def test_packed_multidoc_and_padding_zero_leakage():
     v2[:, :, :len_a] += 5.0
     for win in (None, 32):
         o1, _ = inkling2_relative_flex_attention(
-            None, q, k, v, None, scaling=64**-0.5, position_bias=pb, sinks=sink, sliding_window=win, position_ids=pos_ids
+            None,
+            q,
+            k,
+            v,
+            None,
+            scaling=64**-0.5,
+            position_bias=pb,
+            sinks=sink,
+            sliding_window=win,
+            position_ids=pos_ids,
         )
         o2, _ = inkling2_relative_flex_attention(
-            None, q2, k2, v2, None, scaling=64**-0.5, position_bias=pb, sinks=sink, sliding_window=win, position_ids=pos_ids
+            None,
+            q2,
+            k2,
+            v2,
+            None,
+            scaling=64**-0.5,
+            position_bias=pb,
+            sinks=sink,
+            sliding_window=win,
+            position_ids=pos_ids,
         )
         assert (o1[:, len_a:] - o2[:, len_a:]).abs().max().item() == 0.0
 
@@ -325,9 +359,7 @@ def test_wave5_block_residual_parity_all_regimes(hidden: int, num_queries: int, 
 @pytest.mark.parametrize("hidden", [128, 2304])
 @pytest.mark.parametrize("num_queries", [1, 3, 4])
 @pytest.mark.parametrize("pair", [(torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16)])
-def test_wave5_block_residual_mixed_dtypes(
-    hidden: int, num_queries: int, pair: tuple[torch.dtype, torch.dtype]
-):
+def test_wave5_block_residual_mixed_dtypes(hidden: int, num_queries: int, pair: tuple[torch.dtype, torch.dtype]):
     """Mixed (block_states, partial) dtypes under autocast (bf16+fp32 and fp32+bf16) must compile & match eager."""
     dev = torch.device("cuda:0")
     b_dt, p_dt = pair
@@ -475,11 +507,11 @@ def test_redteam_full_finetune_aux_loss_kv_cache_and_rl_trainers():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("pair", [(torch.float32, torch.float32), (torch.float32, torch.bfloat16), (torch.bfloat16, torch.bfloat16)])
+@pytest.mark.parametrize(
+    "pair", [(torch.float32, torch.float32), (torch.float32, torch.bfloat16), (torch.bfloat16, torch.bfloat16)]
+)
 @pytest.mark.parametrize("with_bias", [True, False])
-def test_wave55_qkv_shared_hidden_message_gate_parity(
-    pair: tuple[torch.dtype, torch.dtype], with_bias: bool
-):
+def test_wave55_qkv_shared_hidden_message_gate_parity(pair: tuple[torch.dtype, torch.dtype], with_bias: bool):
     """3-way shared-hidden q/k/v message-gate fusion matches FP32 golden & handles unbind(-2) strides and no_grad."""
     dev = torch.device("cuda:0")
     h_dt, m_dt = pair
@@ -492,9 +524,7 @@ def test_wave55_qkv_shared_hidden_message_gate_parity(
     msgs_ref = msgs.detach().clone().requires_grad_(True)
 
     dws = tuple(torch.randn((rank, 2 * width), device=dev, dtype=torch.bfloat16) * 0.02 for _ in range(3))
-    dbs = tuple(
-        torch.randn((rank,), device=dev, dtype=torch.bfloat16) * 0.02 if with_bias else None for _ in range(3)
-    )
+    dbs = tuple(torch.randn((rank,), device=dev, dtype=torch.bfloat16) * 0.02 if with_bias else None for _ in range(3))
     fws = tuple(torch.randn((width, rank), device=dev, dtype=torch.bfloat16) * 0.02 for _ in range(3))
     fbs = tuple(
         torch.randn((width,), device=dev, dtype=torch.bfloat16) * 0.02 if with_bias else None for _ in range(3)
@@ -617,7 +647,10 @@ def test_wave55_fast_lora_cuda_epilogue_scaling(scaling: float):
 
     y = _FastFrozenBaseLoRAFunction.apply(x, base_w, None, a, b, scaling)
     y.backward(go)
-    y_ref = F.linear(x_ref, base_w) + F.linear(F.linear(x_ref, a_ref.to(torch.bfloat16)), b_ref.to(torch.bfloat16)) * scaling
+    y_ref = (
+        F.linear(x_ref, base_w)
+        + F.linear(F.linear(x_ref, a_ref.to(torch.bfloat16)), b_ref.to(torch.bfloat16)) * scaling
+    )
     y_ref.backward(go)
 
     torch.testing.assert_close(y, y_ref, atol=2e-2, rtol=2e-2)
@@ -664,6 +697,179 @@ def test_wave55_attention_sink_scale_bshd_linear_zero_copy_bwd(shared: bool, tra
     torch.testing.assert_close(grads[1], grads_ref[1], rtol=1e-4, atol=1e-4)
     if train_sinks:
         torch.testing.assert_close(grads[2].float(), grads_ref[2].float(), rtol=2e-2, atol=2e-2)
+
+
+def test_wave6_lora_cast_cache_invalidates_on_inplace_step_and_max_graph_tokens(monkeypatch):
+    """_get_cast_lora_weight reuses BF16 adapter casts within a step and invalidates immediately on optimizer step."""
+    w = nn.Parameter(torch.randn((16, 64), dtype=torch.float32))
+    c1 = _get_cast_lora_weight(w, torch.bfloat16)
+    c2 = _get_cast_lora_weight(w, torch.bfloat16)
+    assert c1 is c2
+    with torch.no_grad():
+        w.add_(0.25)
+    c3 = _get_cast_lora_weight(w, torch.bfloat16)
+    assert c3 is not c1
+    torch.testing.assert_close(c3, w.to(torch.bfloat16))
+
+    monkeypatch.setenv("HALO_INKLING2_CUDAGRAPH_MAX_TOKENS", "16384")
+    assert max_backbone_graph_tokens(None) == 16384
+    monkeypatch.delenv("HALO_INKLING2_CUDAGRAPH_MAX_TOKENS", raising=False)
+    assert max_backbone_graph_tokens(torch.device("cpu")) == 8192
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("scaling", [1.0, 2.0])
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_wave6_fused_gated_output_lora_bit_exact_and_peft_module(scaling: float, has_bias: bool):
+    """Fused o_proj.linear(attn_output * sigmoid(gate_logits)) matches two-op fast LoRA bit-for-bit without saving gated."""
+    from peft import LoraConfig, get_peft_model  # noqa: PLC0415
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(808 + int(scaling) * 10 + int(has_bias))
+    attn_out = torch.randn((2, 29, 192), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    gate_log = torch.randn((2, 29, 192), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    base_w = torch.randn((128, 192), device=dev, dtype=torch.bfloat16) * 0.03
+    base_b = torch.randn((128,), device=dev, dtype=torch.bfloat16) * 0.01 if has_bias else None
+    lora_a = torch.randn((16, 192), device=dev, dtype=torch.float32, requires_grad=True)
+    lora_b = torch.randn((128, 16), device=dev, dtype=torch.float32, requires_grad=True)
+    go = torch.randn((2, 29, 128), device=dev, dtype=torch.bfloat16)
+
+    y = _FusedGatedOutputLoRAFunction.apply(attn_out, gate_log, base_w, base_b, lora_a, lora_b, scaling)
+    # Verify persistent [2, 29, 192] gated buffer is NOT saved on autograd node (only a_c, g_c, h[58,16], weights).
+    saved_shapes = [tuple(t.shape) for t in y.grad_fn.saved_tensors if t is not None]
+    assert saved_shapes.count((2, 29, 192)) == 2
+    y.backward(go)
+
+    attn_ref = attn_out.detach().clone().requires_grad_(True)
+    gate_ref = gate_log.detach().clone().requires_grad_(True)
+    a_ref = lora_a.detach().clone().requires_grad_(True)
+    b_ref = lora_b.detach().clone().requires_grad_(True)
+    gated_ref = fused_sigmoid_gate_mul(attn_ref, gate_ref)
+    y_ref = _FastFrozenBaseLoRAFunction.apply(gated_ref, base_w, base_b, a_ref, b_ref, scaling)
+    y_ref.backward(go)
+
+    assert torch.equal(y, y_ref)
+    assert torch.equal(attn_out.grad, attn_ref.grad)
+    assert torch.equal(gate_log.grad, gate_ref.grad)
+    assert torch.equal(lora_a.grad, a_ref.grad)
+    assert torch.equal(lora_b.grad, b_ref.grad)
+
+    # Also test end-to-end PEFT LoraLinear dispatch in both grad and no_grad modes.
+    class _Holder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(192, 128, bias=has_bias, device=dev, dtype=torch.bfloat16)
+
+    peft_holder = get_peft_model(
+        _Holder(),
+        LoraConfig(r=16, lora_alpha=int(16 * scaling), lora_dropout=0.0, target_modules=["proj"]),
+    ).to(dev)
+    mod = peft_holder.base_model.model.proj
+    nn.init.normal_(mod.lora_B["default"].weight, std=0.02)
+    mod.lora_A["default"].to(dtype=torch.float32)
+    mod.lora_B["default"].to(dtype=torch.float32)
+
+    a_m = attn_out.detach().clone().requires_grad_(True)
+    g_m = gate_log.detach().clone().requires_grad_(True)
+    ym = try_fused_gated_output_lora(mod, a_m, g_m)
+    assert ym is not None
+    ym.backward(go)
+    with torch.no_grad():
+        ym_ng = try_fused_gated_output_lora(mod, a_m.detach(), g_m.detach())
+        assert ym_ng is not None and torch.equal(ym_ng, ym.detach())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("seq_len", [1, 19, 64, 131, 259])
+@pytest.mark.parametrize("window_left", [None, 31, 63, 191])
+@pytest.mark.parametrize("with_dlse", [True, False])
+def test_wave6_triton_rel_fa_bwd_exact_parity_all_regimes(seq_len: int, window_left: int | None, with_dlse: bool):
+    """Lock-free SM90/SM100/SM103 Triton relative-bias FA backward matches FP32 autograd across GQA=3 (24/8), windows & dlse."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(909 + seq_len + (0 if window_left is None else window_left) + int(with_dlse) * 1000)
+    b, h, hkv, d, ext = 2, 6, 2, 128, 64  # GQA_GROUP = 3 matching Inkling-2-Mini 24/8!
+    q = torch.randn((b, seq_len, h, d), device=dev, dtype=torch.bfloat16)
+    k = torch.randn((b, seq_len, hkv, d), device=dev, dtype=torch.bfloat16)
+    v = torch.randn((b, seq_len, hkv, d), device=dev, dtype=torch.bfloat16)
+    pb_rev = torch.randn((b, h, seq_len, ext), device=dev, dtype=torch.bfloat16) * 0.25
+    dout = torch.randn((b, seq_len, h, d), device=dev, dtype=torch.bfloat16)
+    dlse = torch.randn((b, h, seq_len), device=dev, dtype=torch.float32) * 0.1 if with_dlse else None
+    scale = d**-0.5
+
+    out, lse = triton_rel_fa_fwd(q, k, v, pb_rev, scale, window_left)
+    dq, dk, dv, dpb_rev = triton_rel_fa_bwd(q, k, v, pb_rev, out, dout, lse, dlse, scale, window_left, need_dpb=True)
+    assert dpb_rev is not None
+    for ten in (dq, dk, dv, dpb_rev):
+        assert torch.isfinite(ten).all()
+
+    qf = q.float().detach().requires_grad_(True)
+    kf = k.float().detach().requires_grad_(True)
+    vf = v.float().detach().requires_grad_(True)
+    pbf = pb_rev.float().detach().requires_grad_(True)
+
+    q_bh = qf.transpose(1, 2)
+    k_bh = kf.transpose(1, 2).repeat_interleave(h // hkv, dim=1)
+    v_bh = vf.transpose(1, 2).repeat_interleave(h // hkv, dim=1)
+    sc = torch.matmul(q_bh, k_bh.transpose(-1, -2)) * scale
+    qi = torch.arange(seq_len, device=dev)[:, None]
+    ki = torch.arange(seq_len, device=dev)[None, :]
+    dist = qi - ki
+    valid = dist >= 0
+    if window_left is not None:
+        valid = valid & (dist <= window_left)
+    in_e = valid & (dist < ext)
+    rev_idx = (ext - 1 - dist).clamp(0, ext - 1)
+    bias = torch.where(in_e[None, None], pbf[:, :, qi, rev_idx], 0.0)
+    sc = torch.where(valid[None, None], sc + bias, float("-inf"))
+    lse_ref = torch.logsumexp(sc, dim=-1)
+    o_ref = torch.matmul(torch.softmax(sc, dim=-1), v_bh).transpose(1, 2)
+
+    loss_ref = (o_ref * dout.float()).sum()
+    if dlse is not None:
+        loss_ref = loss_ref + (lse_ref * dlse).sum()
+    loss_ref.backward()
+
+    torch.testing.assert_close(dq.float(), qf.grad, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(dk.float(), kf.grad, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(dv.float(), vf.grad, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(dpb_rev.float(), pbf.grad, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_wave6_sm103_24x8_gqa_factorized_fa4_end_to_end(monkeypatch):
+    """Real Inkling-2-Mini 24/8 GQA factorized attention succeeds cleanly on SM90/SM100/SM103 AND under forced CuTe fallback."""
+    import halo.models.attention.inkling2_fa4_sm100 as fa4_mod  # noqa: PLC0415
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(1010)
+    q = torch.randn((1, 24, 96, 128), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn((1, 8, 96, 128), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn((1, 8, 96, 128), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    rel = torch.randn((1, 24, 96, 16), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    proj = torch.randn((16, 64), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    sinks = torch.randn((24,), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    cb = CompactRelativeBias(rel, proj)
+    assert supports_inkling2_fa4(q, k, v, cb, single_document=True)
+    y = inkling2_fa4_attention(q, k, v, cb, sinks, scaling=128**-0.5, sliding_window=64)
+    y.sum().backward()
+    for p in (q, k, v, rel, proj, sinks):
+        assert p.grad is not None and torch.isfinite(p.grad).all()
+        p.grad = None
+
+    # Force CuTe _fa4_bwd to raise cudaErrorNoKernelImageForDevice and verify seamless triton_rel_fa_bwd fallback!
+    fa4_mod._load_fa4()
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("Got Cuda Runtime Error: cudaErrorNoKernelImageForDevice")
+
+    monkeypatch.setattr(fa4_mod, "_fa4_bwd", _boom)
+    monkeypatch.setattr(fa4_mod, "_cute_bwd_support_cache", {})
+    assert supports_inkling2_fa4(q, k, v, cb, single_document=True)
+    assert fa4_mod._cute_bwd_support_cache.get((0, 24, 8)) is False
+    y_fb = inkling2_fa4_attention(q, k, v, cb, sinks, scaling=128**-0.5, sliding_window=64)
+    y_fb.sum().backward()
+    for p in (q, k, v, rel, proj, sinks):
+        assert p.grad is not None and torch.isfinite(p.grad).all()
 
 
 if __name__ == "__main__":
