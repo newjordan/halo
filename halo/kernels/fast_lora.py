@@ -109,14 +109,19 @@ class _FastFrozenBaseLoRAFunction(torch.autograd.Function):
 
         d_lora_b = None
         if need_db:
-            if use_epilogue_scale:
+            if dout_2d.shape[0] <= 2048 and ctx.lora_b_dtype == torch.float32:
+                d_lora_b = torch.mm(dout_2d.float().t(), h.float())
+                if scaling != 1.0:
+                    d_lora_b.mul_(scaling)
+            elif use_epilogue_scale:
                 db = torch.empty((dout_2d.shape[1], h.shape[1]), device=dout_2d.device, dtype=dout_2d.dtype)
                 db.addmm_(dout_2d.t(), h, beta=0.0, alpha=scaling)
+                d_lora_b = db if db.dtype == ctx.lora_b_dtype else db.to(ctx.lora_b_dtype)
             else:
                 db = torch.mm(dout_2d.t(), h)
                 if scaling != 1.0:
                     db.mul_(scaling)
-            d_lora_b = db if db.dtype == ctx.lora_b_dtype else db.to(ctx.lora_b_dtype)
+                d_lora_b = db if db.dtype == ctx.lora_b_dtype else db.to(ctx.lora_b_dtype)
 
         d_h = None
         if need_dx or need_da:
@@ -131,8 +136,11 @@ class _FastFrozenBaseLoRAFunction(torch.autograd.Function):
         d_lora_a = None
         if need_da:
             assert d_h is not None
-            da = torch.mm(d_h.t(), x_2d)
-            d_lora_a = da if da.dtype == ctx.lora_a_dtype else da.to(ctx.lora_a_dtype)
+            if dout_2d.shape[0] <= 2048 and ctx.lora_a_dtype == torch.float32:
+                d_lora_a = torch.mm(d_h.float().t(), x_2d.float())
+            else:
+                da = torch.mm(d_h.t(), x_2d)
+                d_lora_a = da if da.dtype == ctx.lora_a_dtype else da.to(ctx.lora_a_dtype)
 
         dx = None
         if need_dx:
@@ -198,14 +206,19 @@ class _FusedGatedOutputLoRAFunction(torch.autograd.Function):
 
         d_lora_b = None
         if need_db:
-            if use_epilogue_scale:
+            if dout_2d.shape[0] <= 2048 and ctx.lora_b_dtype == torch.float32:
+                d_lora_b = torch.mm(dout_2d.float().t(), h.float())
+                if scaling != 1.0:
+                    d_lora_b.mul_(scaling)
+            elif use_epilogue_scale:
                 db = torch.empty((dout_2d.shape[1], h.shape[1]), device=dout_2d.device, dtype=dout_2d.dtype)
                 db.addmm_(dout_2d.t(), h, beta=0.0, alpha=scaling)
+                d_lora_b = db if db.dtype == ctx.lora_b_dtype else db.to(ctx.lora_b_dtype)
             else:
                 db = torch.mm(dout_2d.t(), h)
                 if scaling != 1.0:
                     db.mul_(scaling)
-            d_lora_b = db if db.dtype == ctx.lora_b_dtype else db.to(ctx.lora_b_dtype)
+                d_lora_b = db if db.dtype == ctx.lora_b_dtype else db.to(ctx.lora_b_dtype)
 
         d_h = None
         if need_dgated or need_da:
@@ -237,8 +250,11 @@ class _FusedGatedOutputLoRAFunction(torch.autograd.Function):
         d_lora_a = None
         if need_da:
             assert d_h is not None and gated_re is not None
-            da = torch.mm(d_h.t(), gated_re.reshape(-1, ctx.orig_shape[-1]))
-            d_lora_a = da if da.dtype == ctx.lora_a_dtype else da.to(ctx.lora_a_dtype)
+            if dout_2d.shape[0] <= 2048 and ctx.lora_a_dtype == torch.float32:
+                d_lora_a = torch.mm(d_h.float().t(), gated_re.reshape(-1, ctx.orig_shape[-1]).float())
+            else:
+                da = torch.mm(d_h.t(), gated_re.reshape(-1, ctx.orig_shape[-1]))
+                d_lora_a = da if da.dtype == ctx.lora_a_dtype else da.to(ctx.lora_a_dtype)
         del gated_re
 
         return d_attn, d_gate, None, None, d_lora_a, d_lora_b, None
