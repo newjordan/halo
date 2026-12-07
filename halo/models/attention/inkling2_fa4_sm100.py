@@ -875,15 +875,15 @@ def warm_inkling2_fa4_kernels(device: torch.device, dtype: torch.dtype, num_head
     with torch.inference_mode(False), torch.no_grad():
         q = torch.zeros((1, 8, num_heads, 128), device=device, dtype=dtype)
         k = torch.zeros((1, 8, num_kv_heads, 128), device=device, dtype=dtype)
-        for pb_dt in (dtype, torch.float32):
-            pb_rev = torch.zeros((1, num_heads, 8, 16), device=device, dtype=pb_dt)
-            out, lse = triton_rel_fa_fwd(q, k, k, pb_rev, 128**-0.5, None)
-            cute_ok = _cute_bwd_supported(device, num_heads, num_kv_heads) if major >= 10 else False
-            if not cute_ok:
+        pb_rev = torch.zeros((1, num_heads, 8, 16), device=device, dtype=dtype)
+        out, lse = triton_rel_fa_fwd(q, k, k, pb_rev, 128**-0.5, None)
+        cute_ok = _cute_bwd_supported(device, num_heads, num_kv_heads) if major >= 10 else False
+        if not cute_ok:
+            for dpb_dt in (dtype, torch.float32):
                 triton_rel_fa_bwd(
-                    q, k, k, pb_rev, out, out, lse, None, 128**-0.5, None, need_dpb=True, dpb_dtype=pb_dt
+                    q, k, k, pb_rev, out, out, lse, None, 128**-0.5, None, need_dpb=True, dpb_dtype=dpb_dt
                 )
-                triton_rel_fa_bwd(q, k, k, pb_rev, out, out, lse, lse, 128**-0.5, 7, need_dpb=True, dpb_dtype=pb_dt)
+                triton_rel_fa_bwd(q, k, k, pb_rev, out, out, lse, lse, 128**-0.5, 7, need_dpb=True, dpb_dtype=dpb_dt)
 
 
 def supports_inkling2_fa4(
@@ -1043,12 +1043,8 @@ class _Inkling2FA4FactorizedFunction(Function):
         window_left: int | None,
     ):
         rel_c = rel_bhsd.contiguous()
-        fp32_short_seq = q_bshd.shape[1] <= 2048
         if triton_rel_fa_fwd_enabled() and q_bshd.shape[2] % k_bshd.shape[2] == 0:
-            proj_rev = _get_proj_rev(proj)
-            pb_rev = (
-                (rel_c.float() @ proj_rev.float()).contiguous() if fp32_short_seq else (rel_c @ proj_rev).contiguous()
-            )
+            pb_rev = (rel_c @ _get_proj_rev(proj)).contiguous()
             out_bshd, lse = triton_rel_fa_fwd(q_bshd, k_bshd, v_bshd, pb_rev, scaling, window_left)
             del pb_rev
         else:
@@ -1080,8 +1076,10 @@ class _Inkling2FA4FactorizedFunction(Function):
         need_rel_or_proj = ctx.needs_input_grad[3] or ctx.needs_input_grad[4]
         fp32_short_seq = q_bshd.shape[1] <= 2048
         if _cute_bwd_supported(q_bshd.device, q_bshd.shape[2], k_bshd.shape[2]):
-            pos_bias_c = _tag_contiguous_aux(rel_c.float() @ proj.float() if fp32_short_seq else rel_c @ proj)
-            bwd_mod, grad_dtype = _select_bwd_mod(pos_bias_c.dtype)
+            pos_bias_c = _tag_contiguous_aux(rel_c @ proj)
+            bwd_mod, grad_dtype = (
+                (_fa4_score_mod_bwd_fp32, torch.float32) if fp32_short_seq else _select_bwd_mod(pos_bias_c.dtype)
+            )
             d_pos_bias = _alloc_d_pos_bias(pos_bias_c.shape, grad_dtype, pos_bias_c.device, ctx.window_left)
             dq, dk, dv = _fa4_bwd(
                 q_bshd,
@@ -1126,7 +1124,7 @@ class _Inkling2FA4FactorizedFunction(Function):
             return dq, dk, dv, d_rel, d_proj, None, None
 
         proj_rev = _get_proj_rev(proj)
-        pb_rev = (rel_c.float() @ proj_rev.float()).contiguous() if fp32_short_seq else (rel_c @ proj_rev).contiguous()
+        pb_rev = (rel_c @ proj_rev).contiguous()
         dq, dk, dv, dpb_rev = triton_rel_fa_bwd(
             q_bshd,
             k_bshd,
@@ -1189,18 +1187,12 @@ def inkling2_fa4_attention(
     window_left = None if sliding_window is None else max(0, int(sliding_window) - 1)
     is_factorized = isinstance(position_bias, CompactRelativeBias)
     if not torch.is_grad_enabled():
-        fp32_short_seq = q_bshd.shape[1] <= 2048
         if triton_rel_fa_fwd_enabled() and q_bshd.shape[2] % k_bshd.shape[2] == 0:
-            if is_factorized:
-                rel_c = position_bias.rel_bhsd.contiguous()
-                proj_rev = _get_proj_rev(position_bias.proj)
-                pb_rev = (
-                    (rel_c.float() @ proj_rev.float()).contiguous()
-                    if fp32_short_seq
-                    else (rel_c @ proj_rev).contiguous()
-                )
-            else:
-                pb_rev = position_bias.flip(-1).contiguous()
+            pb_rev = (
+                (position_bias.rel_bhsd.contiguous() @ _get_proj_rev(position_bias.proj)).contiguous()
+                if is_factorized
+                else position_bias.flip(-1).contiguous()
+            )
             out_bshd, lse = triton_rel_fa_fwd(q_bshd, k_bshd, v_bshd, pb_rev, scaling, window_left)
             del pb_rev
         else:
