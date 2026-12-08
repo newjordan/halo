@@ -49,6 +49,7 @@ from halo.kernels.message_gate import (
 from halo.kernels.sm100_frozen_moe import (
     prepare_sm100_frozen_fp8_weights,
     set_sm100_frozen_moe_remat_w2,
+    warm_sm100_frozen_moe_kernels,
 )
 from halo.kernels.static_conv import (
     fused_static_short_conv,
@@ -1900,6 +1901,26 @@ def _warm_inkling2_fa4(model: nn.Module) -> None:
         warm_inkling2_fa4_kernels(*sig)
 
 
+def _warm_sm100_frozen_moe(model: nn.Module) -> None:
+    """Pre-compile SM90/SM100+ frozen-expert MoE Triton kernels before step 1 and CUDA Graph capture."""
+    if not torch.cuda.is_available():
+        return
+    signatures = set()
+    for text in model.modules():
+        if not isinstance(text, (inkling2_modeling.Inkling2TextModel, inkling2_loop_modeling.Inkling2LoopTextModel)):
+            continue
+        emb_w = text.embed_tokens.weight
+        cfg = text.config
+        device = emb_w.device if emb_w.is_cuda else torch.device("cuda", torch.cuda.current_device())
+        hidden = int(getattr(cfg, "hidden_size", 2304))
+        inter = int(getattr(cfg, "moe_intermediate_size", getattr(cfg, "intermediate_size", 1152)))
+        num_experts = int(getattr(cfg, "n_routed_experts", getattr(cfg, "num_local_experts", 128)))
+        top_k = int(getattr(cfg, "num_experts_per_tok", 8))
+        signatures.add((device, hidden, inter, num_experts, top_k))
+    for sig in sorted(signatures, key=str):
+        warm_sm100_frozen_moe_kernels(*sig)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     apply_fast_lora_patch(patch_layer_forward)
@@ -1909,6 +1930,7 @@ def apply_inkling2_patches() -> None:
     register_kernel_warmup(_warm_inkling2_elementwise)
     register_kernel_warmup(_warm_inkling2_routers)
     register_kernel_warmup(_warm_inkling2_fa4)
+    register_kernel_warmup(_warm_sm100_frozen_moe)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

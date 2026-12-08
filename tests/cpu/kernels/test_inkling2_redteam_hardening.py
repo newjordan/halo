@@ -312,10 +312,10 @@ def test_packed_multidoc_and_padding_zero_leakage():
             mask[1, -53:] = 0
         ids_alt = ids.clone()
         ids_alt[~mask.bool()] = vsz - 2
-        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        with torch.no_grad():
             oa = model_flex(input_ids=ids, attention_mask=mask, use_cache=False).logits
             ob = model_flex(input_ids=ids_alt, attention_mask=mask, use_cache=False).logits
-        assert (oa[mask.bool()] - ob[mask.bool()]).abs().max().item() < 1e-2
+        assert (oa[mask.bool()] - ob[mask.bool()]).abs().max().item() < 1e-4
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -884,7 +884,8 @@ def test_wave6_sm103_24x8_gqa_factorized_fa4_end_to_end(monkeypatch):
     monkeypatch.setattr(fa4_mod, "_fa4_bwd", _boom)
     monkeypatch.setattr(fa4_mod, "_cute_bwd_support_cache", {})
     assert supports_inkling2_fa4(q, k, v, cb, single_document=True)
-    assert fa4_mod._cute_bwd_support_cache.get((0, 24, 8)) is False
+    if torch.cuda.get_device_capability(dev)[0] >= 10:
+        assert fa4_mod._cute_bwd_support_cache.get((0, 24, 8)) is False
     y_fb = inkling2_fa4_attention(q, k, v, cb, sinks, scaling=128**-0.5, sliding_window=64)
     y_fb.sum().backward()
     for p in (q, k, v, rel, proj, sinks):

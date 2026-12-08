@@ -26,6 +26,7 @@ from halo.kernels.sm100_frozen_moe import (
     _fused_softcapped_glu_bwd_cast_fp8_psum,
     _fused_softcapped_glu_cast_fp8_psum,
     _gather_cast_fp8_psum_fwd_kernel,
+    _gather_cast_rowwise_fp8_kernel,
     _map_inv_to_psum_kernel,
     _offs_to_slice_sizes,
     _psum_place_kernel,
@@ -33,15 +34,22 @@ from halo.kernels.sm100_frozen_moe import (
     _reduce_topk_psum_kernel,
     _scatter_psum_src_kernel,
     _softcapped_glu_bwd_cast_fp8_psum_kernel,
+    _softcapped_glu_bwd_cast_rowwise_fp8_kernel,
     _softcapped_glu_cast_fp8_psum_kernel,
+    _softcapped_glu_cast_rowwise_fp8_kernel,
     _weighted_gather_cast_fp8_psum_kernel,
     _weighted_unpermute_psum_bwd_dw_direct_kernel,
     _weighted_unpermute_psum_bwd_dw_kernel,
     _weighted_unpermute_psum_fwd,
     _weighted_unpermute_psum_fwd_kernel,
+    build_direct_ragged_routing_gpu,
     build_psum_layout_gpu,
     build_scatter_slot_idx,
+    prepare_sm100_frozen_fp8_weights,
     reduce_topk_rows,
+    restore_sm100_frozen_bf16_weights,
+    set_sm100_frozen_moe_remat_w2,
+    sm100_frozen_moe_forward,
     sm100_frozen_moe_mode,
     supports_sm100_frozen_moe,
 )
@@ -58,6 +66,9 @@ def test_mode_env_parsing(monkeypatch):
 
     monkeypatch.setenv("HALO_SM100_FROZEN_MOE_MODE", "deepgemm_fp8")
     assert sm100_frozen_moe_mode() == "deepgemm_fp8"
+
+    monkeypatch.setenv("HALO_SM100_FROZEN_MOE_MODE", "scaled_fp8")
+    assert sm100_frozen_moe_mode() == "scaled_fp8"
 
     monkeypatch.setenv("HALO_SM100_FROZEN_MOE", "0")
     assert sm100_frozen_moe_mode() == "off"
@@ -456,12 +467,209 @@ def test_psum_triton_kernels_compile_for_sm100():
                 "num_tokens": "i32",
                 "hidden": "i32",
             },
-            constexprs={"TOP_K": 8, "BLOCK_H": _PSUM_UNPERM_H},
+            constexprs={"TOP_K": 8, "BLOCK_H": _PSUM_UNPERM_H, "K_BITS": 0},
         ),
     ]
     for src in specs:
         compiled = triton_compile(src, target=target)
         assert compiled.asm.get("cubin")
+
+
+def test_sm90_rowwise_fp8_triton_kernels_compile_to_cubin():
+    """Offline compile all three SM90 Hopper rowwise FP8 Triton kernels to real SM90 CUBINs."""
+    target = GPUTarget("cuda", 90, 64)
+    specs = [
+        ASTSource(
+            fn=_gather_cast_rowwise_fp8_kernel,
+            signature={
+                "src_ptr": "*bf16",
+                "src_tok_ptr": "*i32",
+                "weights_ptr": "*fp32",
+                "out_fp8_ptr": "*fp8e4nv",
+                "out_scale_ptr": "*fp32",
+                "m_cap": "i32",
+                "cols": "i32",
+            },
+            constexprs={
+                "FLOOR": REFERENCE_AMAX_FLOOR,
+                "FMAX": E4M3_MAX,
+                "BLOCK_C": 4096,
+                "HAS_WEIGHT": True,
+                "SINGLE_PASS": True,
+            },
+        ),
+        ASTSource(
+            fn=_softcapped_glu_cast_rowwise_fp8_kernel,
+            signature={
+                "gate_up_ptr": "*bf16",
+                "src_tok_ptr": "*i32",
+                "out_fp8_ptr": "*fp8e4nv",
+                "out_scale_ptr": "*fp32",
+                "m_cap": "i32",
+                "inter": "i32",
+                "gate_cap": "fp32",
+                "inv_gate_cap": "fp32",
+                "up_cap": "fp32",
+                "inv_up_cap": "fp32",
+            },
+            constexprs={"FLOOR": REFERENCE_AMAX_FLOOR, "FMAX": E4M3_MAX, "BLOCK_I": 2048, "SINGLE_PASS": True},
+        ),
+        ASTSource(
+            fn=_softcapped_glu_bwd_cast_rowwise_fp8_kernel,
+            signature={
+                "gate_up_ptr": "*bf16",
+                "d_glu_ptr": "*bf16",
+                "src_tok_ptr": "*i32",
+                "out_fp8_ptr": "*fp8e4nv",
+                "out_scale_ptr": "*fp32",
+                "m_cap": "i32",
+                "inter": "i32",
+                "gate_cap": "fp32",
+                "inv_gate_cap": "fp32",
+                "up_cap": "fp32",
+                "inv_up_cap": "fp32",
+            },
+            constexprs={"FLOOR": GRADIENT_AMAX_FLOOR, "FMAX": E4M3_MAX, "BLOCK_I": 2048, "SINGLE_PASS": True},
+        ),
+    ]
+    for src in specs:
+        compiled = triton_compile(src, target=target)
+        assert compiled.asm.get("cubin")
+
+
+@pytest.mark.skipif(
+    not (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability(0)[0] >= 9
+        and hasattr(torch, "_scaled_grouped_mm")
+    ),
+    reason="SM90+ CUDA with torch._scaled_grouped_mm required",
+)
+def test_sm90_scaled_fp8_frozen_moe_parity_remat_and_cudagraph():
+    """Verify SM90+ ragged scaled_fp8 frozen MoE (no_grad, full skip, remat_w2, BF16 weight release/restore, and
+    CUDA Graph capture) against BF16 reference on asymmetric Inkling-2-like shapes."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(42)
+    num_tokens, top_k, num_experts, hidden, inter = 41, 8, 16, 256, 128
+    pool = torch.tensor([e for e in range(num_experts) if e not in (2, 11)], device=device)
+    experts = torch.stack([pool[torch.randperm(pool.numel(), device=device)[:top_k]] for _ in range(num_tokens)])
+    tokens_base = torch.randn((num_tokens, hidden), device=device, dtype=torch.bfloat16) * 0.25
+    weights_base = torch.rand((num_tokens, top_k), device=device, dtype=torch.bfloat16)
+    weights_base = (weights_base / weights_base.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
+    w1 = torch.randn((num_experts, hidden, 2 * inter), device=device, dtype=torch.bfloat16) * (hidden**-0.5)
+    w2 = torch.randn((num_experts, inter, hidden), device=device, dtype=torch.bfloat16) * (inter**-0.5)
+    dout = torch.randn((num_tokens, hidden), device=device, dtype=torch.bfloat16) * 0.2
+    glu = GluCombine.softcapped_silu(10.0, 10.0)
+
+    # Eager BF16 reference
+    tok_ref = tokens_base.detach().clone().requires_grad_(True)
+    wt_ref = weights_base.detach().clone().requires_grad_(True)
+    acc = torch.zeros((num_tokens, hidden), device=device, dtype=torch.float32)
+    for t in range(num_tokens):
+        for k in range(top_k):
+            e = int(experts[t, k].item())
+            gu = tok_ref[t : t + 1] @ w1[e]
+            g_out = glu.packed(gu)
+            y = g_out @ w2[e]
+            acc[t] = acc[t] + wt_ref[t, k].float() * y[0].float()
+    ref_out = acc.to(torch.bfloat16)
+    ref_out.backward(dout)
+
+    # 0) Verify direct ALIGN=1 ragged routing produces exact cumulative offs and zero padding rows
+    offs_r, src_tok_r, weights_r, packed_inv_r, m_cap_r = build_direct_ragged_routing_gpu(
+        experts, weights_base, num_experts, round_bf16=True
+    )
+    assert m_cap_r == num_tokens * top_k
+    assert int(offs_r[-1].item()) == num_tokens * top_k
+    assert int((src_tok_r >= 0).sum().item()) == num_tokens * top_k
+    assert weights_r.shape == (m_cap_r,)
+    assert packed_inv_r.shape == (num_tokens, top_k)
+
+    # 1) no_grad forward
+    with torch.no_grad():
+        out_ng = sm100_frozen_moe_forward(
+            tokens_base, experts, weights_base, w1, w2, glu, num_experts, torch.bfloat16, mode="scaled_fp8"
+        )
+    rel_ng = (out_ng.float() - ref_out.float()).norm() / ref_out.float().norm()
+    assert rel_ng.item() < 0.08
+
+    # 2) Full-skip & remat_w2 parity (remat_w2 must match full-skip bit-for-bit!)
+    results = {}
+    for remat in (False, True):
+        tok_q = tokens_base.detach().clone().requires_grad_(True)
+        wt_q = weights_base.detach().clone().requires_grad_(True)
+        prev = set_sm100_frozen_moe_remat_w2(remat)
+        try:
+            out_q = sm100_frozen_moe_forward(
+                tok_q, experts, wt_q, w1, w2, glu, num_experts, torch.bfloat16, mode="scaled_fp8"
+            )
+            out_q.backward(dout)
+        finally:
+            set_sm100_frozen_moe_remat_w2(prev)
+        assert ((out_q.float() - ref_out.float()).norm() / ref_out.float().norm()).item() < 0.08
+        assert ((tok_q.grad.float() - tok_ref.grad.float()).norm() / tok_ref.grad.float().norm()).item() < 0.10
+        assert ((wt_q.grad.float() - wt_ref.grad.float()).norm() / wt_ref.grad.float().norm()).item() < 0.10
+        results[remat] = (out_q.detach(), tok_q.grad.detach(), wt_q.grad.detach())
+
+    assert torch.equal(results[False][0], results[True][0])
+    assert torch.equal(results[False][1], results[True][1])
+    assert torch.equal(results[False][2], results[True][2])
+
+    # 3) prepare_sm100_frozen_fp8_weights + BF16 storage release + restore_sm100_frozen_bf16_weights
+    class _DummyMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = torch.nn.Parameter(w1.clone(), requires_grad=False)
+            self.down_proj = torch.nn.Parameter(w2.clone(), requires_grad=False)
+
+    class _DummyLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = _DummyMLP()
+
+    class _DummyText(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([_DummyLayer()])
+
+    dummy = _DummyText()
+    assert prepare_sm100_frozen_fp8_weights(dummy, world_size=1) == 1
+    mlp = dummy.layers[0].mlp
+    assert mlp.gate_up_proj.untyped_storage().size() == 0
+    assert mlp.down_proj.untyped_storage().size() == 0
+    out_prepped = sm100_frozen_moe_forward(
+        tokens_base,
+        experts,
+        weights_base,
+        mlp.gate_up_proj,
+        mlp.down_proj,
+        glu,
+        num_experts,
+        torch.bfloat16,
+        mode="scaled_fp8",
+        w1_fp8=mlp._sm100_fp8_w1,
+        w2_fp8=mlp._sm100_fp8_w2,
+    )
+    assert torch.equal(out_prepped, results[False][0])
+    assert restore_sm100_frozen_bf16_weights(mlp)
+    assert mlp.gate_up_proj.untyped_storage().size() > 0
+    assert ((mlp.gate_up_proj.float() - w1.float()).norm() / w1.float().norm()).item() < 0.06
+
+    # 4) CUDA Graph capture + replay exact bit-parity
+    g = torch.cuda.CUDAGraph()
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s), torch.no_grad():
+        _ = sm100_frozen_moe_forward(
+            tokens_base, experts, weights_base, w1, w2, glu, num_experts, torch.bfloat16, mode="scaled_fp8"
+        )
+    torch.cuda.current_stream().wait_stream(s)
+    with torch.cuda.graph(g, stream=s), torch.no_grad():
+        g_out = sm100_frozen_moe_forward(
+            tokens_base, experts, weights_base, w1, w2, glu, num_experts, torch.bfloat16, mode="scaled_fp8"
+        )
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(g_out, out_ng)
 
 
 if __name__ == "__main__":

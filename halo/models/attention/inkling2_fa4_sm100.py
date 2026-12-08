@@ -190,7 +190,7 @@ def triton_rel_fa_fwd(
     out_bshd = torch.empty_like(q_bshd)
     lse = torch.empty((batch, num_heads, seq_len), device=q_bshd.device, dtype=torch.float32)
     major, _ = torch.cuda.get_device_capability(q_bshd.device)
-    if major >= 10:
+    if major >= 9:
         bm, bn, nw, ns = 128, 128, 8, 2
     else:
         bm, bn, nw, ns = 64, 64, 4, 2
@@ -590,6 +590,7 @@ def triton_rel_fa_bwd(
     bm_pre = 64
     bm_dkdv, bn_dkdv = 64, 64
     bm_dq, bn_dq = 64, 64
+    nw_bwd = 4 if torch.cuda.get_device_capability(q_bshd.device)[0] == 9 else 8
     window = 0 if window_left is None else int(window_left) + 1
     gqa_group = num_heads // num_kv_heads
 
@@ -658,7 +659,7 @@ def triton_rel_fa_bwd(
         HEAD_DIM=head_dim,
         BLOCK_M=bm_dkdv,
         BLOCK_N=bn_dkdv,
-        num_warps=8,
+        num_warps=nw_bwd,
         num_stages=2,
     )
 
@@ -707,7 +708,7 @@ def triton_rel_fa_bwd(
         HEAD_DIM=head_dim,
         BLOCK_M=bm_dq,
         BLOCK_N=bn_dq,
-        num_warps=8,
+        num_warps=nw_bwd,
         num_stages=2,
     )
     return dq, dk, dv, dpb_rev
@@ -875,15 +876,19 @@ def warm_inkling2_fa4_kernels(device: torch.device, dtype: torch.dtype, num_head
     with torch.inference_mode(False), torch.no_grad():
         q = torch.zeros((1, 8, num_heads, 128), device=device, dtype=dtype)
         k = torch.zeros((1, 8, num_kv_heads, 128), device=device, dtype=dtype)
-        pb_rev = torch.zeros((1, num_heads, 8, 16), device=device, dtype=dtype)
-        out, lse = triton_rel_fa_fwd(q, k, k, pb_rev, 128**-0.5, None)
         cute_ok = _cute_bwd_supported(device, num_heads, num_kv_heads) if major >= 10 else False
-        if not cute_ok:
-            for dpb_dt in (dtype, torch.float32):
-                triton_rel_fa_bwd(
-                    q, k, k, pb_rev, out, out, lse, None, 128**-0.5, None, need_dpb=True, dpb_dtype=dpb_dt
-                )
-                triton_rel_fa_bwd(q, k, k, pb_rev, out, out, lse, lse, 128**-0.5, 7, need_dpb=True, dpb_dtype=dpb_dt)
+        for extent, win_left in ((16, 7), (1024, 1023)):
+            pb_rev = torch.zeros((1, num_heads, 8, extent), device=device, dtype=dtype)
+            out, lse = triton_rel_fa_fwd(q, k, k, pb_rev, 128**-0.5, None)
+            triton_rel_fa_fwd(q, k, k, pb_rev, 128**-0.5, win_left)
+            if not cute_ok:
+                for dpb_dt in (dtype, torch.float32):
+                    triton_rel_fa_bwd(
+                        q, k, k, pb_rev, out, out, lse, None, 128**-0.5, None, need_dpb=True, dpb_dtype=dpb_dt
+                    )
+                    triton_rel_fa_bwd(
+                        q, k, k, pb_rev, out, out, lse, lse, 128**-0.5, win_left, need_dpb=True, dpb_dtype=dpb_dt
+                    )
 
 
 def supports_inkling2_fa4(

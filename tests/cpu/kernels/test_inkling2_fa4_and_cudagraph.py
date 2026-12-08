@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+
 import pytest
 import torch
 import torch.nn as nn
@@ -32,8 +34,8 @@ def test_fa4_env_and_guards(monkeypatch):
     monkeypatch.setenv("HALO_INKLING2_FA4", "1")
     assert fa4_enabled()
 
-    # FA4 CuTe DSL module loads cleanly inside the Blackwell container image.
-    assert _load_fa4()
+    # FA4 CuTe DSL module loads cleanly inside the Blackwell container image (absent by design on Hopper image).
+    assert _load_fa4() == (importlib.util.find_spec("flash_attn.cute") is not None)
 
     # CPU tensors must cleanly fall back to FlexAttention.
     q = torch.randn(1, 24, 16, 128, dtype=torch.bfloat16)
