@@ -161,7 +161,7 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
                     torch.arange(self.top_k * self.top_k, device=device, dtype=torch.long) % self.experts_per_rank
                 ).view(self.top_k, self.top_k)
                 weights = torch.full(
-                    (self.top_k, self.top_k), 1.0 / self.top_k, device=device, dtype=dtype, requires_grad=True
+                    (self.top_k, self.top_k), 1.0 / self.top_k, device=device, dtype=torch.float32, requires_grad=True
                 )
                 out = sm100_frozen_moe_forward(
                     tokens,

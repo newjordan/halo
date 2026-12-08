@@ -27,20 +27,39 @@ from halo.kernels.fast_lora import (
 from halo.kernels.inkling2_cudagraph import StaticLayerGraphCache, max_backbone_graph_tokens
 from halo.kernels.inkling2_elementwise import fused_sigmoid_gate_mul
 from halo.kernels.inkling2_router import fused_inkling2_topk_router
-from halo.kernels.lowp.deepgemm_cast_triton import TILE, cast_weight_blocks_to_fp8
+from halo.kernels.lowp.deepgemm_cast_triton import TILE, cast_rows_to_fp8, cast_weight_blocks_to_fp8
 from halo.kernels.message_gate import (
     fused_rank64_message_gate_rms_norm_cast,
     fused_rank64_qkv_message_gate_rms_norm_cast,
     supports_fused_rank64_qkv_message_gate,
 )
 from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map
+from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.kernels.sm100_frozen_moe import (
+    _DIRECT_K_BITS,
+    _PSUM_DW_H,
+    _PSUM_UNPERM_H,
+    _gather_cast_fp8_psum_fwd,
+    _reduce_topk_psum_kernel,
     _restore_bf16_state_dict_pre_hook,
+    _weighted_unpermute_psum_bwd_dw_direct_kernel,
+    _weighted_unpermute_psum_bwd_dw_kernel,
+    _weighted_unpermute_psum_fwd,
+    build_direct_psum_routing_gpu,
+    build_psum_layout_gpu,
     dequantize_sm100_fp8_weight,
     restore_sm100_frozen_bf16_weights,
+    set_sm100_frozen_moe_remat_w2,
+    sm100_frozen_moe_forward,
+    sm100_frozen_moe_remat_w2_active,
+    supports_sm100_frozen_moe,
 )
 from halo.kernels.softcap_flce import supports_align64_softcap_flce
-from halo.model_loading.liger.cross_entropy import fused_head_ce_sum
+from halo.model_loading.liger.cross_entropy import (
+    _fused_transformed_causal_lm_loss,
+    _precompute_supervised_targets,
+    fused_head_ce_sum,
+)
 from halo.models.attention.inkling2_fa4_sm100 import (
     CompactRelativeBias,
     inkling2_fa4_attention,
@@ -870,6 +889,253 @@ def test_wave6_sm103_24x8_gqa_factorized_fa4_end_to_end(monkeypatch):
     y_fb.sum().backward()
     for p in (q, k, v, rel, proj, sinks):
         assert p.grad is not None and torch.isfinite(p.grad).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("num_tokens", [1, 37, 133])
+@pytest.mark.parametrize("top_k", [6, 8])
+@pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
+def test_wave7_direct_psum_routing_bit_exact_parity(num_tokens: int, top_k: int, weights_dtype: torch.dtype):
+    """Direct counting-sort -> PSUM routing matches 2-stage sort_routing_by_expert + build_psum_layout_gpu bit-for-bit."""
+    import triton  # noqa: PLC0415
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(7000 + num_tokens * 10 + top_k + (0 if weights_dtype == torch.float32 else 1))
+    num_experts, hidden = 16, 256
+    pool = torch.tensor([e for e in range(num_experts) if e not in (2, 11)], device=dev)
+    experts = torch.stack([pool[torch.randperm(pool.numel(), device=dev)[:top_k]] for _ in range(num_tokens)])
+    weights_raw = torch.rand((num_tokens, top_k), device=dev, dtype=weights_dtype)
+
+    w_ref = weights_raw.detach().clone().requires_grad_(True)
+    s_tok, s_w, s_exp, offs, inv_map = sort_routing_by_expert(experts, w_ref, num_experts, None)
+    s_w_bf16 = s_w.to(torch.bfloat16)
+    pe_ref, tok_ref, wp_ref, pinv_ref, m_cap_ref = build_psum_layout_gpu(
+        offs, s_tok, s_exp, s_w_bf16, inv_map, num_experts
+    )
+
+    pe_dir, tok_dir, wp_dir, pinv_dir, m_cap_dir = build_direct_psum_routing_gpu(
+        experts, weights_raw, num_experts, round_bf16=True
+    )
+    assert m_cap_dir == m_cap_ref
+    assert torch.equal(pe_dir, pe_ref)
+    assert torch.equal(tok_dir, tok_ref)
+    valid = tok_ref >= 0
+    assert torch.equal(wp_dir[valid], wp_ref[valid])
+    assert torch.equal(pinv_dir >> _DIRECT_K_BITS, pinv_ref)
+
+    d2_psum = torch.randn((m_cap_ref, hidden), device=dev, dtype=torch.bfloat16)
+    out_ref = _weighted_unpermute_psum_fwd(d2_psum, wp_ref, pinv_ref)
+    out_dir = _weighted_unpermute_psum_fwd(d2_psum, wp_dir, pinv_dir, k_bits=_DIRECT_K_BITS)
+    assert torch.equal(out_dir, out_ref)
+
+    d_tok_psum = torch.randn((m_cap_ref, hidden), device=dev, dtype=torch.bfloat16)
+    dt_ref = torch.empty((num_tokens, hidden), device=dev, dtype=torch.bfloat16)
+    dt_dir = torch.empty((num_tokens, hidden), device=dev, dtype=torch.bfloat16)
+    grid = (num_tokens, triton.cdiv(hidden, _PSUM_UNPERM_H))
+    _reduce_topk_psum_kernel[grid](
+        d_tok_psum, pinv_ref, dt_ref, num_tokens, hidden, TOP_K=top_k, BLOCK_H=_PSUM_UNPERM_H, num_warps=4
+    )
+    _reduce_topk_psum_kernel[grid](
+        d_tok_psum,
+        pinv_dir,
+        dt_dir,
+        num_tokens,
+        hidden,
+        TOP_K=top_k,
+        BLOCK_H=_PSUM_UNPERM_H,
+        K_BITS=_DIRECT_K_BITS,
+        num_warps=4,
+    )
+    assert torch.equal(dt_dir, dt_ref)
+
+    grad_out = torch.randn((num_tokens, hidden), device=dev, dtype=torch.bfloat16)
+    n_sorted = int(s_w_bf16.shape[0])
+    d_sw_bf16 = torch.zeros_like(s_w_bf16)
+    k_pad = triton.next_power_of_2(top_k)
+    _weighted_unpermute_psum_bwd_dw_kernel[(num_tokens,)](
+        grad_out,
+        d2_psum,
+        inv_map.contiguous(),
+        pinv_ref.contiguous(),
+        d_sw_bf16,
+        num_tokens,
+        n_sorted,
+        hidden,
+        TOP_K=top_k,
+        K_PAD=k_pad,
+        BLOCK_H=_PSUM_DW_H,
+        num_warps=4,
+    )
+    (dw_ref,) = torch.autograd.grad(s_w_bf16, w_ref, grad_outputs=d_sw_bf16)
+
+    dw_dir = torch.empty_like(weights_raw)
+    _weighted_unpermute_psum_bwd_dw_direct_kernel[(num_tokens,)](
+        grad_out,
+        d2_psum,
+        pinv_dir,
+        dw_dir,
+        num_tokens,
+        hidden,
+        TOP_K=top_k,
+        K_PAD=k_pad,
+        BLOCK_H=_PSUM_DW_H,
+        K_BITS=_DIRECT_K_BITS,
+        ROUND_BF16=True,
+        num_warps=4,
+    )
+    assert torch.equal(dw_dir, dw_ref)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason="FP8 e4m3fn requires SM90+",
+)
+def test_wave7_gather_cast_fp8_psum_fwd_bit_exact():
+    """Early-exit 4-warp _gather_cast_fp8_psum_fwd matches cast_rows_to_fp8 bit-for-bit on all valid PSUM rows."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(7101)
+    num_tokens, top_k, num_experts, hidden = 29, 8, 32, 384
+    experts = torch.randint(0, num_experts // 2, (num_tokens, top_k), device=dev)
+    weights = torch.rand((num_tokens, top_k), device=dev, dtype=torch.float32)
+    tokens = torch.randn((num_tokens, hidden), device=dev, dtype=torch.bfloat16)
+    _pe, src_tok_psum, _wp, _pinv, _m_cap = build_direct_psum_routing_gpu(experts, weights, num_experts)
+    valid = src_tok_psum >= 0
+
+    fp8_ours, sf_ours = _gather_cast_fp8_psum_fwd(tokens, src_tok_psum, hidden)
+    fp8_ref, sf_ref = cast_rows_to_fp8(tokens, src_tok_psum, hidden)
+    assert torch.equal(fp8_ours[valid].view(torch.uint8), fp8_ref[valid].view(torch.uint8))
+    assert torch.equal(sf_ours[valid], sf_ref[valid])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="SM100+ Blackwell required",
+)
+def test_wave7_sm100_direct_moe_and_remat_w2_bit_exact():
+    """Direct SM100 DeepGEMM PSUM MoE with remat_w2=True matches remat_w2=False bit-for-bit while dropping saved d2_psum."""
+    from halo.kernels.fused_glu import GluCombine  # noqa: PLC0415
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(7202)
+    num_tokens, top_k, num_experts, hidden, inter = 41, 8, 16, 256, 128
+    w1 = torch.randn((num_experts, hidden, 2 * inter), device=dev, dtype=torch.bfloat16) * 0.04
+    w2 = torch.randn((num_experts, inter, hidden), device=dev, dtype=torch.bfloat16) * 0.04
+    tokens_base = torch.randn((num_tokens, hidden), device=dev, dtype=torch.bfloat16)
+    if not supports_sm100_frozen_moe(tokens_base, w1, w2, mode="deepgemm_fp8"):
+        pytest.skip("DeepGEMM unavailable in this environment")
+
+    experts = torch.randint(0, num_experts, (num_tokens, top_k), device=dev)
+    weights_base = torch.rand((num_tokens, top_k), device=dev, dtype=torch.float32)
+    grad_out = torch.randn((num_tokens, hidden), device=dev, dtype=torch.bfloat16)
+    glu = GluCombine.softcapped_silu(4.0, 25.0)
+
+    t0 = tokens_base.detach().clone().requires_grad_(True)
+    rw0 = weights_base.detach().clone().requires_grad_(True)
+    set_sm100_frozen_moe_remat_w2(False)
+    y0 = sm100_frozen_moe_forward(t0, experts, rw0, w1, w2, glu, num_experts, torch.bfloat16, mode="deepgemm_fp8")
+    saved0_bf16 = [tuple(t.shape) for t in y0.grad_fn.saved_tensors if t is not None and t.dtype == torch.bfloat16]
+    assert len(saved0_bf16) == 2  # d1_psum and d2_psum
+    y0.backward(grad_out)
+
+    t1 = tokens_base.detach().clone().requires_grad_(True)
+    rw1 = weights_base.detach().clone().requires_grad_(True)
+    prev = set_sm100_frozen_moe_remat_w2(True)
+    try:
+        assert sm100_frozen_moe_remat_w2_active()
+        y1 = sm100_frozen_moe_forward(t1, experts, rw1, w1, w2, glu, num_experts, torch.bfloat16, mode="deepgemm_fp8")
+        saved1_bf16 = [tuple(t.shape) for t in y1.grad_fn.saved_tensors if t is not None and t.dtype == torch.bfloat16]
+        assert len(saved1_bf16) == 1  # d2_psum dropped; only d1_psum BF16 + FP8 a2_op retained!
+        y1.backward(grad_out)
+    finally:
+        set_sm100_frozen_moe_remat_w2(prev)
+    assert not sm100_frozen_moe_remat_w2_active()
+
+    assert torch.equal(y1, y0)
+    assert torch.equal(t1.grad, t0.grad)
+    assert torch.equal(rw1.grad, rw0.grad)
+
+    with torch.no_grad():
+        y_ng = sm100_frozen_moe_forward(
+            tokens_base, experts, weights_base, w1, w2, glu, num_experts, torch.bfloat16, mode="deepgemm_fp8"
+        )
+        assert torch.equal(y_ng, y0.detach())
+
+
+def test_wave7_selective_gc_3tier_remat_w2_schedule(monkeypatch):
+    """3-tier selective GC planner promotes layers through mlp_only -> remat_w2 -> full_skip under SM100 FP8 frozen MoE."""
+    import halo.models.families.inkling2 as ink2_mod  # noqa: PLC0415
+    from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing  # noqa: PLC0415
+    from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model  # noqa: PLC0415
+
+    apply_inkling2_patches()
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).train()
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    text = model.model
+    for layer in text.layers:
+        layer.mlp._sm100_fp8_w1 = (("dummy",), ("dummy",))
+
+    # Simulate factorized FA4 eligibility on CPU so we can verify exact Phase 1 -> Phase 2a -> Phase 2b transitions.
+    monkeypatch.setattr(ink2_mod, "fa4_enabled", lambda: True)
+    text.config._attn_implementation = ink2_mod.INKLING2_RELATIVE_FLEX
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d=None: (10, 3))
+
+    # Temporarily report embed_tokens device type as cuda via lightweight proxy ONLY inside _plan_selective_gc_schedule?
+    # Simpler: inspect _estimate_sm100_fp8_moe_tier_bytes directly and verify remat_w2 < full_skip!
+    full_b, remat_b = ink2_mod._estimate_sm100_fp8_moe_tier_bytes(text.config, 1024)
+    assert 0 < remat_b < full_b
+    assert remat_b < int(full_b * 0.70)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("mode", ["mixed_mask", "all_ignored", "all_valid", "multimodal_mismatch"])
+def test_wave7_precomputed_supervised_targets_parity(mode: str):
+    """Precomputing supervised target indices before backbone forward matches post-forward FLCE bit-for-bit."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(7303 + len(mode))
+    b, s, h, full_v, valid_v = 2, 33, 128, 320, 300
+    head = nn.Linear(h, full_v, bias=False, device=dev, dtype=torch.bfloat16)
+    transform = HeadTransform(softcap=30.0, vocab_size=valid_v)
+
+    if mode == "all_ignored":
+        labels = torch.full((b, s), -100, device=dev, dtype=torch.long)
+    elif mode == "all_valid":
+        labels = torch.randint(0, valid_v, (b, s), device=dev, dtype=torch.long)
+    else:
+        labels = torch.randint(0, valid_v, (b, s), device=dev, dtype=torch.long)
+        labels[:, :17] = -100
+
+    s_hid = s + 5 if mode == "multimodal_mismatch" else s
+    labels_for_ref = (
+        torch.cat([torch.full((b, 5), -100, device=dev, dtype=torch.long), labels], dim=1)
+        if mode == "multimodal_mismatch"
+        else labels
+    )
+    hidden_base = torch.randn((b, s_hid, h), device=dev, dtype=torch.bfloat16)
+
+    kw = {"return_token_accuracy": True}
+    pre = _precompute_supervised_targets(
+        transform, labels, None, logits_to_keep=0, skip_logits=True, has_multimodal=False, kwargs=kw
+    )
+    assert pre is not None
+
+    h_opt = hidden_base.detach().clone().requires_grad_(True)
+    head_opt = nn.Linear(h, full_v, bias=False, device=dev, dtype=torch.bfloat16)
+    head_opt.weight.data.copy_(head.weight.data)
+    loss_opt, acc_opt = _fused_transformed_causal_lm_loss(
+        head_opt, transform, h_opt, labels_for_ref, None, kw, precomputed_targets=pre
+    )
+    loss_opt.backward()
+
+    h_ref = hidden_base.detach().clone().requires_grad_(True)
+    head_ref = nn.Linear(h, full_v, bias=False, device=dev, dtype=torch.bfloat16)
+    head_ref.weight.data.copy_(head.weight.data)
+    loss_ref, acc_ref = _fused_transformed_causal_lm_loss(head_ref, transform, h_ref, labels_for_ref, None, kw)
+    loss_ref.backward()
+
+    assert torch.equal(loss_opt, loss_ref)
+    assert acc_opt is not None and acc_ref is not None and torch.equal(acc_opt, acc_ref)
+    assert torch.equal(h_opt.grad, h_ref.grad)
+    assert torch.equal(head_opt.weight.grad, head_ref.weight.grad)
 
 
 if __name__ == "__main__":

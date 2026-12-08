@@ -5,6 +5,7 @@ casts and BF16 storage release) and ``triton_bf16`` (bit-exact zero-gather TMA `
 
 from __future__ import annotations
 
+import threading
 import weakref
 
 import torch
@@ -33,7 +34,14 @@ from halo.kernels.lowp.deepgemm_cast_triton import (
 from halo.kernels.lowp.fake_quant_triton import mul_rn
 from halo.kernels.lowp.quantization import E4M3_MAX
 from halo.kernels.moe_permute import MoEWeightedUnpermute
-from halo.kernels.moe_route_sort import sort_routing_by_expert
+from halo.kernels.moe_route_sort import (
+    _BLOCK_SLOTS,
+    _LANE_BITS,
+    _SCAN_TILE,
+    _block_slots,
+    _histogram_kernel,
+    sort_routing_by_expert,
+)
 
 _BLOCK_H = 1024
 _BLOCK_SCATTER = 1024
@@ -41,6 +49,23 @@ _PSUM_ALIGN = 128
 _PSUM_GLU_ROWS = 16
 _PSUM_UNPERM_H = 256
 _PSUM_DW_H = 256
+_DIRECT_K_BITS = 4
+_DIRECT_MAX_MCAP = (1 << 27) - 1
+
+_remat_w2_local = threading.local()
+
+
+def set_sm100_frozen_moe_remat_w2(active: bool) -> bool:
+    """Scope thread-local ``remat_w2`` mode (saves FP8 ``a2_op`` instead of BF16 ``d2_psum``); returns prior state."""
+    prev = bool(getattr(_remat_w2_local, "active", False))
+    _remat_w2_local.active = bool(active)
+    return prev
+
+
+def sm100_frozen_moe_remat_w2_active() -> bool:
+    """Whether the current layer call is scheduled to rematerialize ``d2_psum`` from saved FP8 ``a2_op`` in backward."""
+    return bool(getattr(_remat_w2_local, "active", False))
+
 
 _triton_kernels_available: bool | None = None
 _triton_matmul = None
@@ -360,6 +385,116 @@ def _softcapped_glu_bwd_cast_fp8_psum_kernel(
     tl.store(out_sf_ptr + r * (2 * n_half_blks) + n_half_blks + c_blk, su, mask=in_r)
 
 
+@triton.jit(do_not_specialize=["n_blocks"])
+def _psum_scan_kernel(
+    hist_ptr,
+    psum_ends_ptr,
+    shift_ptr,
+    n_blocks,
+    n_local,
+    E_PAD: tl.constexpr,
+    CHUNK: tl.constexpr,
+    ALIGN: tl.constexpr,
+):
+    """Single-CTA scan fusing expert totals, 128-aligned PSUM segment ends, and direct per-block PSUM shifts."""
+    e = tl.arange(0, E_PAD)
+    mask = e < n_local
+    totals = tl.zeros((E_PAD,), dtype=tl.int32)
+    for b0 in range(0, n_blocks, CHUNK):
+        b = b0 + tl.arange(0, CHUNK)
+        h = tl.load(hist_ptr + b[:, None] * E_PAD + e[None, :], mask=(b < n_blocks)[:, None], other=0)
+        totals += tl.sum(h, axis=0)
+    count = tl.where(mask, totals, 0)
+    aligned_seg = ((count + (ALIGN - 1)) // ALIGN) * ALIGN
+    seg_ends = tl.cumsum(aligned_seg, axis=0)
+    psum_start = seg_ends - aligned_seg
+    tl.store(psum_ends_ptr + e, psum_start + count, mask=mask)
+    running = psum_start
+    for b0 in range(0, n_blocks, CHUNK):
+        b = b0 + tl.arange(0, CHUNK)
+        tile = b[:, None] * E_PAD + e[None, :]
+        in_range = (b < n_blocks)[:, None]
+        h = tl.load(hist_ptr + tile, mask=in_range, other=0)
+        block_start = running[None, :] + tl.cumsum(h, axis=0) - h
+        first_in_block = tl.cumsum(h, axis=1) - h
+        tl.store(shift_ptr + tile, block_start - first_in_block, mask=in_range)
+        running += tl.sum(h, axis=0)
+
+
+@triton.jit(do_not_specialize=["n_rows", "m_cap"])
+def _psum_place_kernel(
+    experts_ptr,
+    weights_ptr,
+    shift_ptr,
+    src_tok_psum_ptr,
+    weights_psum_ptr,
+    psum_packed_inv_ptr,
+    n_rows,
+    n_local,
+    m_cap,
+    TOP_K: tl.constexpr,
+    K_PAD: tl.constexpr,
+    ROWS: tl.constexpr,
+    E_PAD: tl.constexpr,
+    LANE_BITS: tl.constexpr,
+    K_BITS: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
+):
+    """Place tokens & weights directly into 128-aligned PSUM slots and write packed ``(p << K_BITS) | orig_k`` map."""
+    lane, slot, exists, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
+    pid = tl.program_id(0).to(tl.int64)
+    key = tl.where(local, expert, n_local).to(tl.int64)
+    packed = tl.sort((key << LANE_BITS) | lane.to(tl.int64))
+    s_key = packed >> LANE_BITS
+    s_lane = packed - (s_key << LANE_BITS)
+    s_local = s_key < n_local
+    shift = tl.load(shift_ptr + pid * E_PAD + s_key, mask=s_local, other=0).to(tl.int64)
+    sentinel = m_cap.to(tl.int64)
+    s_dest = tl.where(s_local, shift + lane, sentinel)
+    s_row = pid * ROWS + s_lane // K_PAD
+    s_slot = s_row * TOP_K + s_lane % K_PAD
+    w_raw = tl.load(weights_ptr + s_slot, mask=s_local, other=0.0)
+    w = w_raw.to(tl.bfloat16).to(tl.float32) if ROUND_BF16 else w_raw.to(tl.float32)
+    tl.store(src_tok_psum_ptr + s_dest, s_row.to(tl.int32), mask=s_local)
+    tl.store(weights_psum_ptr + s_dest, w, mask=s_local)
+
+    p_at_lane = tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
+    orig_k = (lane % K_PAD).to(tl.int64)
+    packed_lane = (p_at_lane << K_BITS) | orig_k
+    row_packed = tl.sort(tl.reshape(packed_lane, ROWS, K_PAD), dim=1)
+    out_packed = tl.where(row_packed < (sentinel << K_BITS), row_packed, -1).to(tl.int32)
+    tl.store(psum_packed_inv_ptr + tl.reshape(slot, ROWS, K_PAD), out_packed, mask=tl.reshape(exists, ROWS, K_PAD))
+
+
+@triton.jit(do_not_specialize=["m_cap"])
+def _gather_cast_fp8_psum_fwd_kernel(
+    tokens_ptr,
+    src_tok_psum_ptr,
+    out_fp8_ptr,
+    out_sf_ptr,
+    m_cap,
+    hidden,
+    ROWS: tl.constexpr,
+    TILE: tl.constexpr,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+):
+    """Fused ``tokens[src_tok_psum]`` gather + 1x128 UE8M0 FP8 cast in PSUM layout with empty-tile early exit."""
+    r = (tl.program_id(0) * ROWS + tl.arange(0, ROWS)).to(tl.int64)
+    c_blk = tl.program_id(1)
+    c = c_blk * TILE + tl.arange(0, TILE)
+    in_r = r < m_cap
+    tok = tl.load(src_tok_psum_ptr + r, mask=in_r, other=-1).to(tl.int64)
+    valid_r = in_r & (tok >= 0)
+    if tl.sum(valid_r.to(tl.int32), axis=0) == 0:
+        return
+    x = tl.load(tokens_ptr + tok[:, None] * hidden + c[None, :], mask=valid_r[:, None], other=0.0).to(tl.float32)
+    scale, inv = _ue8m0_scale(tl.max(tl.abs(x), axis=1), FLOOR, FMAX)
+    q = mul_rn(x, inv[:, None]).to(tl.float8e4nv)
+    tl.store(out_fp8_ptr + r[:, None] * hidden + c[None, :], q, mask=in_r[:, None])
+    tl.store(out_sf_ptr + r * tl.num_programs(1) + c_blk, scale, mask=in_r)
+
+
 @triton.jit(do_not_specialize=["num_tokens"])
 def _weighted_unpermute_psum_fwd_kernel(
     d2_psum_ptr,
@@ -370,6 +505,7 @@ def _weighted_unpermute_psum_fwd_kernel(
     hidden,
     TOP_K: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    K_BITS: tl.constexpr = 0,
 ):
     t = tl.program_id(0).to(tl.int64)
     h_offs = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
@@ -377,12 +513,62 @@ def _weighted_unpermute_psum_fwd_kernel(
     acc = tl.zeros([BLOCK_H], dtype=tl.float32)
     slot_base = t * TOP_K
     for k in tl.static_range(TOP_K):
-        p = tl.load(psum_inv_ptr + slot_base + k).to(tl.int64)
-        valid_p = p >= 0
+        raw = tl.load(psum_inv_ptr + slot_base + k).to(tl.int64)
+        valid_p = raw >= 0
+        p = (raw >> K_BITS) if K_BITS > 0 else raw
         w = tl.load(weights_psum_ptr + p, mask=valid_p, other=0.0).to(tl.float32)
         x = tl.load(d2_psum_ptr + p * hidden + h_offs, mask=valid_p & in_h, other=0.0).to(tl.float32)
         acc += w * x
     tl.store(out_ptr + t * hidden + h_offs, acc.to(out_ptr.dtype.element_ty), mask=in_h)
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _weighted_unpermute_psum_bwd_dw_direct_kernel(
+    grad_out_ptr,
+    d2_psum_ptr,
+    psum_packed_inv_ptr,
+    d_weights_ptr,
+    num_tokens,
+    hidden,
+    TOP_K: tl.constexpr,
+    K_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    K_BITS: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
+):
+    """Direct ``d_weights[t, orig_k] = dot(grad_out[t], d2_psum[p])`` without intermediate sort/gather buffers."""
+    t = tl.program_id(0).to(tl.int64)
+    k_idx = tl.arange(0, K_PAD)
+    in_k = k_idx < TOP_K
+    slot_base = t * TOP_K
+    raw = tl.load(psum_packed_inv_ptr + slot_base + k_idx, mask=in_k, other=-1).to(tl.int64)
+    valid_k = in_k & (raw >= 0)
+    p_vec = raw >> K_BITS
+    orig_k = raw & ((1 << K_BITS) - 1)
+    p_safe = tl.where(valid_k, p_vec, 0)
+    acc = tl.zeros((K_PAD, BLOCK_H), dtype=tl.float32)
+
+    for start in range(0, hidden, BLOCK_H):
+        h_offs = start + tl.arange(0, BLOCK_H)
+        in_h = h_offs < hidden
+        g = tl.load(grad_out_ptr + t * hidden + h_offs, mask=in_h, other=0.0).to(tl.float32)
+        x = tl.load(
+            d2_psum_ptr + p_safe[:, None] * hidden + h_offs[None, :],
+            mask=valid_k[:, None] & in_h[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc += g[None, :] * x
+    dots = tl.sum(acc, axis=1)
+    dots_out = (
+        dots.to(tl.bfloat16).to(d_weights_ptr.dtype.element_ty)
+        if ROUND_BF16
+        else dots.to(d_weights_ptr.dtype.element_ty)
+    )
+    if tl.sum(valid_k.to(tl.int32), axis=0) < TOP_K:
+        tl.store(
+            d_weights_ptr + slot_base + k_idx, tl.zeros((K_PAD,), dtype=d_weights_ptr.dtype.element_ty), mask=in_k
+        )
+    tl.store(d_weights_ptr + slot_base + orig_k, dots_out, mask=valid_k)
 
 
 @triton.jit(do_not_specialize=["num_tokens", "n_sorted"])
@@ -465,6 +651,7 @@ def _reduce_topk_psum_kernel(
     hidden,
     TOP_K: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    K_BITS: tl.constexpr = 0,
 ):
     """Coalesced fp32 sum across ``TOP_K`` PSUM slots per token -> deterministic zero-atomic ``d_tokens``."""
     t = tl.program_id(0).to(tl.int64)
@@ -473,10 +660,69 @@ def _reduce_topk_psum_kernel(
     acc = tl.zeros([BLOCK_H], dtype=tl.float32)
     slot_base = t * TOP_K
     for k in tl.static_range(TOP_K):
-        p = tl.load(psum_inv_ptr + slot_base + k).to(tl.int64)
-        valid = (p >= 0) & in_h
+        raw = tl.load(psum_inv_ptr + slot_base + k).to(tl.int64)
+        valid = (raw >= 0) & in_h
+        p = (raw >> K_BITS) if K_BITS > 0 else raw
         acc += tl.load(d_tok_psum_ptr + p * hidden + h_offs, mask=valid, other=0.0).to(tl.float32)
     tl.store(d_tokens_ptr + t * hidden + h_offs, acc.to(d_tokens_ptr.dtype.element_ty), mask=in_h)
+
+
+def build_direct_psum_routing_gpu(
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_experts: int,
+    *,
+    round_bf16: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Fused counting-sort + PSUM layout in 3 Triton kernels + 1 ``int32`` fill (no intermediate ``sorted_*``/``inv_map``)."""
+    n_rows, top_k = experts.shape
+    device = experts.device
+    n_sorted = n_rows * top_k
+    max_pad = min(num_experts, n_sorted) * (_PSUM_ALIGN - 1)
+    m_cap = max(_PSUM_ALIGN, ((n_sorted + max_pad + _PSUM_ALIGN - 1) // _PSUM_ALIGN) * _PSUM_ALIGN)
+
+    k_pad = max(1, triton.next_power_of_2(top_k))
+    rows = _BLOCK_SLOTS // k_pad
+    e_pad = triton.next_power_of_2(num_experts)
+    n_blocks = triton.cdiv(n_rows, rows)
+    experts_c = experts.contiguous()
+    weights_c = weights.contiguous()
+
+    hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
+    shift = torch.empty_like(hist)
+    psum_ends = torch.empty((num_experts,), dtype=torch.int32, device=device)
+    src_tok_psum = torch.full((m_cap,), -1, dtype=torch.int32, device=device)
+    weights_psum = torch.empty((m_cap,), dtype=torch.float32, device=device)
+    psum_packed_inv = torch.empty((n_rows, top_k), dtype=torch.int32, device=device)
+
+    block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
+    _histogram_kernel[(n_blocks,)](experts_c, hist, n_rows, num_experts, **block)
+    _psum_scan_kernel[(1,)](
+        hist,
+        psum_ends,
+        shift,
+        n_blocks,
+        num_experts,
+        E_PAD=e_pad,
+        CHUNK=max(1, _SCAN_TILE // e_pad),
+        ALIGN=_PSUM_ALIGN,
+    )
+    _psum_place_kernel[(n_blocks,)](
+        experts_c,
+        weights_c,
+        shift,
+        src_tok_psum,
+        weights_psum,
+        psum_packed_inv,
+        n_rows,
+        num_experts,
+        m_cap,
+        LANE_BITS=_LANE_BITS,
+        K_BITS=_DIRECT_K_BITS,
+        ROUND_BF16=round_bf16,
+        **block,
+    )
+    return psum_ends, src_tok_psum, weights_psum, psum_packed_inv, m_cap
 
 
 def build_psum_layout_gpu(
@@ -725,6 +971,35 @@ def prepare_sm100_frozen_fp8_weights(text_model: nn.Module, *, world_size: int =
     return converted
 
 
+def _gather_cast_fp8_psum_fwd(
+    tokens_bf16: torch.Tensor,
+    src_tok_psum: torch.Tensor,
+    hidden: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused 4-warp ``tokens_bf16[src_tok_psum]`` gather + 1x128 UE8M0 FP8 cast skipping empty PSUM padding tiles."""
+    tokens_c = tokens_bf16.contiguous()
+    m_cap = int(src_tok_psum.numel())
+    if hidden % TILE != 0:
+        return cast_rows_to_fp8(tokens_c, src_tok_psum, hidden)
+    out_fp8 = tokens_c.new_empty((m_cap, hidden), dtype=torch.float8_e4m3fn)
+    out_sf = tokens_c.new_empty((m_cap, hidden // TILE), dtype=torch.float32)
+    grid = (triton.cdiv(m_cap, _PSUM_GLU_ROWS), hidden // TILE)
+    _gather_cast_fp8_psum_fwd_kernel[grid](
+        tokens_c,
+        src_tok_psum,
+        out_fp8,
+        out_sf,
+        m_cap,
+        hidden,
+        ROWS=_PSUM_GLU_ROWS,
+        TILE=TILE,
+        FLOOR=REFERENCE_AMAX_FLOOR,
+        FMAX=E4M3_MAX,
+        num_warps=4,
+    )
+    return out_fp8, out_sf
+
+
 def _fused_softcapped_glu_cast_fp8_psum(
     d1_psum: torch.Tensor,
     src_tok_psum: torch.Tensor,
@@ -752,7 +1027,7 @@ def _fused_softcapped_glu_cast_fp8_psum(
         TILE=TILE,
         FLOOR=REFERENCE_AMAX_FLOOR,
         FMAX=E4M3_MAX,
-        num_warps=2,
+        num_warps=4,
     )
     return out_fp8, out_sf
 
@@ -786,7 +1061,7 @@ def _fused_softcapped_glu_bwd_cast_fp8_psum(
         TILE=TILE,
         FLOOR=GRADIENT_AMAX_FLOOR,
         FMAX=E4M3_MAX,
-        num_warps=2,
+        num_warps=4,
     )
     return out_fp8, out_sf
 
@@ -795,6 +1070,8 @@ def _weighted_unpermute_psum_fwd(
     d2_psum: torch.Tensor,
     weights_psum: torch.Tensor,
     psum_inv_map: torch.Tensor,
+    *,
+    k_bits: int = 0,
 ) -> torch.Tensor:
     num_tokens, top_k = psum_inv_map.shape
     hidden = d2_psum.shape[1]
@@ -811,9 +1088,215 @@ def _weighted_unpermute_psum_fwd(
         hidden,
         TOP_K=top_k,
         BLOCK_H=_PSUM_UNPERM_H,
+        K_BITS=k_bits,
         num_warps=4,
     )
     return out
+
+
+class _DeepGEMMPSUMDirectFrozenMoE(Function):
+    """Single-rank zero-sync PSUM DeepGEMM FP8 frozen-expert MoE with direct PSUM routing and optional ``remat_w2``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        tokens_bf16: torch.Tensor,
+        weights: torch.Tensor,
+        experts: torch.Tensor,
+        w1_fp8: tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+        w2_fp8: tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+        glu_combine: GluCombine,
+        num_local_experts: int,
+        remat_w2: bool,
+    ) -> torch.Tensor:
+        deep_gemm, _ = _deep_gemm()
+        ensure_contiguous_alignment()
+        w1_fwd, w1_bwd = w1_fp8
+        w2_fwd, w2_bwd = w2_fp8
+        hidden = tokens_bf16.shape[1]
+        two_inter = w1_fwd[0].shape[1]
+        num_tokens, top_k = experts.shape
+        n_sorted = num_tokens * top_k
+        expected_m = max(1, n_sorted // max(1, num_local_experts))
+
+        psum_ends, src_tok_psum, weights_psum, psum_packed_inv, m_cap = build_direct_psum_routing_gpu(
+            experts, weights, num_local_experts, round_bf16=True
+        )
+
+        a1_op = _gather_cast_fp8_psum_fwd(tokens_bf16, src_tok_psum, hidden)
+        d1_psum = tokens_bf16.new_empty((m_cap, two_inter), dtype=torch.bfloat16)
+        _launch(
+            deep_gemm.m_grouped_fp8_gemm_nt_contiguous,
+            a1_op,
+            w1_fwd,
+            d1_psum,
+            psum_ends,
+            use_psum_layout=True,
+            ensure_zero_padding=False,
+            expected_m_for_psum_layout=expected_m,
+            what=f"frozen psum fp8 w1 fwd M={m_cap} N={two_inter} K={hidden}",
+        )
+        del a1_op
+
+        a2_op = _fused_softcapped_glu_cast_fp8_psum(d1_psum, src_tok_psum, glu_combine)
+        d2_psum = tokens_bf16.new_empty((m_cap, hidden), dtype=torch.bfloat16)
+        _launch(
+            deep_gemm.m_grouped_fp8_gemm_nt_contiguous,
+            a2_op,
+            w2_fwd,
+            d2_psum,
+            psum_ends,
+            use_psum_layout=True,
+            ensure_zero_padding=False,
+            expected_m_for_psum_layout=expected_m,
+            what=f"frozen psum fp8 w2 fwd M={m_cap} N={hidden} K={two_inter // 2}",
+        )
+
+        out = _weighted_unpermute_psum_fwd(d2_psum, weights_psum, psum_packed_inv, k_bits=_DIRECT_K_BITS)
+
+        need_dw = bool(weights.requires_grad)
+        use_remat_w2 = bool(remat_w2 and need_dw)
+        if not need_dw:
+            del a2_op, d2_psum
+            ctx.save_for_backward(d1_psum, None, None, psum_ends, src_tok_psum, weights_psum, psum_packed_inv)
+        elif use_remat_w2:
+            a2_fp8, a2_sf = a2_op
+            del a2_op, d2_psum
+            ctx.save_for_backward(d1_psum, a2_fp8, a2_sf, psum_ends, src_tok_psum, weights_psum, psum_packed_inv)
+        else:
+            del a2_op
+            ctx.save_for_backward(d1_psum, d2_psum, None, psum_ends, src_tok_psum, weights_psum, psum_packed_inv)
+
+        ctx.remat_w2 = use_remat_w2
+        ctx.w1_bwd = w1_bwd
+        ctx.w2_fwd = w2_fwd if use_remat_w2 else None
+        ctx.w2_bwd = w2_bwd
+        ctx.glu_combine = glu_combine
+        ctx.m_cap = m_cap
+        ctx.expected_m = expected_m
+        ctx.weights_dtype = weights.dtype
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        need_dtok = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+        if not (need_dtok or need_dw):
+            return (None,) * 8
+
+        d1_psum, saved_d2_or_a2, saved_a2_sf, psum_ends, src_tok_psum, weights_psum, psum_packed_inv = (
+            ctx.saved_tensors
+        )
+        grad_c = grad_out.contiguous()
+        num_tokens, top_k = psum_packed_inv.shape
+        hidden = grad_c.shape[1]
+        m_cap = ctx.m_cap
+        deep_gemm, _ = _deep_gemm()
+
+        d_weights = None
+        if need_dw:
+            if ctx.remat_w2:
+                d2_psum = grad_c.new_empty((m_cap, hidden), dtype=torch.bfloat16)
+                _launch(
+                    deep_gemm.m_grouped_fp8_gemm_nt_contiguous,
+                    (saved_d2_or_a2, saved_a2_sf),
+                    ctx.w2_fwd,
+                    d2_psum,
+                    psum_ends,
+                    use_psum_layout=True,
+                    ensure_zero_padding=False,
+                    expected_m_for_psum_layout=ctx.expected_m,
+                    what=f"frozen psum fp8 w2 remat M={m_cap} N={hidden}",
+                )
+            else:
+                d2_psum = saved_d2_or_a2
+
+            d_weights = grad_c.new_empty((num_tokens, top_k), dtype=ctx.weights_dtype)
+            if num_tokens > 0:
+                k_pad = max(1, triton.next_power_of_2(top_k))
+                _weighted_unpermute_psum_bwd_dw_direct_kernel[(num_tokens,)](
+                    grad_c,
+                    d2_psum,
+                    psum_packed_inv,
+                    d_weights,
+                    num_tokens,
+                    hidden,
+                    TOP_K=top_k,
+                    K_PAD=k_pad,
+                    BLOCK_H=_PSUM_DW_H,
+                    K_BITS=_DIRECT_K_BITS,
+                    ROUND_BF16=True,
+                    num_warps=4,
+                )
+            del d2_psum
+
+        if not need_dtok:
+            return None, d_weights, None, None, None, None, None, None
+
+        inter = d1_psum.shape[1] // 2
+        grad_d2_fp8 = grad_c.new_empty((m_cap, hidden), dtype=torch.float8_e4m3fn)
+        grad_d2_sf = grad_c.new_empty((m_cap, hidden // TILE), dtype=torch.float32)
+        _weighted_gather_cast_fp8_psum_kernel[(triton.cdiv(m_cap, _PSUM_GLU_ROWS), hidden // TILE)](
+            grad_c,
+            src_tok_psum,
+            weights_psum,
+            grad_d2_fp8,
+            grad_d2_sf,
+            m_cap,
+            hidden,
+            ROWS=_PSUM_GLU_ROWS,
+            TILE=TILE,
+            FLOOR=GRADIENT_AMAX_FLOOR,
+            FMAX=E4M3_MAX,
+            num_warps=4,
+        )
+
+        d_glu_psum = grad_c.new_empty((m_cap, inter), dtype=torch.bfloat16)
+        _launch(
+            deep_gemm.m_grouped_fp8_gemm_nt_contiguous,
+            (grad_d2_fp8, grad_d2_sf),
+            ctx.w2_bwd,
+            d_glu_psum,
+            psum_ends,
+            use_psum_layout=True,
+            ensure_zero_padding=False,
+            expected_m_for_psum_layout=ctx.expected_m,
+            what=f"frozen psum fp8 w2 dgrad M={m_cap} N={inter} K={hidden}",
+        )
+        del grad_d2_fp8, grad_d2_sf
+
+        d_gate_up_op = _fused_softcapped_glu_bwd_cast_fp8_psum(d1_psum, d_glu_psum, src_tok_psum, ctx.glu_combine)
+        del d_glu_psum
+
+        d_tok_psum = grad_c.new_empty((m_cap, hidden), dtype=torch.bfloat16)
+        _launch(
+            deep_gemm.m_grouped_fp8_gemm_nt_contiguous,
+            d_gate_up_op,
+            ctx.w1_bwd,
+            d_tok_psum,
+            psum_ends,
+            use_psum_layout=True,
+            ensure_zero_padding=False,
+            expected_m_for_psum_layout=ctx.expected_m,
+            what=f"frozen psum fp8 w1 dgrad M={m_cap} N={hidden} K={2 * inter}",
+        )
+        del d_gate_up_op
+
+        d_tokens = grad_c.new_empty((num_tokens, hidden))
+        if num_tokens > 0:
+            _reduce_topk_psum_kernel[(num_tokens, triton.cdiv(hidden, _PSUM_UNPERM_H))](
+                d_tok_psum,
+                psum_packed_inv,
+                d_tokens,
+                num_tokens,
+                hidden,
+                TOP_K=top_k,
+                BLOCK_H=_PSUM_UNPERM_H,
+                K_BITS=_DIRECT_K_BITS,
+                num_warps=4,
+            )
+        return d_tokens, d_weights, None, None, None, None, None, None
 
 
 class _DeepGEMMPSUMFrozenMoE(Function):
@@ -843,7 +1326,7 @@ class _DeepGEMMPSUMFrozenMoE(Function):
         two_inter = w1_fwd[0].shape[1]
 
         # F1: Fused gather + 1x128 FP8 cast directly into PSUM slots (eliminates MoEGatherPermute & sorted_tokens).
-        a1_op = cast_rows_to_fp8(tokens_bf16, src_tok_psum, hidden)
+        a1_op = _gather_cast_fp8_psum_fwd(tokens_bf16, src_tok_psum, hidden)
 
         # F2: DeepGEMM PSUM gate_up projection (NT on pre-packed SFB).
         d1_psum = tokens_bf16.new_empty((m_cap, two_inter), dtype=torch.bfloat16)
@@ -1023,6 +1506,83 @@ def sm100_frozen_moe_forward(
     """Execute frozen-expert Inkling 2 MoE on Blackwell SM100."""
     active = sm100_frozen_moe_mode() if mode is None else mode
     num_tokens, top_k = experts.shape
+    if num_tokens == 0 or top_k == 0:
+        return tokens.new_zeros((num_tokens, tokens.shape[-1]), dtype=output_dtype)
+
+    if (
+        active == "deepgemm_fp8"
+        and recv_counts is None
+        and output_dtype == torch.bfloat16
+        and experts.is_cuda
+        and weights.is_cuda
+        and 1 <= top_k <= 16
+        and 1 <= num_local_experts <= 1024
+        and num_tokens * top_k + num_local_experts * _PSUM_ALIGN <= _DIRECT_MAX_MCAP
+    ):
+        if glu_combine.activation != _SOFTCAPPED_SILU:
+            raise ValueError(
+                f"deepgemm_fp8 PSUM path currently supports softcapped_silu, got activation={glu_combine.activation}"
+            )
+        if w1_fp8 is None:
+            w1_fp8 = _get_cached_fp8_frozen_weight(gate_up_proj)
+        if w2_fp8 is None:
+            w2_fp8 = _get_cached_fp8_frozen_weight(down_proj)
+        tokens_bf16 = tokens.to(output_dtype)
+
+        if not torch.is_grad_enabled():
+            deep_gemm, _ = _deep_gemm()
+            ensure_contiguous_alignment()
+            w1_fwd = w1_fp8[0]
+            w2_fwd = w2_fp8[0]
+            hidden = tokens_bf16.shape[1]
+            two_inter = w1_fwd[0].shape[1]
+            n_sorted = num_tokens * top_k
+            expected_m = max(1, n_sorted // max(1, num_local_experts))
+            psum_ends, src_tok_psum, weights_psum, psum_packed_inv, m_cap = build_direct_psum_routing_gpu(
+                experts, weights, num_local_experts, round_bf16=True
+            )
+            a1_op = _gather_cast_fp8_psum_fwd(tokens_bf16, src_tok_psum, hidden)
+            d1_psum = tokens_bf16.new_empty((m_cap, two_inter), dtype=torch.bfloat16)
+            _launch(
+                deep_gemm.m_grouped_fp8_gemm_nt_contiguous,
+                a1_op,
+                w1_fwd,
+                d1_psum,
+                psum_ends,
+                use_psum_layout=True,
+                ensure_zero_padding=False,
+                expected_m_for_psum_layout=expected_m,
+                what="frozen psum fp8 direct gate_up",
+            )
+            del a1_op
+            a2_op = _fused_softcapped_glu_cast_fp8_psum(d1_psum, src_tok_psum, glu_combine)
+            del d1_psum
+            d2_psum = tokens_bf16.new_empty((m_cap, hidden), dtype=torch.bfloat16)
+            _launch(
+                deep_gemm.m_grouped_fp8_gemm_nt_contiguous,
+                a2_op,
+                w2_fwd,
+                d2_psum,
+                psum_ends,
+                use_psum_layout=True,
+                ensure_zero_padding=False,
+                expected_m_for_psum_layout=expected_m,
+                what="frozen psum fp8 direct down",
+            )
+            del a2_op
+            return _weighted_unpermute_psum_fwd(d2_psum, weights_psum, psum_packed_inv, k_bits=_DIRECT_K_BITS)
+
+        return _DeepGEMMPSUMDirectFrozenMoE.apply(
+            tokens_bf16,
+            weights,
+            experts,
+            w1_fp8,
+            w2_fp8,
+            glu_combine,
+            num_local_experts,
+            sm100_frozen_moe_remat_w2_active(),
+        )
+
     sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
         experts, weights, num_local_experts, recv_counts
     )
@@ -1092,7 +1652,7 @@ def sm100_frozen_moe_forward(
             w2_fwd = w2_fp8[0]
             hidden = tokens_bf16.shape[1]
             two_inter = w1_fwd[0].shape[1]
-            a1_op = cast_rows_to_fp8(tokens_bf16, src_tok_psum, hidden)
+            a1_op = _gather_cast_fp8_psum_fwd(tokens_bf16, src_tok_psum, hidden)
             d1_psum = tokens_bf16.new_empty((m_cap, two_inter), dtype=torch.bfloat16)
             _launch(
                 deep_gemm.m_grouped_fp8_gemm_nt_contiguous,

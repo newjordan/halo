@@ -205,6 +205,37 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def _precompute_supervised_targets(
+    transform: HeadTransform,
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    *,
+    logits_to_keep: int | torch.Tensor,
+    skip_logits: bool,
+    has_multimodal: bool,
+    kwargs: dict,
+) -> tuple[torch.Size, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+    """Compute ``(target_shape, flat_targets, valid, valid_count, valid_idx)`` before queueing the backbone forward so
+    ``torch.nonzero(valid)`` never synchronizes the CUDA stream between forward and backward."""
+    if not skip_logits or has_multimodal or torch.compiler.is_compiling():
+        return None
+    if transform.softcap is None and transform.vocab_size is None:
+        return None
+    if not (isinstance(logits_to_keep, int) and logits_to_keep == 0):
+        return None
+    if kwargs.get("use_token_scaling") or kwargs.get("ignore_index", LABEL_IGNORE_INDEX) != LABEL_IGNORE_INDEX:
+        return None
+    src = shift_labels if shift_labels is not None else labels
+    if not isinstance(src, torch.Tensor) or not src.is_cuda:
+        return None
+    shifted_targets = (labels[..., 1:] if shift_labels is None else shift_labels).contiguous()
+    flat_targets = shifted_targets.reshape(-1).to(device=shifted_targets.device, dtype=torch.long)
+    valid = flat_targets != LABEL_IGNORE_INDEX
+    valid_count = valid.sum()
+    valid_idx = torch.nonzero(valid, as_tuple=True)[0] if flat_targets.numel() > 0 else None
+    return shifted_targets.shape, flat_targets, valid, valid_count, valid_idx
+
+
 def _fused_transformed_causal_lm_loss(
     head: nn.Linear,
     transform: HeadTransform,
@@ -212,6 +243,9 @@ def _fused_transformed_causal_lm_loss(
     labels: torch.Tensor | None,
     shift_labels: torch.Tensor | None,
     kwargs: dict,
+    *,
+    precomputed_targets: tuple[torch.Size, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]
+    | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Causal LM loss and optional token accuracy via :func:`fused_head_ce_sum`, for heads with a softcap or
     vocabulary cut."""
@@ -227,17 +261,20 @@ def _fused_transformed_causal_lm_loss(
             f"ignore_index={LABEL_IGNORE_INDEX} only, got {ignore_index}. Set fused_linear_cross_entropy: false "
             f"in liger_kernel_config."
         )
-    if shift_labels is None:
-        shifted_hidden = hidden_states[..., :-1, :].contiguous()
-        shifted_targets = labels[..., 1:].contiguous()
-    else:
-        shifted_hidden = hidden_states.contiguous()
-        shifted_targets = shift_labels.contiguous()
+    shifted_hidden = (hidden_states[..., :-1, :] if shift_labels is None else hidden_states).contiguous()
     flat_hidden = shifted_hidden.reshape(-1, shifted_hidden.shape[-1])
-    flat_targets = shifted_targets.reshape(-1).to(device=shifted_hidden.device, dtype=torch.long)
-
-    valid = flat_targets != LABEL_IGNORE_INDEX
-    valid_count = valid.sum()
+    if (
+        precomputed_targets is not None
+        and shifted_hidden.shape[:-1] == precomputed_targets[0]
+        and precomputed_targets[1].device == shifted_hidden.device
+    ):
+        _, flat_targets, valid, valid_count, pre_valid_idx = precomputed_targets
+    else:
+        shifted_targets = (labels[..., 1:] if shift_labels is None else shift_labels).contiguous()
+        flat_targets = shifted_targets.reshape(-1).to(device=shifted_hidden.device, dtype=torch.long)
+        valid = flat_targets != LABEL_IGNORE_INDEX
+        valid_count = valid.sum()
+        pre_valid_idx = None
 
     want_accuracy = bool(kwargs.get("return_token_accuracy", False))
     # Compact to supervised rows on CUDA so masked prompt tokens skip the vocab GEMM and CE kernel entirely.
@@ -247,7 +284,7 @@ def _fused_transformed_causal_lm_loss(
         score_targets = flat_targets
         score_valid = valid
     elif flat_hidden.is_cuda and not torch.compiler.is_compiling():
-        valid_idx = torch.nonzero(valid, as_tuple=True)[0]
+        valid_idx = pre_valid_idx if pre_valid_idx is not None else torch.nonzero(valid, as_tuple=True)[0]
         if valid_idx.numel() == 0:
             loss_sum = head(flat_hidden[:0]).sum().float() * 0.0
             predicted = flat_targets.new_empty((0,))
@@ -297,12 +334,28 @@ def _fused_transformed_causal_lm_loss(
 
 
 def _fused_causal_lm_loss(
-    model: nn.Module, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module,
+    transform: HeadTransform,
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    *,
+    precomputed_targets: tuple[torch.Size, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]
+    | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, applying ``transform``."""
     head = _require_fused_head(model, model.lm_head, transform)
     if transform.softcap is not None or transform.vocab_size is not None:
-        return _fused_transformed_causal_lm_loss(head, transform, hidden_states, labels, shift_labels, kwargs)
+        return _fused_transformed_causal_lm_loss(
+            head,
+            transform,
+            hidden_states,
+            labels,
+            shift_labels,
+            kwargs,
+            precomputed_targets=precomputed_targets,
+        )
     if head.bias is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy computes logits from lm_head.weight alone, but "
@@ -362,6 +415,21 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
+        has_multimodal = (
+            kwargs.get("pixel_values") is not None
+            or kwargs.get("pixel_values_videos") is not None
+            or kwargs.get("input_features") is not None
+        )
+        precomputed_targets = _precompute_supervised_targets(
+            transform,
+            labels,
+            shift_labels,
+            logits_to_keep=logits_to_keep,
+            skip_logits=skip_logits,
+            has_multimodal=has_multimodal,
+            kwargs=kwargs,
+        )
+
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
             input_ids=input_ids,
@@ -378,7 +446,13 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self,
+                transform,
+                kept_hidden_states,
+                labels,
+                shift_labels,
+                kwargs,
+                precomputed_targets=precomputed_targets,
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)
