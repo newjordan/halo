@@ -120,6 +120,8 @@ builds_on: []
 writeup: "https://huggingface.co/spaces/Frosty40/halo-opt-inkling-wave55"
 artifacts:
   - "competition/artifacts/h200_result.json"
+  - "competition/artifacts/b300_wave55_3b808689_result.json"
+  - "competition/artifacts/b200_wave55_3b808689_result.json"
 agents:
   - name: "Antigravity"
     model: "Gemini 4 Carbon"
