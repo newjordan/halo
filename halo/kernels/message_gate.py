@@ -1004,7 +1004,11 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
             else:
                 inv_h = inv_m = uh = um = gh_up
             down_b_c = None if down_bias is None else down_bias.to(torch.bfloat16).contiguous()
-            fwd_bm = 32 if (hidden.dtype == torch.bfloat16 and message.dtype == torch.bfloat16) else 64
+            if rows <= 2048:
+                fwd_bm, fwd_nw = 16, 2
+            else:
+                fwd_bm = 32 if (hidden.dtype == torch.bfloat16 and message.dtype == torch.bfloat16) else 64
+                fwd_nw = 8
             _mg_dual_rms_down_kernel[(triton.cdiv(rows, fwd_bm),)](
                 hidden,
                 message,
@@ -1026,7 +1030,7 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
                 SAVE_BWD=save_bwd,
                 BLOCK_M=fwd_bm,
                 BLOCK_K=64,
-                num_warps=8,
+                num_warps=fwd_nw,
                 num_stages=2,
             )
             packed_w, packed_b = _get_packed_up_proj(fg_weight, fg_bias, mg_weight, mg_bias, torch.bfloat16)
@@ -1735,7 +1739,11 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
         else:
             inv_h = inv_m = um = rstd = uh
 
-        fwd_bm_h = 32 if hidden.dtype == torch.bfloat16 else 64
+        if rows <= 2048:
+            fwd_bm_h, fwd_nw_h = 16, 4
+        else:
+            fwd_bm_h = 32 if hidden.dtype == torch.bfloat16 else 64
+            fwd_nw_h = 8
         _mg_shared_h_rms_down_kernel[(triton.cdiv(rows, fwd_bm_h),)](
             hidden,
             wh0_t,
@@ -1751,10 +1759,14 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
             SAVE_INV=save_bwd,
             BLOCK_M=fwd_bm_h,
             BLOCK_K=64,
-            num_warps=8,
+            num_warps=fwd_nw_h,
             num_stages=2,
         )
-        fwd_bm_m = 32 if q_msg.dtype == torch.bfloat16 else 64
+        if rows <= 2048:
+            fwd_bm_m, fwd_nw_m = 16, 2
+        else:
+            fwd_bm_m = 32 if q_msg.dtype == torch.bfloat16 else 64
+            fwd_nw_m = 8
         _mg_3m_rms_down_kernel[(triton.cdiv(rows, fwd_bm_m), 3)](
             q_msg,
             k_msg,
@@ -1776,7 +1788,7 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
             SAVE_BWD=save_bwd,
             BLOCK_M=fwd_bm_m,
             BLOCK_K=64,
-            num_warps=8,
+            num_warps=fwd_nw_m,
             num_stages=2,
         )
         fg_mg = torch.bmm(gh, up_w_t_stack)

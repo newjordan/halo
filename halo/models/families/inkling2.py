@@ -20,7 +20,14 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.env import env_flag, env_float, env_int
 from halo.kernels.block_residual import fused_block_attention_residual, warm_block_residual_kernels
 from halo.kernels.dynamic_conv import fused_decomposed_dynamic_short_conv
-from halo.kernels.fast_lora import apply_fast_lora_patch, fast_lora_enabled, try_fused_gated_output_lora
+from halo.kernels.fast_lora import (
+    apply_fast_lora_patch,
+    fast_lora_enabled,
+    prepare_sm90_fp8_frozen_attn_weights,
+    try_fused_gated_output_lora,
+    try_sm90_fp8_frozen_linear,
+    warm_sm90_fp8_attn_kernels,
+)
 from halo.kernels.inkling2_cudagraph import (
     cudagraph_enabled,
     get_inkling2_graph_cache,
@@ -49,6 +56,7 @@ from halo.kernels.message_gate import (
 from halo.kernels.sm100_frozen_moe import (
     compact_sm100_frozen_fp8_bwd_weights,
     prepare_sm100_frozen_fp8_weights,
+    set_sm100_frozen_moe_remat_d1_fp8,
     set_sm100_frozen_moe_remat_w2,
     warm_sm100_frozen_moe_kernels,
 )
@@ -122,6 +130,7 @@ class _SelectiveGCState:
     skip_calls: frozenset[int]
     mlp_only_gc_calls: frozenset[int] = frozenset()
     remat_w2_calls: frozenset[int] = frozenset()
+    remat_d1_fp8: bool = False
     call_index: int = 0
 
 
@@ -138,7 +147,7 @@ _SELECTIVE_GC_RESERVE_FRACTION = 0.09
 _SELECTIVE_GC_FP8_MIN_RESERVE_BYTES = 12 * 1024**3
 _SELECTIVE_GC_FP8_MAX_MIN_RESERVE_BYTES = 14 * 1024**3
 _SELECTIVE_GC_FP8_RESERVE_FRACTION = 0.055
-_SELECTIVE_GC_SM90_COMPACT_MIN_RESERVE_BYTES = 5632 * 1024**2  # 5.5 GiB
+_SELECTIVE_GC_SM90_COMPACT_MIN_RESERVE_BYTES = 4096 * 1024**2  # 4.0 GiB
 _SELECTIVE_GC_FP8_MOE_SAFETY_FACTOR = 1.04
 
 
@@ -189,12 +198,21 @@ def _estimate_layer_part_bytes(
     top_k = int(getattr(config, "num_experts_per_tok", 8))
     intermediate = int(getattr(config, "moe_intermediate_size", getattr(config, "intermediate_size", 1152)))
 
-    # Relative states/logits + Q/K/V/O + residuals/norms/short-convs/LoRA (empirically calibrated on B200).
+    # Relative states/logits + Q/K/V/O + residuals/norms/short-convs/LoRA (empirically calibrated on B200/H200).
     # Fast BF16 LoRA drops fp32 input copies across all 5 attention projections; fused gated-output LoRA also drops
     # the persistent [B, S, 3072] gated saved-activation buffer (-6,144 B/tok across all 48 layer calls).
+    # Absorbing sink scaling into Rel-FA LSE also drops the duplicate [B, S, 3072] out_raw buffer (-6,144 B/tok).
     shell_factor = (25 if env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True) else 28) if fast_lora_enabled() else 36
+    sink_saved_delta = (
+        num_heads * head_dim * 2
+        if (factorized_bias and env_flag("HALO_FUSED_SINK_SCALE", True))
+        else 0
+    )
     attn_bytes = num_tokens * (
-        num_heads * rel_dim * 2 + (num_heads + 2 * num_kv_heads) * head_dim * 5 + hidden * shell_factor
+        num_heads * rel_dim * 2
+        + (num_heads + 2 * num_kv_heads) * head_dim * 5
+        - sink_saved_delta
+        + hidden * shell_factor
     )
     # Looped passes 2+: fp32 messages [4, H]; fused gate+RMSNorm+cast drops all 4 fp32 post-gate buffers (16*H B/tok).
     fused_msg_norm = env_flag("HALO_FUSED_MESSAGE_GATE", True) and env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
@@ -310,8 +328,8 @@ def _plan_selective_gc_schedule(
         if reserve_gib is not None:
             reserve = int(reserve_gib * (1024**3)) + num_tokens * hidden * 48 + high_tok_reserve
         elif has_compact_scaled_fp8:
-            # 1-copy SM90 backward transient scales linearly with num_tokens (~160*H B/tok) plus AdamW/transpose margin.
-            reserve = _SELECTIVE_GC_SM90_COMPACT_MIN_RESERVE_BYTES + num_tokens * hidden * 160 + high_tok_reserve
+            # 1-copy / hybrid SM90 adjoint backward transient (~96*H B/tok after sink absorption + adjoint d_w).
+            reserve = _SELECTIVE_GC_SM90_COMPACT_MIN_RESERVE_BYTES + num_tokens * hidden * 96 + high_tok_reserve
         elif has_sm100_fp8_frozen:
             min_reserve = max(
                 _SELECTIVE_GC_FP8_MIN_RESERVE_BYTES,
@@ -386,6 +404,55 @@ def _plan_selective_gc_schedule(
                 chosen_full.append(idx)
                 used += total_cost
         plan = (frozenset(chosen_full), frozenset(), frozenset())
+    elif use_compact_d1_fp8 and has_sm100_fp8_frozen:
+        # SM90 compact FP8-d1 makes remat_w2 (~0.37 GiB at 20k) ~5x smaller than sliding attn+shell (~2.0 GiB)
+        # while eliminating an entire MoE forward recompute (~5-7 ms/layer): preserve full-attention first, then
+        # pair (attn + remat_w2) together before spending any remaining headroom on mlp_only_gc.
+        full_set: set[int] = set()
+        remat_set: set[int] = set()
+        mlp_only_set: set[int] = set()
+        used = 0
+        full_attn_kept: list[tuple[int, int, int, int]] = []
+        remaining: list[tuple[int, int, int, int, int, int]] = []
+        for item in candidates:
+            prio, _, idx, attn_cost, moe_cost, remat_cost = item
+            if prio == 0 and len(full_attn_kept) < max_skip and used + attn_cost <= budget_bytes:
+                full_attn_kept.append((idx, attn_cost, moe_cost, remat_cost))
+                used += attn_cost
+            else:
+                remaining.append(item)
+        for idx, _, moe_cost, remat_cost in full_attn_kept:
+            if remat_cost > 0 and used + remat_cost <= budget_bytes:
+                remat_set.add(idx)
+                used += remat_cost
+            elif remat_cost == 0 and used + moe_cost <= budget_bytes:
+                full_set.add(idx)
+                used += moe_cost
+            else:
+                mlp_only_set.add(idx)
+        unscheduled: list[tuple[int, int]] = []
+        kept_count = len(full_attn_kept)
+        for _, _, idx, attn_cost, moe_cost, remat_cost in remaining:
+            if kept_count >= max_skip:
+                break
+            pair_cost = attn_cost + (remat_cost if remat_cost > 0 else moe_cost)
+            if used + pair_cost <= budget_bytes:
+                if remat_cost > 0:
+                    remat_set.add(idx)
+                else:
+                    full_set.add(idx)
+                used += pair_cost
+                kept_count += 1
+            else:
+                unscheduled.append((idx, attn_cost))
+        for idx, attn_cost in unscheduled:
+            if kept_count >= max_skip:
+                break
+            if used + attn_cost <= budget_bytes:
+                mlp_only_set.add(idx)
+                used += attn_cost
+                kept_count += 1
+        plan = (frozenset(full_set), frozenset(mlp_only_set), frozenset(remat_set))
     else:
         # Phase 1: keep attention uncheckpointed on as many calls as fit (huge compute/byte win).
         attn_kept: list[tuple[int, int, int, int]] = []
@@ -773,7 +840,9 @@ def _loop_text_model_forward(upstream):
         total_dynamic_calls = len(self.layers) + (int(self.config.loop_num_passes) - 1) * (loop_end - loop_start)
         num_tokens = 0
         if can_train_opt and kwargs.get("cache") is None and not kwargs.get("use_cache"):
-            if prepare_sm100_frozen_fp8_weights(self, world_size=get_global_world_size()) > 0:
+            prepared_fp8 = prepare_sm100_frozen_fp8_weights(self, world_size=get_global_world_size())
+            prepared_fp8 += prepare_sm90_fp8_frozen_attn_weights(self)
+            if prepared_fp8 > 0:
                 _selective_gc_plan_cache.clear()
             input_ids = args[0] if args else kwargs.get("input_ids")
             inputs_embeds = kwargs.get("inputs_embeds")
@@ -795,17 +864,29 @@ def _loop_text_model_forward(upstream):
                         or len(skip_calls) + len(remat_w2_calls) < total_dynamic_calls
                         or len(remat_w2_calls) >= total_dynamic_calls // 2
                     )
-                    and compact_sm100_frozen_fp8_bwd_weights(self) > 0
                 ):
-                    _selective_gc_plan_cache.clear()
-                    skip_calls, mlp_only_calls, remat_w2_calls = _plan_selective_gc_schedule(
-                        self, num_tokens, budget_bytes=budget_override, use_mlp_only_tier=True
-                    )
+                    # Stage 1: compact only outer non-looped layers (+9.4 GiB), keeping 75% of MoE calls in 2-copy layout.
+                    if compact_sm100_frozen_fp8_bwd_weights(self, outer_only=True) > 0:
+                        _selective_gc_plan_cache.clear()
+                        skip_calls, mlp_only_calls, remat_w2_calls = _plan_selective_gc_schedule(
+                            self, num_tokens, budget_bytes=budget_override, use_mlp_only_tier=True
+                        )
+                    # Stage 2: compact remaining looped core layers (+9.4 GiB) only when all 48 calls still don't fit.
+                    if (
+                        (len(mlp_only_calls) > 0 or len(skip_calls) + len(remat_w2_calls) < total_dynamic_calls)
+                        and compact_sm100_frozen_fp8_bwd_weights(self, outer_only=False) > 0
+                    ):
+                        _selective_gc_plan_cache.clear()
+                        skip_calls, mlp_only_calls, remat_w2_calls = _plan_selective_gc_schedule(
+                            self, num_tokens, budget_bytes=budget_override, use_mlp_only_tier=True
+                        )
                 if skip_calls or mlp_only_calls or remat_w2_calls:
+                    has_compact = any(_layer_has_compact_scaled_fp8_moe(layer) for layer in self.layers)
                     selective_state = _SelectiveGCState(
                         skip_calls=skip_calls,
                         mlp_only_gc_calls=mlp_only_calls,
                         remat_w2_calls=remat_w2_calls,
+                        remat_d1_fp8=has_compact and env_flag("HALO_SM90_REMAT_D1_FP8", True),
                     )
 
         # Full-backbone CUDA Graph capture on Hopper/Blackwell (SM90+) single-GPU uncheckpointed runs (eliminates ~11.5k launches).
@@ -851,6 +932,7 @@ def _loop_text_model_forward(upstream):
                     _selective_gc_local.state = _SelectiveGCState(
                         skip_calls=selective_state.skip_calls,
                         remat_w2_calls=selective_state.remat_w2_calls,
+                        remat_d1_fp8=selective_state.remat_d1_fp8,
                     )
                     setattr(message_input, _DEFER_MESSAGE_READ_ATTR, False)
                     try:
@@ -968,7 +1050,9 @@ def _loop_decoder_layer_call(layer_cls: type[nn.Module]):
         prev_gc = self.gradient_checkpointing
         self.gradient_checkpointing = False
         prev_mlp_gc = getattr(_mlp_gc_local, "active", False)
+        remat_d1_fp8 = bool(gc_state is not None and gc_state.remat_d1_fp8)
         prev_remat_w2 = set_sm100_frozen_moe_remat_w2(remat_w2) if remat_w2 else False
+        prev_remat_d1 = set_sm100_frozen_moe_remat_d1_fp8(remat_d1_fp8) if remat_w2 else False
         if mlp_only_gc:
             _ensure_mlp_selective_gc_wrapper(self)
             _mlp_gc_local.active = True
@@ -976,6 +1060,7 @@ def _loop_decoder_layer_call(layer_cls: type[nn.Module]):
             return super(layer_cls, self).__call__(*args, **kwargs)
         finally:
             if remat_w2:
+                set_sm100_frozen_moe_remat_d1_fp8(prev_remat_d1)
                 set_sm100_frozen_moe_remat_w2(prev_remat_w2)
             _mlp_gc_local.active = prev_mlp_gc
             self.gradient_checkpointing = prev_gc
@@ -1584,7 +1669,9 @@ def _gated_output_projection_forward(upstream):
 
     def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         if env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True) and not torch.compiler.is_compiling():
-            gate_logits = self.gate_proj(hidden_states)
+            gate_logits = try_sm90_fp8_frozen_linear(self.gate_proj, hidden_states)
+            if gate_logits is None:
+                gate_logits = self.gate_proj(hidden_states)
             if supports_fused_sigmoid_gate_mul(attn_output, gate_logits):
                 fused_out = try_fused_gated_output_lora(self.linear, attn_output, gate_logits)
                 if fused_out is not None:
@@ -1987,6 +2074,18 @@ def _warm_sm100_frozen_moe(model: nn.Module) -> None:
         signatures.add((device, hidden, inter, num_experts, top_k))
     for sig in sorted(signatures, key=str):
         warm_sm100_frozen_moe_kernels(*sig)
+    attn_sigs = set()
+    for text in model.modules():
+        if not isinstance(text, (inkling2_modeling.Inkling2TextModel, inkling2_loop_modeling.Inkling2LoopTextModel)):
+            continue
+        emb_w = text.embed_tokens.weight
+        cfg = text.config
+        device = emb_w.device if emb_w.is_cuda else torch.device("cuda", torch.cuda.current_device())
+        hidden = int(getattr(cfg, "hidden_size", 2304))
+        attn_dim = int(getattr(cfg, "num_attention_heads", 24)) * int(getattr(cfg, "head_dim", 128))
+        attn_sigs.add((device, hidden, attn_dim))
+    for sig in sorted(attn_sigs, key=str):
+        warm_sm90_fp8_attn_kernels(*sig)
 
 
 def apply_inkling2_patches() -> None:

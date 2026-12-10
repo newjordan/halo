@@ -78,6 +78,98 @@ def _sigmoid_gate_mul_bwd_recompute_kernel(
             tl.store(dg_ptr + idx, dout * a * s * (1.0 - s), mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_rows"])
+def _sigmoid_gate_mul_fp8_split_fwd_kernel(
+    a_ptr,
+    g_ptr,
+    out_bf16_ptr,
+    out_fp8_ptr,
+    scale_ptr,
+    n_rows,
+    cols,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+):
+    """Single-pass ``gated = a * sigmoid(g)`` emitting both BF16 (for LoRA-A) and rowwise FP8 + scale (for ``_scaled_mm``)."""
+    r = tl.program_id(0).to(tl.int64)
+    if r >= n_rows:
+        return
+    c0 = tl.arange(0, BLOCK_LO)
+    c1 = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    in1 = c1 < cols
+    base = r * cols
+    a0 = tl.load(a_ptr + base + c0).to(tl.float32)
+    g0 = tl.load(g_ptr + base + c0).to(tl.float32)
+    a1 = tl.load(a_ptr + base + c1, mask=in1, other=0.0).to(tl.float32)
+    g1 = tl.load(g_ptr + base + c1, mask=in1, other=0.0).to(tl.float32)
+    y0 = a0 * tl.sigmoid(g0)
+    y1 = tl.where(in1, a1 * tl.sigmoid(g1), 0.0)
+    tl.store(out_bf16_ptr + base + c0, y0.to(out_bf16_ptr.dtype.element_ty))
+    tl.store(out_bf16_ptr + base + c1, y1.to(out_bf16_ptr.dtype.element_ty), mask=in1)
+    amax = tl.maximum(tl.maximum(tl.max(tl.abs(y0), axis=0), tl.max(tl.abs(y1), axis=0)), 1e-12)
+    scale = amax / 448.0
+    inv = 448.0 / amax
+    tl.store(out_fp8_ptr + base + c0, tl.clamp(y0 * inv, -448.0, 448.0).to(tl.float8e4nv))
+    tl.store(out_fp8_ptr + base + c1, tl.clamp(y1 * inv, -448.0, 448.0).to(tl.float8e4nv), mask=in1)
+    tl.store(scale_ptr + r, scale)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _sigmoid_gate_mul_fp8_fwd_kernel(
+    a_ptr,
+    g_ptr,
+    out_bf16_ptr,
+    out_fp8_ptr,
+    scale_ptr,
+    n_rows,
+    cols,
+    BLOCK_C: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    if r >= n_rows:
+        return
+    c = tl.arange(0, BLOCK_C)
+    in_c = c < cols
+    base = r * cols
+    a = tl.load(a_ptr + base + c, mask=in_c, other=0.0).to(tl.float32)
+    g = tl.load(g_ptr + base + c, mask=in_c, other=0.0).to(tl.float32)
+    y = tl.where(in_c, a * tl.sigmoid(g), 0.0)
+    tl.store(out_bf16_ptr + base + c, y.to(out_bf16_ptr.dtype.element_ty), mask=in_c)
+    amax = tl.maximum(tl.max(tl.abs(y), axis=0), 1e-12)
+    scale = amax / 448.0
+    inv = 448.0 / amax
+    tl.store(out_fp8_ptr + base + c, tl.clamp(y * inv, -448.0, 448.0).to(tl.float8e4nv), mask=in_c)
+    tl.store(scale_ptr + r, scale)
+
+
+def sigmoid_gate_mul_fwd_with_fp8_raw(a_c: torch.Tensor, g_c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass ``a * sigmoid(g)`` emitting ``(gated_2d_bf16, gated_2d_fp8, row_scale_m1)`` (0 extra read of gated)."""
+    cols = a_c.shape[-1]
+    n_rows = a_c.numel() // cols
+    out_bf16 = torch.empty((n_rows, cols), device=a_c.device, dtype=a_c.dtype)
+    out_fp8 = torch.empty((n_rows, cols), device=a_c.device, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((n_rows, 1), device=a_c.device, dtype=torch.float32)
+    if n_rows == 0:
+        return out_bf16, out_fp8, scale
+    if 2048 < cols <= 4096:
+        blk_hi = max(64, triton.next_power_of_2(cols - 2048))
+        _sigmoid_gate_mul_fp8_split_fwd_kernel[(n_rows,)](
+            a_c, g_c, out_bf16, out_fp8, scale, n_rows, cols, BLOCK_LO=2048, BLOCK_HI=blk_hi, num_warps=4
+        )
+    elif cols <= 2048:
+        blk_c = max(64, triton.next_power_of_2(cols))
+        _sigmoid_gate_mul_fp8_fwd_kernel[(n_rows,)](
+            a_c, g_c, out_bf16, out_fp8, scale, n_rows, cols, BLOCK_C=blk_c, num_warps=4 if blk_c >= 1024 else 2
+        )
+    else:
+        y = sigmoid_gate_mul_fwd_raw(a_c, g_c).reshape(n_rows, cols)
+        out_bf16.copy_(y)
+        amax = y.float().abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+        scale.copy_(amax / 448.0)
+        out_fp8.copy_((y.float() * (448.0 / amax)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn))
+    return out_bf16, out_fp8, scale
+
+
 def sigmoid_gate_mul_fwd_raw(a_c: torch.Tensor, g_c: torch.Tensor) -> torch.Tensor:
     """Raw CUDA forward ``(a * sigmoid(g)).to(a.dtype)`` without autograd tape (for fused gated-output LoRA)."""
     out = torch.empty_like(a_c)

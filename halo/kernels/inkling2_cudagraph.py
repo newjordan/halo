@@ -14,17 +14,19 @@ import torch
 import torch.nn as nn
 
 from halo.env import env_flag, env_int
+from halo.kernels.fast_lora import capture_cast_scope
 
 logger = logging.getLogger(__name__)
 
 # Maximum tokens per micro-batch for full-backbone CUDA Graph capture so private graph pools fit cleanly in HBM.
 _DEFAULT_MAX_BACKBONE_GRAPH_TOKENS = 8192
+_H200_HBM_BYTES_FLOOR = 135 * (1024**3)
 _B200_HBM_BYTES_FLOOR = 170 * (1024**3)
 _B300_HBM_BYTES_FLOOR = 240 * (1024**3)
 
 
 def max_backbone_graph_tokens(device: torch.device | int | str | None = None) -> int:
-    """Device-HBM-aware token ceiling for full-backbone CUDA Graph capture (16k on 275 GiB B300, 12k on 183 GiB B200)."""
+    """Device-HBM-aware token ceiling for full-backbone CUDA Graph capture (16k on H200/B300, 12k on B200)."""
     override = env_int("HALO_INKLING2_CUDAGRAPH_MAX_TOKENS", None)
     if override is not None:
         return max(0, int(override))
@@ -32,10 +34,13 @@ def max_backbone_graph_tokens(device: torch.device | int | str | None = None) ->
         dev = torch.device(device)
         if dev.type == "cuda":
             total_bytes = int(torch.cuda.get_device_properties(dev).total_memory)
+            major, _ = torch.cuda.get_device_capability(dev)
             if total_bytes >= _B300_HBM_BYTES_FLOOR:
                 return 16384
             if total_bytes >= _B200_HBM_BYTES_FLOOR:
                 return 12288
+            if major == 9 and total_bytes >= _H200_HBM_BYTES_FLOOR:
+                return 16384
     return _DEFAULT_MAX_BACKBONE_GRAPH_TOKENS
 
 
@@ -151,7 +156,8 @@ class StaticLayerGraphCache:
                     self._fn = fn
 
                 def forward(self, *xs: torch.Tensor) -> torch.Tensor:
-                    return self._fn(*xs)
+                    with capture_cast_scope():
+                        return self._fn(*xs)
 
             wrapper = _CallableWrapper(module, call_fn)
             sample_args = tuple(t.detach().clone().requires_grad_(t.requires_grad) for t in tensor_args)

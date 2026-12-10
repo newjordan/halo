@@ -15,7 +15,7 @@ import triton.language as tl
 from torch.autograd import Function
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag, env_str
+from halo.env import env_flag, env_int, env_str
 from halo.kernels.fused_glu import _SOFTCAPPED_SILU, GluCombine
 from halo.kernels.lowp.deepgemm import (
     _deep_gemm,
@@ -63,9 +63,21 @@ def set_sm100_frozen_moe_remat_w2(active: bool) -> bool:
     return prev
 
 
+def set_sm100_frozen_moe_remat_d1_fp8(active: bool) -> bool:
+    """Scope thread-local FP8 ``d1`` compression for ``remat_w2`` on 2-copy layers; returns prior state."""
+    prev = bool(getattr(_remat_w2_local, "d1_fp8", False))
+    _remat_w2_local.d1_fp8 = bool(active)
+    return prev
+
+
 def sm100_frozen_moe_remat_w2_active() -> bool:
     """Whether the current layer call is scheduled to rematerialize ``d2_psum`` from saved FP8 ``a2_op`` in backward."""
     return bool(getattr(_remat_w2_local, "active", False))
+
+
+def sm100_frozen_moe_remat_d1_fp8_active() -> bool:
+    """Whether the current ``remat_w2`` call should compress saved ``d1`` to FP8 even on 2-copy weight layers."""
+    return bool(getattr(_remat_w2_local, "d1_fp8", False))
 
 
 _triton_kernels_available: bool | None = None
@@ -84,8 +96,45 @@ _fp8_frozen_cache: dict[
 ] = {}
 
 
+_scaled_grouped_mm_fast_accum_supported: bool | None = None
+
+
 def _scaled_grouped_mm_available() -> bool:
     return callable(getattr(torch, "_scaled_grouped_mm", None))
+
+
+def _sm90_fp8_fast_accum_flags(num_tokens: int) -> tuple[bool, bool]:
+    """Return ``(fast_accum_w1, fast_accum_w2)`` tuned per token count for SM90 CUTLASS grouped-GEMM heuristics."""
+    if not env_flag("HALO_SM90_FP8_FAST_ACCUM", True):
+        return False, False
+    min_tokens = env_int("HALO_SM90_FP8_FAST_ACCUM_MIN_TOKENS", 1)
+    if num_tokens < min_tokens:
+        return False, False
+    # At T=4096 (M=32768), CUTLASS fast_accum picks a slower tile on square W1 (618 vs 419 us) while W2 is 2.77x faster.
+    fa_w1 = not (2048 < num_tokens < 6144)
+    return fa_w1, True
+
+
+def _run_scaled_grouped_mm(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    offs: torch.Tensor,
+    *,
+    fast_accum: bool,
+) -> torch.Tensor:
+    global _scaled_grouped_mm_fast_accum_supported
+    if fast_accum and _scaled_grouped_mm_fast_accum_supported is not False:
+        try:
+            out = torch._scaled_grouped_mm(
+                mat_a, mat_b, scale_a, scale_b, offs=offs, out_dtype=torch.bfloat16, use_fast_accum=True
+            )
+            _scaled_grouped_mm_fast_accum_supported = True
+            return out
+        except TypeError:
+            _scaled_grouped_mm_fast_accum_supported = False
+    return torch._scaled_grouped_mm(mat_a, mat_b, scale_a, scale_b, offs=offs, out_dtype=torch.bfloat16)
 
 
 def _load_triton_kernels():
@@ -568,6 +617,40 @@ def _weighted_unpermute_psum_fwd_kernel(
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
+def _weighted_unpermute_psum_split_fwd_kernel(
+    d2_psum_ptr,
+    weights_psum_ptr,
+    psum_inv_ptr,
+    out_ptr,
+    num_tokens,
+    hidden,
+    TOP_K: tl.constexpr,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+    K_BITS: tl.constexpr = 0,
+):
+    """Zero-waste split-vector weighted unpermute (``2048 + 256`` for ``H=2304``), reading routing indices once."""
+    t = tl.program_id(0).to(tl.int64)
+    c0 = tl.arange(0, BLOCK_LO)
+    c1 = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    in1 = c1 < hidden
+    acc0 = tl.zeros([BLOCK_LO], dtype=tl.float32)
+    acc1 = tl.zeros([BLOCK_HI], dtype=tl.float32)
+    slot_base = t * TOP_K
+    for k in tl.static_range(TOP_K):
+        raw = tl.load(psum_inv_ptr + slot_base + k).to(tl.int64)
+        valid_p = raw >= 0
+        p = (raw >> K_BITS) if K_BITS > 0 else raw
+        w = tl.load(weights_psum_ptr + p, mask=valid_p, other=0.0).to(tl.float32)
+        base = p * hidden
+        acc0 += w * tl.load(d2_psum_ptr + base + c0, mask=valid_p, other=0.0).to(tl.float32)
+        acc1 += w * tl.load(d2_psum_ptr + base + c1, mask=valid_p & in1, other=0.0).to(tl.float32)
+    ob = t * hidden
+    tl.store(out_ptr + ob + c0, acc0.to(out_ptr.dtype.element_ty))
+    tl.store(out_ptr + ob + c1, acc1.to(out_ptr.dtype.element_ty), mask=in1)
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
 def _weighted_unpermute_psum_bwd_dw_direct_kernel(
     grad_out_ptr,
     d2_psum_ptr,
@@ -712,6 +795,38 @@ def _reduce_topk_psum_kernel(
     tl.store(d_tokens_ptr + t * hidden + h_offs, acc.to(d_tokens_ptr.dtype.element_ty), mask=in_h)
 
 
+@triton.jit(do_not_specialize=["num_tokens"])
+def _reduce_topk_psum_split_kernel(
+    d_tok_psum_ptr,
+    psum_inv_ptr,
+    d_tokens_ptr,
+    num_tokens,
+    hidden,
+    TOP_K: tl.constexpr,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+    K_BITS: tl.constexpr = 0,
+):
+    """Zero-waste split-vector top-k PSUM reduction (``2048 + 256`` for ``H=2304``), reading routing indices once."""
+    t = tl.program_id(0).to(tl.int64)
+    c0 = tl.arange(0, BLOCK_LO)
+    c1 = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    in1 = c1 < hidden
+    acc0 = tl.zeros([BLOCK_LO], dtype=tl.float32)
+    acc1 = tl.zeros([BLOCK_HI], dtype=tl.float32)
+    slot_base = t * TOP_K
+    for k in tl.static_range(TOP_K):
+        raw = tl.load(psum_inv_ptr + slot_base + k).to(tl.int64)
+        valid_p = raw >= 0
+        p = (raw >> K_BITS) if K_BITS > 0 else raw
+        base = p * hidden
+        acc0 += tl.load(d_tok_psum_ptr + base + c0, mask=valid_p, other=0.0).to(tl.float32)
+        acc1 += tl.load(d_tok_psum_ptr + base + c1, mask=valid_p & in1, other=0.0).to(tl.float32)
+    ob = t * hidden
+    tl.store(d_tokens_ptr + ob + c0, acc0.to(d_tokens_ptr.dtype.element_ty))
+    tl.store(d_tokens_ptr + ob + c1, acc1.to(d_tokens_ptr.dtype.element_ty), mask=in1)
+
+
 def build_direct_psum_routing_gpu(
     experts: torch.Tensor,
     weights: torch.Tensor,
@@ -798,11 +913,18 @@ def _build_direct_ragged_routing_impl(
     hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
     shift = torch.empty_like(hist)
     offs = torch.empty((num_experts,), dtype=torch.int32, device=device)
-    src_tok = torch.full((m_cap,), -1, dtype=torch.int32, device=device)
-    weights_sorted = torch.zeros((m_cap,), dtype=torch.float32, device=device)
+    # ALIGN=1 EP=1 ragged routing overwrites every slot 0..n_rows*top_k-1 inside _psum_place_kernel when n_rows > 0.
+    if n_rows > 0:
+        src_tok = torch.empty((m_cap,), dtype=torch.int32, device=device)
+        weights_sorted = torch.empty((m_cap,), dtype=torch.float32, device=device)
+        src_exp = torch.empty((m_cap,), dtype=torch.int16, device=device) if with_src_exp else None
+        src_slot = torch.empty((m_cap,), dtype=torch.int32, device=device) if with_src_slot else None
+    else:
+        src_tok = torch.full((m_cap,), -1, dtype=torch.int32, device=device)
+        weights_sorted = torch.zeros((m_cap,), dtype=torch.float32, device=device)
+        src_exp = torch.zeros((m_cap,), dtype=torch.int16, device=device) if with_src_exp else None
+        src_slot = torch.full((m_cap,), -1, dtype=torch.int32, device=device) if with_src_slot else None
     packed_inv = torch.empty((n_rows, top_k), dtype=torch.int32, device=device)
-    src_exp = torch.zeros((m_cap,), dtype=torch.int16, device=device) if with_src_exp else None
-    src_slot = torch.full((m_cap,), -1, dtype=torch.int32, device=device) if with_src_slot else None
 
     block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
     _histogram_kernel[(n_blocks,)](experts_c, hist, n_rows, num_experts, **block)
@@ -1072,19 +1194,24 @@ def _pack_scaled_fp8_frozen_weight(
     return packed
 
 
-def compact_sm100_frozen_fp8_bwd_weights(text_model: nn.Module) -> int:
-    """Drop duplicated backward FP8 weight banks on SM90 ``scaled_fp8`` layers (+22.8 GiB HBM on Inkling-2-Mini).
+def compact_sm100_frozen_fp8_bwd_weights(text_model: nn.Module, *, outer_only: bool = False) -> int:
+    """Drop duplicated backward FP8 weight banks on SM90 ``scaled_fp8`` layers (+18.8 GiB full, +9.4 GiB outer-only).
 
-    Backward reconstructs the transposed operand on the fly via ``_fp8_transpose_3d`` while folding ``sf_fwd`` into the
-    upstream gradient quantization pass, keeping forward bit-identical and backward strictly 1-copy quantized.
+    When ``outer_only=True``, compacts only non-looped outer layers (25% of dynamic calls) while keeping looped core
+    layers in fast 2-copy layout (avoiding 75% of backward ``_fp8_transpose_3d`` launches when headroom permits).
     """
     if not env_flag("HALO_SM90_COMPACT_FP8_BWD", True):
         return 0
     layers = getattr(text_model, "layers", None)
     if layers is None:
         return 0
+    cfg = getattr(text_model, "config", None)
+    loop_start = int(getattr(cfg, "loop_layer_index_start", 0)) if outer_only else -1
+    loop_end = int(getattr(cfg, "loop_layer_index_end", 0)) if outer_only else -1
     compacted = 0
-    for layer in layers:
+    for layer_idx, layer in enumerate(layers):
+        if outer_only and loop_start <= layer_idx < loop_end:
+            continue
         mlp = getattr(layer, "mlp", None)
         if mlp is None:
             continue
@@ -1346,6 +1473,22 @@ def _weighted_unpermute_psum_fwd(
     hidden = d2_psum.shape[1]
     out = d2_psum.new_empty((num_tokens, hidden))
     if num_tokens == 0:
+        return out
+    if 2048 < hidden <= 4096:
+        blk_hi = max(64, triton.next_power_of_2(hidden - 2048))
+        _weighted_unpermute_psum_split_fwd_kernel[(num_tokens,)](
+            d2_psum,
+            weights_psum.contiguous(),
+            psum_inv_map.contiguous(),
+            out,
+            num_tokens,
+            hidden,
+            TOP_K=top_k,
+            BLOCK_LO=2048,
+            BLOCK_HI=blk_hi,
+            K_BITS=k_bits,
+            num_warps=4,
+        )
         return out
     grid = (num_tokens, triton.cdiv(hidden, _PSUM_UNPERM_H))
     _weighted_unpermute_psum_fwd_kernel[grid](
@@ -1799,6 +1942,7 @@ def warm_sm100_frozen_moe_kernels(
             _get_fp8_ones_scale(num_experts, intermediate, device)
             for remat in (False, True):
                 prev = set_sm100_frozen_moe_remat_w2(remat)
+                prev_d1 = set_sm100_frozen_moe_remat_d1_fp8(remat)
                 try:
                     out = sm100_frozen_moe_forward(
                         tok, exp, wts, w1, w2, glu, e_warm, torch.bfloat16, w1_fp8=w1_compact, w2_fp8=w2_compact
@@ -1807,6 +1951,7 @@ def warm_sm100_frozen_moe_kernels(
                     tok.grad = None
                     wts.grad = None
                 finally:
+                    set_sm100_frozen_moe_remat_d1_fp8(prev_d1)
                     set_sm100_frozen_moe_remat_w2(prev)
 
 
@@ -2668,6 +2813,7 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
         glu_combine: GluCombine,
         num_local_experts: int,
         remat_w2: bool,
+        remat_d1_fp8: bool = False,
     ) -> torch.Tensor:
         w1_fwd, w1_bwd = w1_fp8
         w2_fwd, w2_bwd = w2_fp8
@@ -2675,6 +2821,8 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
         need_dw = bool(weights.requires_grad)
         need_src_exp = (w1_bwd is None) or (w2_bwd is None)
 
+        num_tokens = tokens_bf16.shape[0]
+        fa_w1, fa_w2 = _sm90_fp8_fast_accum_flags(num_tokens)
         offs, src_tok, weights_sorted, packed_inv, m_cap, src_exp, src_slot = _build_direct_ragged_routing_impl(
             experts,
             weights,
@@ -2684,10 +2832,12 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
             with_src_slot=need_dw,
         )
         a1_fp8, a1_scale = _gather_cast_rowwise_fp8(tokens_bf16, src_tok, hidden)
-        d1 = torch._scaled_grouped_mm(a1_fp8, w1_fwd[0], a1_scale, w1_fwd[1], offs=offs, out_dtype=torch.bfloat16)
+        d1 = _run_scaled_grouped_mm(a1_fp8, w1_fwd[0], a1_scale, w1_fwd[1], offs, fast_accum=fa_w1)
         del a1_fp8, a1_scale
 
-        use_d1_fp8 = bool(remat_w2 and w1_bwd is None and env_flag("HALO_SM90_REMAT_D1_FP8", True))
+        use_d1_fp8 = bool(
+            remat_w2 and (w1_bwd is None or remat_d1_fp8) and env_flag("HALO_SM90_REMAT_D1_FP8", True)
+        )
         a2_fp8, a2_scale, d1_fp8, d1_scale = _fused_softcapped_glu_cast_rowwise_fp8(
             d1, src_tok, glu_combine, save_d1_fp8=use_d1_fp8
         )
@@ -2698,7 +2848,7 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
             saved_d1 = d1
             d1_scale = None
 
-        d2 = torch._scaled_grouped_mm(a2_fp8, w2_fwd[0], a2_scale, w2_fwd[1], offs=offs, out_dtype=torch.bfloat16)
+        d2 = _run_scaled_grouped_mm(a2_fp8, w2_fwd[0], a2_scale, w2_fwd[1], offs, fast_accum=fa_w2)
         del a2_fp8, a2_scale
         out = _weighted_unpermute_psum_fwd(d2, weights_sorted, packed_inv, k_bits=_DIRECT_K_BITS)
         del d2
@@ -2710,6 +2860,8 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
         ctx.w2_bwd = w2_bwd
         ctx.glu_combine = glu_combine
         ctx.m_cap = m_cap
+        ctx.fa_w1 = fa_w1
+        ctx.fa_w2 = fa_w2
         ctx.weights_dtype = weights.dtype
         return out
 
@@ -2719,12 +2871,13 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
         need_dtok = bool(ctx.needs_input_grad[0])
         need_dw = bool(ctx.needs_input_grad[1])
         if not (need_dtok or need_dw):
-            return (None,) * 8
+            return (None,) * 9
 
         saved_d1, saved_d1_scale, offs, src_tok, weights_sorted, packed_inv, src_exp, src_slot = ctx.saved_tensors
         grad_c = grad_out.contiguous()
         num_tokens, top_k = packed_inv.shape
         hidden = grad_c.shape[1]
+        fa_w1, fa_w2 = ctx.fa_w1, ctx.fa_w2
 
         # Adjoint identity: u_glu = g @ W2^T yields BOTH d_weights = <u_glu, SwiGLU(d1)> and d_glu = w * u_glu
         # with zero saved d2/a2 and zero w2 rematerialization GEMMs!
@@ -2739,18 +2892,14 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
             )
             w2_bwd_mat = _fp8_transpose_3d(ctx.w2_fwd[0].transpose(-2, -1)).transpose(-2, -1)
             w2_bwd_scale = _get_fp8_ones_scale(w2_bwd_mat.shape[0], w2_bwd_mat.shape[2], w2_bwd_mat.device)
-            u_glu = torch._scaled_grouped_mm(
-                g_fp8, w2_bwd_mat, g_scale, w2_bwd_scale, offs=offs, out_dtype=torch.bfloat16
-            )
+            u_glu = _run_scaled_grouped_mm(g_fp8, w2_bwd_mat, g_scale, w2_bwd_scale, offs, fast_accum=fa_w2)
             del g_fp8, g_scale, w2_bwd_mat
         else:
             g_fp8, g_scale = _gather_cast_rowwise_fp8(grad_c, src_tok, hidden, floor=GRADIENT_AMAX_FLOOR)
-            u_glu = torch._scaled_grouped_mm(
-                g_fp8, ctx.w2_bwd[0], g_scale, ctx.w2_bwd[1], offs=offs, out_dtype=torch.bfloat16
-            )
+            u_glu = _run_scaled_grouped_mm(g_fp8, ctx.w2_bwd[0], g_scale, ctx.w2_bwd[1], offs, fast_accum=fa_w2)
             del g_fp8, g_scale
 
-        d_weights = grad_c.new_zeros((num_tokens, top_k), dtype=ctx.weights_dtype) if need_dw else None
+        d_weights = grad_c.new_empty((num_tokens, top_k), dtype=ctx.weights_dtype) if need_dw else None
         dgu_fp8, dgu_scale = _fused_softcapped_glu_bwd_cast_rowwise_fp8(
             saved_d1,
             u_glu,
@@ -2767,35 +2916,50 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
 
         if not need_dtok:
             del dgu_fp8, dgu_scale
-            return None, d_weights, None, None, None, None, None, None
+            return None, d_weights, None, None, None, None, None, None, None
 
         if ctx.w1_bwd is None:
             w1_bwd_mat = _fp8_transpose_3d(ctx.w1_fwd[0].transpose(-2, -1)).transpose(-2, -1)
             w1_bwd_scale = _get_fp8_ones_scale(w1_bwd_mat.shape[0], w1_bwd_mat.shape[2], w1_bwd_mat.device)
-            d_tok_sorted = torch._scaled_grouped_mm(
-                dgu_fp8, w1_bwd_mat, dgu_scale, w1_bwd_scale, offs=offs, out_dtype=torch.bfloat16
+            d_tok_sorted = _run_scaled_grouped_mm(
+                dgu_fp8, w1_bwd_mat, dgu_scale, w1_bwd_scale, offs, fast_accum=fa_w1
             )
             del dgu_fp8, dgu_scale, w1_bwd_mat
         else:
-            d_tok_sorted = torch._scaled_grouped_mm(
-                dgu_fp8, ctx.w1_bwd[0], dgu_scale, ctx.w1_bwd[1], offs=offs, out_dtype=torch.bfloat16
+            d_tok_sorted = _run_scaled_grouped_mm(
+                dgu_fp8, ctx.w1_bwd[0], dgu_scale, ctx.w1_bwd[1], offs, fast_accum=fa_w1
             )
             del dgu_fp8, dgu_scale
 
         d_tokens = grad_c.new_empty((num_tokens, hidden))
         if num_tokens > 0:
-            _reduce_topk_psum_kernel[(num_tokens, triton.cdiv(hidden, _PSUM_UNPERM_H))](
-                d_tok_sorted,
-                packed_inv,
-                d_tokens,
-                num_tokens,
-                hidden,
-                TOP_K=top_k,
-                BLOCK_H=_PSUM_UNPERM_H,
-                K_BITS=_DIRECT_K_BITS,
-                num_warps=4,
-            )
-        return d_tokens, d_weights, None, None, None, None, None, None
+            if 2048 < hidden <= 4096:
+                blk_hi = max(64, triton.next_power_of_2(hidden - 2048))
+                _reduce_topk_psum_split_kernel[(num_tokens,)](
+                    d_tok_sorted,
+                    packed_inv,
+                    d_tokens,
+                    num_tokens,
+                    hidden,
+                    TOP_K=top_k,
+                    BLOCK_LO=2048,
+                    BLOCK_HI=blk_hi,
+                    K_BITS=_DIRECT_K_BITS,
+                    num_warps=4,
+                )
+            else:
+                _reduce_topk_psum_kernel[(num_tokens, triton.cdiv(hidden, _PSUM_UNPERM_H))](
+                    d_tok_sorted,
+                    packed_inv,
+                    d_tokens,
+                    num_tokens,
+                    hidden,
+                    TOP_K=top_k,
+                    BLOCK_H=_PSUM_UNPERM_H,
+                    K_BITS=_DIRECT_K_BITS,
+                    num_warps=4,
+                )
+        return d_tokens, d_weights, None, None, None, None, None, None, None
 
 
 def sm100_frozen_moe_forward(
@@ -2846,15 +3010,16 @@ def sm100_frozen_moe_forward(
             w1_fwd = w1_fp8[0]
             w2_fwd = w2_fp8[0]
             hidden = tokens_bf16.shape[1]
+            fa_w1, fa_w2 = _sm90_fp8_fast_accum_flags(num_tokens)
             offs, src_tok, weights_sorted, packed_inv, _ = build_direct_ragged_routing_gpu(
                 experts, weights, num_local_experts, round_bf16=True
             )
             a1_fp8, a1_scale = _gather_cast_rowwise_fp8(tokens_bf16, src_tok, hidden)
-            d1 = torch._scaled_grouped_mm(a1_fp8, w1_fwd[0], a1_scale, w1_fwd[1], offs=offs, out_dtype=torch.bfloat16)
+            d1 = _run_scaled_grouped_mm(a1_fp8, w1_fwd[0], a1_scale, w1_fwd[1], offs, fast_accum=fa_w1)
             del a1_fp8, a1_scale
             a2_fp8, a2_scale, _, _ = _fused_softcapped_glu_cast_rowwise_fp8(d1, src_tok, glu_combine)
             del d1
-            d2 = torch._scaled_grouped_mm(a2_fp8, w2_fwd[0], a2_scale, w2_fwd[1], offs=offs, out_dtype=torch.bfloat16)
+            d2 = _run_scaled_grouped_mm(a2_fp8, w2_fwd[0], a2_scale, w2_fwd[1], offs, fast_accum=fa_w2)
             del a2_fp8, a2_scale
             return _weighted_unpermute_psum_fwd(d2, weights_sorted, packed_inv, k_bits=_DIRECT_K_BITS)
 
@@ -2867,6 +3032,7 @@ def sm100_frozen_moe_forward(
             glu_combine,
             num_local_experts,
             sm100_frozen_moe_remat_w2_active(),
+            sm100_frozen_moe_remat_d1_fp8_active(),
         )
 
     active = backend

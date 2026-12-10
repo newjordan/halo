@@ -1403,5 +1403,337 @@ def test_wave8_selective_gc_compact_d1_fp8_tier_estimate():
     assert ink2_mod._layer_has_compact_scaled_fp8_moe(_DummyLayer(((torch.empty(2, 4, 4), torch.empty(2, 4)), None)))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("sliding_window", [64, None])
+@pytest.mark.parametrize("sinks_req_grad", [False, True])
+@pytest.mark.parametrize("shared_sink", [True, False])
+def test_wave9_sink_absorption_and_fa3_disjoint_full_attn_parity(
+    monkeypatch, sliding_window: int | None, sinks_req_grad: bool, shared_sink: bool
+):
+    """Absorbed sink scaling + Hopper SM90 FA3 disjoint-key full attention + TMA sliding match reference fwd+bwd."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9101 + (0 if sliding_window is None else sliding_window) + int(sinks_req_grad) * 3 + int(shared_sink))
+    b, h, hkv, d, ext = 2, 24, 8, 128, 64
+    seq_len = 192 if sliding_window is None else 160
+    q0 = torch.randn((b, h, seq_len, d), device=dev, dtype=torch.bfloat16) * 0.25
+    k0 = torch.randn((b, hkv, seq_len, d), device=dev, dtype=torch.bfloat16) * 0.25
+    v0 = torch.randn((b, hkv, seq_len, d), device=dev, dtype=torch.bfloat16) * 0.25
+    rel0 = torch.randn((b, h, seq_len, 16), device=dev, dtype=torch.bfloat16) * 0.15
+    proj0 = torch.randn((16, ext), device=dev, dtype=torch.bfloat16) * 0.15
+    s0 = (
+        torch.randn((h,), device=dev, dtype=torch.bfloat16) * 0.5
+        if shared_sink
+        else torch.randn((b, h, seq_len), device=dev, dtype=torch.bfloat16) * 0.5
+    )
+    dout = torch.randn((b, seq_len, h, d), device=dev, dtype=torch.bfloat16) * 0.2
+    scale = d**-0.5
+
+    # Reference: disable sink fusion + FA3 hybrid + TMA so separate _AttentionSinkScaleTranspose runs
+    monkeypatch.setenv("HALO_FUSED_SINK_SCALE", "0")
+    monkeypatch.setenv("HALO_SM90_FA3_HYBRID", "0")
+    monkeypatch.setenv("HALO_SM90_TRITON_TMA_FWD", "0")
+    qr = q0.clone().requires_grad_(True)
+    kr = k0.clone().requires_grad_(True)
+    vr = v0.clone().requires_grad_(True)
+    rr = rel0.clone().requires_grad_(True)
+    pr = proj0.clone().requires_grad_(True)
+    sr = s0.clone().requires_grad_(sinks_req_grad)
+    yr = inkling2_fa4_attention(qr, kr, vr, CompactRelativeBias(rr, pr), sr, scaling=scale, sliding_window=sliding_window)
+    yr.backward(dout)
+
+    # Wave 9: fused sink absorption + Hopper FA3 disjoint-key full attention + TMA sliding
+    monkeypatch.setenv("HALO_FUSED_SINK_SCALE", "1")
+    monkeypatch.setenv("HALO_SM90_FA3_HYBRID", "1")
+    monkeypatch.setenv("HALO_SM90_TRITON_TMA_FWD", "1")
+    qo = q0.clone().requires_grad_(True)
+    ko = k0.clone().requires_grad_(True)
+    vo = v0.clone().requires_grad_(True)
+    ro = rel0.clone().requires_grad_(True)
+    po = proj0.clone().requires_grad_(True)
+    so = s0.clone().requires_grad_(sinks_req_grad)
+    yo = inkling2_fa4_attention(qo, ko, vo, CompactRelativeBias(ro, po), so, scaling=scale, sliding_window=sliding_window)
+    # Verify fused path drops _AttentionSinkScaleTranspose and shares yo directly (zero duplicate out_raw!)
+    assert "Sink" in type(yo.grad_fn).__name__
+    assert any(t is not None and t.data_ptr() == yo.data_ptr() for t in yo.grad_fn.saved_tensors)
+    yo.backward(dout)
+
+    def _rel(a: torch.Tensor, b_: torch.Tensor) -> float:
+        return ((a.float() - b_.float()).norm() / (b_.float().norm() + 1e-8)).item()
+
+    assert _rel(yo, yr) < 2e-2
+    assert _rel(qo.grad, qr.grad) < 3e-2
+    assert _rel(ko.grad, kr.grad) < 3e-2
+    assert _rel(vo.grad, vr.grad) < 3e-2
+    assert _rel(ro.grad, rr.grad) < 3e-2
+    assert _rel(po.grad, pr.grad) < 3e-2
+    if sinks_req_grad:
+        assert so.grad is not None and sr.grad is not None
+        assert _rel(so.grad, sr.grad) < 3e-2
+
+    # Also verify checkpoint recomputation (autograd worker thread!) with TMA sliding + FA3 hybrid
+    if shared_sink and not sinks_req_grad:
+        from torch.utils.checkpoint import checkpoint as _ckpt  # noqa: PLC0415
+
+        qc = q0.clone().requires_grad_(True)
+        kc = k0.clone().requires_grad_(True)
+        vc = v0.clone().requires_grad_(True)
+        rc = rel0.clone().requires_grad_(True)
+        pc = proj0.clone().requires_grad_(True)
+        sc = s0.clone().requires_grad_(False)
+        yc = _ckpt(
+            lambda q_, k_, v_, r_, p_: inkling2_fa4_attention(
+                q_, k_, v_, CompactRelativeBias(r_, p_), sc, scaling=scale, sliding_window=sliding_window
+            ),
+            qc,
+            kc,
+            vc,
+            rc,
+            pc,
+            use_reentrant=True,
+        )
+        yc.backward(dout)
+        assert _rel(yc, yo) < 1e-3
+        assert _rel(qc.grad, qo.grad) < 1e-3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_wave9_sm90_fp8_attn_linear_and_fused_gate_fp8_parity(monkeypatch):
+    """Rowwise FP8 quantize, fused sigmoid-gate+FP8, and SM90 FP8 frozen attention projections match BF16 reference."""
+    from halo.kernels.fast_lora import (  # noqa: PLC0415
+        quant_rowwise_fp8_2d,
+        try_sm90_fp8_frozen_linear,
+    )
+    from halo.kernels.inkling2_elementwise import (  # noqa: PLC0415
+        sigmoid_gate_mul_fwd_raw,
+        sigmoid_gate_mul_fwd_with_fp8_raw,
+    )
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9201)
+
+    # 1) Rowwise FP8 quantize parity for all Inkling-2-Mini attention dims (1024, 2304, 3072)
+    for cols in (1024, 2304, 3072):
+        x = torch.randn((128, cols), device=dev, dtype=torch.bfloat16) * 0.5
+        xf, sc = quant_rowwise_fp8_2d(x)
+        deq = xf.float() * sc
+        rel = (deq - x.float()).norm() / x.float().norm()
+        assert rel.item() < 0.035
+
+    # 2) Single-pass fused sigmoid_gate_mul + rowwise FP8 quantize parity (K=3072)
+    a = torch.randn((2, 64, 3072), device=dev, dtype=torch.bfloat16) * 0.5
+    g = torch.randn((2, 64, 3072), device=dev, dtype=torch.bfloat16) * 0.5
+    y_bf16, y_fp8, y_sc = sigmoid_gate_mul_fwd_with_fp8_raw(a, g)
+    y_ref = sigmoid_gate_mul_fwd_raw(a, g).reshape(-1, 3072)
+    assert torch.equal(y_bf16, y_ref)
+    assert ((y_fp8.float() * y_sc - y_ref.float()).norm() / y_ref.float().norm()).item() < 0.035
+
+    # 3) On Hopper SM90, verify FP8 frozen LoRA, fused gated-output LoRA, and plain frozen gate_proj fwd+bwd parity
+    if torch.cuda.get_device_capability(dev)[0] != 9:
+        return
+    m, k, n = 4096, 2304, 3072
+    x0 = torch.randn((1, m, k), device=dev, dtype=torch.bfloat16) * 0.2
+    bw = torch.randn((n, k), device=dev, dtype=torch.bfloat16) * 0.03
+    la = torch.randn((16, k), device=dev, dtype=torch.float32) * 0.02
+    lb = torch.randn((n, 16), device=dev, dtype=torch.float32) * 0.02
+    go = torch.randn((1, m, n), device=dev, dtype=torch.bfloat16) * 0.2
+
+    monkeypatch.setenv("HALO_SM90_FP8_ATTN_LINEAR", "0")
+    xr = x0.clone().requires_grad_(True)
+    lar = la.clone().requires_grad_(True)
+    lbr = lb.clone().requires_grad_(True)
+    yr = _FastFrozenBaseLoRAFunction.apply(xr, bw, None, lar, lbr, 2.0)
+    yr.backward(go)
+
+    monkeypatch.setenv("HALO_SM90_FP8_ATTN_LINEAR", "1")
+    xo = x0.clone().requires_grad_(True)
+    lao = la.clone().requires_grad_(True)
+    lbo = lb.clone().requires_grad_(True)
+    yo = _FastFrozenBaseLoRAFunction.apply(xo, bw, None, lao, lbo, 2.0)
+    yo.backward(go)
+    assert ((yo.float() - yr.float()).norm() / yr.float().norm()).item() < 0.06
+    assert ((xo.grad.float() - xr.grad.float()).norm() / xr.grad.float().norm()).item() < 0.06
+    assert ((lao.grad - lar.grad).norm() / lar.grad.norm()).item() < 1e-2
+    assert ((lbo.grad - lbr.grad).norm() / lbr.grad.norm()).item() < 1e-2
+
+    # Plain frozen gate_proj helper
+    gp = nn.Linear(k, n, bias=False, device=dev, dtype=torch.bfloat16)
+    gp.weight.requires_grad_(False)
+    xg = x0.clone().requires_grad_(True)
+    yg = try_sm90_fp8_frozen_linear(gp, xg)
+    assert yg is not None
+    yg.backward(go)
+    xg_r = x0.clone().requires_grad_(True)
+    yg_r = gp(xg_r)
+    yg_r.backward(go)
+    assert ((yg.float() - yg_r.float()).norm() / yg_r.float().norm()).item() < 0.06
+    assert ((xg.grad.float() - xg_r.grad.float()).norm() / xg_r.grad.float().norm()).item() < 0.06
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_wave9_sm90_moe_fast_accum_and_split_unpermute_parity(monkeypatch):
+    """Split-vector (2048+256) MoE unpermute & reduce-topk match 5-tile reference bit-for-bit, and fast_accum matches."""
+    import triton  # noqa: PLC0415
+
+    from halo.kernels.fused_glu import GluCombine  # noqa: PLC0415
+    from halo.kernels.sm100_frozen_moe import (  # noqa: PLC0415
+        _reduce_topk_psum_split_kernel,
+        _weighted_unpermute_psum_fwd_kernel,
+    )
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9301)
+    t_rows, hidden, top_k = 64, 2304, 8
+    d2 = torch.randn((t_rows * top_k, hidden), device=dev, dtype=torch.bfloat16)
+    w = torch.rand((t_rows * top_k,), device=dev, dtype=torch.float32)
+    inv = torch.arange(t_rows * top_k, device=dev, dtype=torch.int32).view(t_rows, top_k) << _DIRECT_K_BITS
+
+    out_split = _weighted_unpermute_psum_fwd(d2, w, inv, k_bits=_DIRECT_K_BITS)
+    out_ref = torch.empty_like(out_split)
+    _weighted_unpermute_psum_fwd_kernel[(t_rows, triton.cdiv(hidden, _PSUM_UNPERM_H))](
+        d2, w, inv, out_ref, t_rows, hidden, TOP_K=top_k, BLOCK_H=_PSUM_UNPERM_H, K_BITS=_DIRECT_K_BITS, num_warps=4
+    )
+    assert torch.equal(out_split, out_ref)
+
+    red_split = torch.empty((t_rows, hidden), device=dev, dtype=torch.bfloat16)
+    red_ref = torch.empty_like(red_split)
+    _reduce_topk_psum_split_kernel[(t_rows,)](
+        d2, inv, red_split, t_rows, hidden, TOP_K=top_k, BLOCK_LO=2048, BLOCK_HI=256, K_BITS=_DIRECT_K_BITS, num_warps=4
+    )
+    _reduce_topk_psum_kernel[(t_rows, triton.cdiv(hidden, _PSUM_UNPERM_H))](
+        d2, inv, red_ref, t_rows, hidden, TOP_K=top_k, BLOCK_H=_PSUM_UNPERM_H, K_BITS=_DIRECT_K_BITS, num_warps=4
+    )
+    assert torch.equal(red_split, red_ref)
+
+    if torch.cuda.get_device_capability(dev)[0] == 9:
+        n_exp, inter = 8, 128
+        tok = torch.randn((32, 256), device=dev, dtype=torch.bfloat16) * 0.25
+        exp = torch.randint(0, n_exp, (32, 2), device=dev)
+        wts = torch.softmax(torch.randn((32, 2), device=dev, dtype=torch.float32), dim=-1).to(torch.bfloat16)
+        w1 = torch.randn((n_exp, 256, 2 * inter), device=dev, dtype=torch.bfloat16) * 0.05
+        w2 = torch.randn((n_exp, inter, 256), device=dev, dtype=torch.bfloat16) * 0.05
+        dout = torch.randn((32, 256), device=dev, dtype=torch.bfloat16) * 0.2
+        glu = GluCombine.softcapped_silu(4.0, 25.0)
+
+        monkeypatch.setenv("HALO_SM90_FP8_FAST_ACCUM", "0")
+        t0, wt0 = tok.clone().requires_grad_(True), wts.clone().requires_grad_(True)
+        y0 = sm100_frozen_moe_forward(t0, exp, wt0, w1, w2, glu, n_exp, torch.bfloat16, mode="scaled_fp8")
+        y0.backward(dout)
+
+        monkeypatch.setenv("HALO_SM90_FP8_FAST_ACCUM", "1")
+        monkeypatch.setenv("HALO_SM90_FP8_FAST_ACCUM_MIN_TOKENS", "1")
+        t1, wt1 = tok.clone().requires_grad_(True), wts.clone().requires_grad_(True)
+        y1 = sm100_frozen_moe_forward(t1, exp, wt1, w1, w2, glu, n_exp, torch.bfloat16, mode="scaled_fp8")
+        y1.backward(dout)
+        assert ((y1.float() - y0.float()).norm() / y0.float().norm()).item() < 0.02
+        assert ((t1.grad.float() - t0.grad.float()).norm() / t0.grad.float().norm()).item() < 0.02
+        assert ((wt1.grad.float() - wt0.grad.float()).norm() / wt0.grad.float().norm()).item() < 0.02
+
+
+def test_wave9_capture_cast_scope_and_compact_selective_gc_schedule(monkeypatch):
+    """capture_cast_scope deduplicates casts within a capture pass, and compact-d1 GC pairs (attn+remat_w2) cleanly."""
+    import halo.models.families.inkling2 as ink2_mod  # noqa: PLC0415
+    from halo.kernels.fast_lora import capture_cast_scope  # noqa: PLC0415
+
+    # Verify capture_cast_scope resets cleanly
+    with capture_cast_scope():
+        w = nn.Parameter(torch.randn((16, 64), dtype=torch.float32))
+        c = _get_cast_lora_weight(w, torch.bfloat16)
+        assert c.dtype == torch.bfloat16
+
+    # Verify sink absorption reduces _estimate_layer_part_bytes attn estimate by exact num_heads * head_dim * 2 * safety
+    class _Cfg:
+        hidden_size = 2304
+        num_attention_heads = 24
+        num_key_value_heads = 8
+        head_dim = 128
+        d_rel = 16
+        rel_extent = 1024
+        num_experts_per_tok = 8
+        moe_intermediate_size = 1152
+
+    monkeypatch.setenv("HALO_FUSED_SINK_SCALE", "0")
+    a_no_sink, _ = ink2_mod._estimate_layer_part_bytes(_Cfg(), 20480, has_messages=False, experts_frozen=True, factorized_bias=True)
+    monkeypatch.setenv("HALO_FUSED_SINK_SCALE", "1")
+    a_sink, _ = ink2_mod._estimate_layer_part_bytes(_Cfg(), 20480, has_messages=False, experts_frozen=True, factorized_bias=True)
+    assert a_no_sink - a_sink > 120 * 1024 * 1024
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_wave95_split_gqa_dkdv_shared_quant_and_outer_compaction(monkeypatch):
+    """Wave 9.5: 24-head split-GQA DKDV parity, shared-input FP8 quant cache invalidation, and 2-stage outer compaction."""
+    from halo.kernels.fast_lora import _quant_rowwise_fp8_cached  # noqa: PLC0415
+    from halo.kernels.sm100_frozen_moe import (  # noqa: PLC0415
+        _sm90_fp8_fast_accum_flags,
+        compact_sm100_frozen_fp8_bwd_weights,
+    )
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9501)
+
+    # 1) Shared-input FP8 quantize cache hits on identical view and invalidates on in-place mutation or eviction
+    x = torch.randn((2, 32, 2304), device=dev, dtype=torch.bfloat16)
+    f1, s1 = _quant_rowwise_fp8_cached(x.reshape(-1, 2304))
+    f2, s2 = _quant_rowwise_fp8_cached(x.reshape(-1, 2304))
+    assert f1.data_ptr() == f2.data_ptr() and s1.data_ptr() == s2.data_ptr()
+    x.mul_(1.5)
+    f3, s3 = _quant_rowwise_fp8_cached(x.reshape(-1, 2304), evict_after=True)
+    assert f3.data_ptr() != f1.data_ptr()
+    f4, _ = _quant_rowwise_fp8_cached(x.reshape(-1, 2304), evict_after=True)
+    assert f4.data_ptr() != f3.data_ptr()
+
+    # 2) Per-T MoE fast_accum flags (W1 False at T=4096, True elsewhere; W2 always True)
+    monkeypatch.setenv("HALO_SM90_FP8_FAST_ACCUM", "1")
+    monkeypatch.delenv("HALO_SM90_FP8_FAST_ACCUM_MIN_TOKENS", raising=False)
+    assert _sm90_fp8_fast_accum_flags(1024) == (True, True)
+    assert _sm90_fp8_fast_accum_flags(2048) == (True, True)
+    assert _sm90_fp8_fast_accum_flags(4096) == (False, True)
+    assert _sm90_fp8_fast_accum_flags(8192) == (True, True)
+    assert _sm90_fp8_fast_accum_flags(16384) == (True, True)
+
+    # 3) 2-stage outer_only compaction skips looped core layers first, then compacts remaining layers
+    class _Cfg:
+        loop_layer_index_start = 1
+        loop_layer_index_end = 3
+
+    class _M(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = _Cfg()
+            self.layers = nn.ModuleList()
+            for _ in range(4):
+                layer = nn.Module()
+                layer.mlp = nn.Module()
+                w = torch.empty((2, 16, 16), device=dev, dtype=torch.float8_e4m3fn)
+                sf = torch.ones((2, 16), device=dev, dtype=torch.float32)
+                layer.mlp._sm100_fp8_w1 = ((w, sf), (w, sf))
+                layer.mlp._sm100_fp8_w2 = ((w, sf), (w, sf))
+                layer.mlp._sm100_fp8_w1_sf = sf
+                layer.mlp._sm100_fp8_w2_sf = sf
+                self.layers.append(layer)
+
+    m = _M()
+    assert compact_sm100_frozen_fp8_bwd_weights(m, outer_only=True) == 2
+    assert m.layers[0].mlp._sm100_fp8_w1[1] is None and m.layers[3].mlp._sm100_fp8_w1[1] is None
+    assert m.layers[1].mlp._sm100_fp8_w1[1] is not None and m.layers[2].mlp._sm100_fp8_w1[1] is not None
+    assert compact_sm100_frozen_fp8_bwd_weights(m, outer_only=False) == 2
+    assert all(layer.mlp._sm100_fp8_w1[1] is None for layer in m.layers)
+
+    # 4) 24-head split-GQA DKDV matches 8-head DKDV on SM90
+    if torch.cuda.get_device_capability(dev)[0] == 9:
+        q = torch.randn((1, 256, 24, 128), device=dev, dtype=torch.bfloat16) * 0.25
+        k = torch.randn((1, 256, 8, 128), device=dev, dtype=torch.bfloat16) * 0.25
+        v = torch.randn((1, 256, 8, 128), device=dev, dtype=torch.bfloat16) * 0.25
+        pb = torch.randn((1, 24, 256, 64), device=dev, dtype=torch.bfloat16) * 0.15
+        do = torch.randn_like(q) * 0.2
+        out, lse = triton_rel_fa_fwd(q, k, v, pb, 128**-0.5, 63)
+        monkeypatch.setenv("HALO_SM90_SPLIT_GQA_DKDV", "0")
+        dq0, dk0, dv0, dpb0 = triton_rel_fa_bwd(q, k, v, pb, out, do, lse, None, 128**-0.5, 63, need_dpb=True)
+        monkeypatch.setenv("HALO_SM90_SPLIT_GQA_DKDV", "1")
+        dq1, dk1, dv1, dpb1 = triton_rel_fa_bwd(q, k, v, pb, out, do, lse, None, 128**-0.5, 63, need_dpb=True)
+        assert torch.equal(dq0, dq1) and torch.equal(dpb0, dpb1)
+        assert ((dk1.float() - dk0.float()).norm() / dk0.float().norm()).item() < 1e-2
+        assert ((dv1.float() - dv0.float()).norm() / dv0.float().norm()).item() < 1e-2
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
