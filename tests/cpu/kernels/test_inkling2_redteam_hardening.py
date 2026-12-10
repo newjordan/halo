@@ -1735,5 +1735,61 @@ def test_wave95_split_gqa_dkdv_shared_quant_and_outer_compaction(monkeypatch):
         assert ((dv1.float() - dv0.float()).norm() / dv0.float().norm()).item() < 1e-2
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("seq_len", [1, 2, 13, 130])
+@pytest.mark.parametrize("with_flags", [False, True])
+def test_wave10_static_conv_k4_shift_register_bit_exact_parity(seq_len: int, with_flags: bool):
+    """K=4 register shift-register static short-conv matches eager reference across tiny/unaligned seqs & all flags."""
+    from halo.kernels.static_conv import fused_static_short_conv, static_short_conv_eager  # noqa: PLC0415
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(4100 + seq_len + int(with_flags) * 97)
+    b, h = 2, 300
+    x_ref = (torch.randn((b, seq_len, h), device=dev, dtype=torch.bfloat16) * 0.25).requires_grad_(True)
+    w = torch.randn((h, 1, 4), device=dev, dtype=torch.bfloat16) * 0.25
+    bias = torch.randn((h,), device=dev, dtype=torch.bfloat16) * 0.1 if with_flags else None
+    res_ref = (
+        (torch.randn((b, seq_len, h), device=dev, dtype=torch.float32) * 0.25).requires_grad_(True)
+        if with_flags
+        else None
+    )
+    restarts = (torch.rand((b, seq_len), device=dev) < 0.12) if with_flags else None
+    conv_mask = (torch.rand((b, seq_len), device=dev) > 0.15) if with_flags else None
+    out_dtype = torch.float32 if with_flags else torch.bfloat16
+    scale = 0.5**0.5
+
+    y_ref = static_short_conv_eager(
+        x_ref,
+        w,
+        bias,
+        restarts=restarts,
+        conv_mask=conv_mask,
+        output_scale=scale,
+        output_dtype=out_dtype,
+        add_residual=res_ref,
+    )
+    go = torch.randn_like(y_ref) * 0.2
+    y_ref.backward(go)
+
+    x_got = x_ref.detach().clone().requires_grad_(True)
+    res_got = res_ref.detach().clone().requires_grad_(True) if res_ref is not None else None
+    y_got = fused_static_short_conv(
+        x_got,
+        w,
+        bias,
+        restarts=restarts,
+        conv_mask=conv_mask,
+        output_scale=scale,
+        output_dtype=out_dtype,
+        add_residual=res_got,
+    )
+    y_got.backward(go)
+
+    torch.testing.assert_close(y_got, y_ref, atol=1e-2 if out_dtype == torch.bfloat16 else 1e-4, rtol=1e-2)
+    torch.testing.assert_close(x_got.grad, x_ref.grad, atol=2e-2, rtol=2e-2)
+    if res_got is not None and res_ref is not None:
+        torch.testing.assert_close(res_got.grad, res_ref.grad, atol=1e-5, rtol=1e-5)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

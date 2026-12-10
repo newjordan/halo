@@ -15,6 +15,8 @@ from halo.kernels.static_conv import (
     _static_conv_bwd_dw_partial_kernel,
     _static_conv_bwd_dx_kernel,
     _static_conv_fwd_kernel,
+    _static_conv_k4_shift_bwd_dx_kernel,
+    _static_conv_k4_shift_fwd_kernel,
     static_short_conv_eager,
 )
 
@@ -167,7 +169,42 @@ def test_static_short_conv_triton_kernels_compile_for_sm100():
         },
         constexprs={"COMPUTE_BIAS": False, "HAS_RESTARTS": True, "HAS_MASK": False, "BLOCK_S": 64, "BLOCK_C": 64},
     )
-    for src in (fwd_plain, fwd_res, bwd_dx, bwd_dw):
+    fwd_k4_shift = ASTSource(
+        fn=_static_conv_k4_shift_fwd_kernel,
+        signature={**fwd_sig, "out_ptr": "*bf16"},
+        constexprs={
+            "HAS_BIAS": False,
+            "HAS_RESTARTS": True,
+            "HAS_MASK": False,
+            "HAS_ADD_RESIDUAL": False,
+            "BLOCK_S": 32,
+            "BLOCK_C": 256,
+        },
+    )
+    bwd_k4_shift = ASTSource(
+        fn=_static_conv_k4_shift_bwd_dx_kernel,
+        signature={
+            "grad_out_ptr": "*fp32",
+            "weight_ptr": "*bf16",
+            "restarts_ptr": "*u8",
+            "mask_ptr": "*u8",
+            "dx_ptr": "*bf16",
+            "d_add_residual_ptr": "*bf16",
+            "batch_size": "i32",
+            "seq_len": "i32",
+            "hidden": "i32",
+            "restart_stride_b": "i32",
+            "output_scale": "fp32",
+        },
+        constexprs={
+            "HAS_RESTARTS": True,
+            "HAS_MASK": False,
+            "WRITE_D_ADD_RESIDUAL": True,
+            "BLOCK_S": 32,
+            "BLOCK_C": 256,
+        },
+    )
+    for src in (fwd_plain, fwd_res, bwd_dx, bwd_dw, fwd_k4_shift, bwd_k4_shift):
         compiled = triton_compile(src, target=target)
         assert compiled.asm.get("cubin")
 
