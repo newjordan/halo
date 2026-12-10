@@ -1139,5 +1139,269 @@ def test_wave7_precomputed_supervised_targets_parity(mode: str):
     assert torch.equal(head_opt.weight.grad, head_ref.weight.grad)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_wave8_block_residual_q1_split_bwd_parity():
+    """Zero-waste split-vector Q=1 frozen-query backward (hidden=2304) matches fp32 eager reference."""
+    from halo.kernels.block_residual import fused_block_attention_residual  # noqa: PLC0415
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(8101)
+    b, s, m, h = 2, 37, 9, 2304
+    eps = 1e-6
+    blocks_base = torch.randn((b, s, m, h), device=dev, dtype=torch.bfloat16) * 0.5
+    partial_base = torch.randn((b, s, h), device=dev, dtype=torch.float32) * 0.5
+    queries = torch.randn((1, h), device=dev, dtype=torch.bfloat16, requires_grad=False) * 0.3
+    grad_out = torch.randn((b, s, 1, h), device=dev, dtype=torch.float32) * 0.2
+
+    b_opt = blocks_base.clone().requires_grad_(True)
+    p_opt = partial_base.clone().requires_grad_(True)
+    y_opt = fused_block_attention_residual(b_opt, p_opt, queries, eps)
+    y_opt.backward(grad_out)
+
+    b_ref = blocks_base.float().clone().requires_grad_(True)
+    p_ref = partial_base.float().clone().requires_grad_(True)
+    stacked = torch.cat([b_ref, p_ref.unsqueeze(-2)], dim=-2)
+    normed = torch.nn.functional.rms_norm(stacked, (h,), None, eps)
+    w = (normed @ queries.float().T * (h**-0.5)).softmax(dim=-2)
+    y_ref = w.transpose(-1, -2) @ normed
+    y_ref.backward(grad_out)
+
+    torch.testing.assert_close(y_opt, y_ref, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(b_opt.grad.float(), b_ref.grad, atol=1.5e-2, rtol=1.5e-2)
+    torch.testing.assert_close(p_opt.grad, p_ref.grad, atol=3e-3, rtol=3e-3)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason="SM90+ CUDA required",
+)
+@pytest.mark.parametrize("sliding_window", [1024, None])
+def test_wave8_rel_fa_sliding_and_zero_copy_view_parity(sliding_window: int | None):
+    """Coalesced DKDV, SM90 32x64/64x32 sliding tiles, and zero-copy strided [B,H,S,D] views match eager reference."""
+    from halo.models.attention.inkling2_fa4_sm100 import (  # noqa: PLC0415
+        CompactRelativeBias,
+        inkling2_fa4_attention,
+    )
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(8202 + (0 if sliding_window is None else sliding_window))
+    b, s, h, hkv, d, d_rel, ext = 1, 193, 6, 2, 128, 16, 128
+    scale = d**-0.5
+
+    # Construct contiguous [B, H, S, D] tensors so .transpose(1, 2) is strided (exercises _as_bshd_view_or_contig).
+    q_base = torch.randn((b, h, s, d), device=dev, dtype=torch.bfloat16) * 0.25
+    k_base = torch.randn((b, hkv, s, d), device=dev, dtype=torch.bfloat16) * 0.25
+    v_base = torch.randn((b, hkv, s, d), device=dev, dtype=torch.bfloat16) * 0.25
+    rel_base = torch.randn((b, h, s, d_rel), device=dev, dtype=torch.bfloat16) * 0.2
+    proj_base = torch.randn((d_rel, ext), device=dev, dtype=torch.bfloat16) * 0.2
+    sinks_base = torch.randn((h,), device=dev, dtype=torch.float32) * 0.3
+    dout = torch.randn((b, s, h, d), device=dev, dtype=torch.bfloat16) * 0.2
+
+    q_o = q_base.clone().requires_grad_(True)
+    k_o = k_base.clone().requires_grad_(True)
+    v_o = v_base.clone().requires_grad_(True)
+    rel_o = rel_base.clone().requires_grad_(True)
+    proj_o = proj_base.clone().requires_grad_(True)
+    sinks_o = sinks_base.clone().requires_grad_(True)
+    out_o = inkling2_fa4_attention(
+        q_o,
+        k_o,
+        v_o,
+        CompactRelativeBias(rel_o, proj_o),
+        sinks_o,
+        scaling=scale,
+        sliding_window=sliding_window,
+    )
+    out_o.backward(dout)
+
+    q_r = q_base.float().clone().requires_grad_(True)
+    k_r = k_base.float().clone().requires_grad_(True)
+    v_r = v_base.float().clone().requires_grad_(True)
+    rel_r = rel_base.float().clone().requires_grad_(True)
+    proj_r = proj_base.float().clone().requires_grad_(True)
+    sinks_r = sinks_base.float().clone().requires_grad_(True)
+    k_exp = k_r.repeat_interleave(h // hkv, dim=1)
+    v_exp = v_r.repeat_interleave(h // hkv, dim=1)
+    scores = (q_r @ k_exp.transpose(-2, -1)) * scale
+    pos = torch.arange(s, device=dev)
+    dist = pos[:, None] - pos[None, :]
+    pb = rel_r @ proj_r
+    in_ext = (dist >= 0) & (dist < ext)
+    scores = scores + torch.where(in_ext, pb.gather(-1, dist.clamp(0, ext - 1).expand(b, h, s, s)), 0.0)
+    mask = dist >= 0 if sliding_window is None else (dist >= 0) & (dist < sliding_window)
+    scores = scores.masked_fill(~mask, float("-inf"))
+    lse_r = scores.logsumexp(dim=-1)
+    attn = scores.softmax(dim=-1)
+    raw = attn @ v_exp
+    sink_scale = torch.sigmoid(lse_r - sinks_r[None, :, None]).unsqueeze(-1)
+    out_r = (raw * sink_scale).transpose(1, 2)
+    out_r.backward(dout.float())
+
+    torch.testing.assert_close(out_o.float(), out_r, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(q_o.grad.float(), q_r.grad, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(k_o.grad.float(), k_r.grad, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(v_o.grad.float(), v_r.grad, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(rel_o.grad.float(), rel_r.grad, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(sinks_o.grad.float(), sinks_r.grad, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] < 9
+    or not callable(getattr(torch, "_scaled_grouped_mm", None)),
+    reason="SM90+ CUDA with torch._scaled_grouped_mm required",
+)
+def test_wave8_sm90_compact_1copy_fp8_moe_and_d1_fp8_parity():
+    """SM90 1-copy compacted FP8 MoE + split-vector kernels (H=2304, I=1152) + FP8 d1 remat_w2 + BF16 restore."""
+    from halo.kernels.fused_glu import GluCombine  # noqa: PLC0415
+    from halo.kernels.sm100_frozen_moe import (  # noqa: PLC0415
+        compact_sm100_frozen_fp8_bwd_weights,
+        prepare_sm100_frozen_fp8_weights,
+        restore_sm100_frozen_bf16_weights,
+    )
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(8303)
+    num_tokens, top_k, num_experts, hidden, inter = 29, 8, 16, 2304, 1152
+    experts = torch.stack([torch.randperm(num_experts, device=dev)[:top_k] for _ in range(num_tokens)])
+    tokens_base = torch.randn((num_tokens, hidden), device=dev, dtype=torch.bfloat16) * 0.2
+    weights_base = torch.rand((num_tokens, top_k), device=dev, dtype=torch.bfloat16)
+    weights_base = (weights_base / weights_base.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
+    w1 = torch.randn((num_experts, hidden, 2 * inter), device=dev, dtype=torch.bfloat16) * (hidden**-0.5)
+    w2 = torch.randn((num_experts, inter, hidden), device=dev, dtype=torch.bfloat16) * (inter**-0.5)
+    dout = torch.randn((num_tokens, hidden), device=dev, dtype=torch.bfloat16) * 0.2
+    glu = GluCombine.softcapped_silu(10.0, 10.0)
+
+    class _DummyMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(w1.clone(), requires_grad=False)
+            self.down_proj = nn.Parameter(w2.clone(), requires_grad=False)
+
+    class _DummyLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = _DummyMLP()
+
+    class _DummyText(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([_DummyLayer()])
+
+    dummy = _DummyText()
+    assert prepare_sm100_frozen_fp8_weights(dummy, world_size=1) == 1
+    mlp = dummy.layers[0].mlp
+    if mlp._sm100_fp8_w1[0][1].ndim != 2:
+        pytest.skip("Device selected deepgemm_fp8 instead of scaled_fp8")
+
+    # 1) 2-copy baseline
+    t2 = tokens_base.clone().requires_grad_(True)
+    w2_r = weights_base.clone().requires_grad_(True)
+    set_sm100_frozen_moe_remat_w2(False)
+    y_2copy = sm100_frozen_moe_forward(
+        t2,
+        experts,
+        w2_r,
+        mlp.gate_up_proj,
+        mlp.down_proj,
+        glu,
+        num_experts,
+        torch.bfloat16,
+        mode="scaled_fp8",
+        w1_fp8=mlp._sm100_fp8_w1,
+        w2_fp8=mlp._sm100_fp8_w2,
+    )
+    y_2copy.backward(dout)
+
+    # 2) Compact to 1-copy (drops w_bwd!)
+    assert compact_sm100_frozen_fp8_bwd_weights(dummy) == 1
+    assert mlp._sm100_fp8_w1[1] is None and mlp._sm100_fp8_w2[1] is None
+    assert compact_sm100_frozen_fp8_bwd_weights(dummy) == 0  # idempotent
+
+    # 2a) 1-copy remat_w2=False: bit-identical forward, close backward via scale-folded _fp8_transpose_3d
+    t1 = tokens_base.clone().requires_grad_(True)
+    w1_r = weights_base.clone().requires_grad_(True)
+    y_1copy = sm100_frozen_moe_forward(
+        t1,
+        experts,
+        w1_r,
+        mlp.gate_up_proj,
+        mlp.down_proj,
+        glu,
+        num_experts,
+        torch.bfloat16,
+        mode="scaled_fp8",
+        w1_fp8=mlp._sm100_fp8_w1,
+        w2_fp8=mlp._sm100_fp8_w2,
+    )
+    y_1copy.backward(dout)
+    assert torch.equal(y_1copy, y_2copy)
+    assert ((w1_r.grad.float() - w2_r.grad.float()).norm() / w2_r.grad.float().norm()).item() < 0.08
+    assert ((t1.grad.float() - t2.grad.float()).norm() / t2.grad.float().norm()).item() < 0.08
+
+    # 2b) 1-copy remat_w2=True (zero-remat adjoint d_w: ONLY FP8 d1 saved; zero BF16 saved, zero a2 saved!)
+    tr = tokens_base.clone().requires_grad_(True)
+    wr = weights_base.clone().requires_grad_(True)
+    prev = set_sm100_frozen_moe_remat_w2(True)
+    try:
+        y_remat = sm100_frozen_moe_forward(
+            tr,
+            experts,
+            wr,
+            mlp.gate_up_proj,
+            mlp.down_proj,
+            glu,
+            num_experts,
+            torch.bfloat16,
+            mode="scaled_fp8",
+            w1_fp8=mlp._sm100_fp8_w1,
+            w2_fp8=mlp._sm100_fp8_w2,
+        )
+        saved_bf16 = [t for t in y_remat.grad_fn.saved_tensors if t is not None and t.dtype == torch.bfloat16]
+        saved_fp8 = [t for t in y_remat.grad_fn.saved_tensors if t is not None and t.dtype == torch.float8_e4m3fn]
+        assert len(saved_bf16) == 0  # Zero BF16 saved!
+        assert len(saved_fp8) == 1  # ONLY d1_fp8 saved (no d2, no a2_fp8)!
+        y_remat.backward(dout)
+    finally:
+        set_sm100_frozen_moe_remat_w2(prev)
+    assert torch.equal(y_remat, y_2copy)
+    assert ((wr.grad.float() - w1_r.grad.float()).norm() / w1_r.grad.float().norm()).item() < 0.05
+    assert ((tr.grad.float() - t1.grad.float()).norm() / t1.grad.float().norm()).item() < 0.05
+
+    # 3) state_dict BF16 weight restoration after 1-copy compaction
+    assert restore_sm100_frozen_bf16_weights(mlp)
+    assert mlp.gate_up_proj.untyped_storage().size() > 0
+    assert mlp.down_proj.untyped_storage().size() > 0
+    assert ((mlp.gate_up_proj.float() - w1.float()).norm() / w1.float().norm()).item() < 0.06
+    assert ((mlp.down_proj.float() - w2.float()).norm() / w2.float().norm()).item() < 0.06
+
+
+def test_wave8_selective_gc_compact_d1_fp8_tier_estimate():
+    """Compact SM90 FP8-d1 remat_w2 tier estimate is ~40% smaller than BF16-d1 and guards dummy tuples safely."""
+    import halo.models.families.inkling2 as ink2_mod  # noqa: PLC0415
+
+    class _Cfg:
+        hidden_size = 2304
+        num_experts_per_tok = 8
+        moe_intermediate_size = 1152
+
+    full_b, remat_bf16 = ink2_mod._estimate_sm100_fp8_moe_tier_bytes(_Cfg(), 16384, compact_d1_fp8=False)
+    full_b2, remat_fp8 = ink2_mod._estimate_sm100_fp8_moe_tier_bytes(_Cfg(), 16384, compact_d1_fp8=True)
+    assert full_b == full_b2
+    assert 0 < remat_fp8 < int(remat_bf16 * 0.65)
+
+    class _DummyLayer(nn.Module):
+        def __init__(self, bank):
+            super().__init__()
+            self.mlp = nn.Module()
+            self.mlp._sm100_fp8_w1 = bank
+
+    assert not ink2_mod._layer_has_compact_scaled_fp8_moe(_DummyLayer((("dummy",), ("dummy",))))
+    assert not ink2_mod._layer_has_compact_scaled_fp8_moe(
+        _DummyLayer(((torch.empty(2, 4, 4), torch.empty(2, 4)), (torch.empty(2, 4, 4), torch.empty(2, 4))))
+    )
+    assert ink2_mod._layer_has_compact_scaled_fp8_moe(_DummyLayer(((torch.empty(2, 4, 4), torch.empty(2, 4)), None)))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

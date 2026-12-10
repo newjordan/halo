@@ -47,10 +47,11 @@ _BLOCK_H = 1024
 _BLOCK_SCATTER = 1024
 _PSUM_ALIGN = 128
 _PSUM_GLU_ROWS = 16
-_PSUM_UNPERM_H = 256
+_PSUM_UNPERM_H = 512
 _PSUM_DW_H = 256
 _DIRECT_K_BITS = 4
 _DIRECT_MAX_MCAP = (1 << 27) - 1
+_FP8_ONES_SCALE_CACHE: dict[tuple[int, int, torch.device], torch.Tensor] = {}
 
 _remat_w2_local = threading.local()
 
@@ -72,13 +73,13 @@ _triton_matmul = None
 _triton_precision_config = None
 _triton_make_ragged = None
 
-# Cache of pre-packed SM100/SM90 FP8 frozen weights (fwd_op, bwd_op) keyed by (device_major, backend, param id, version).
+# Cache of pre-packed SM100/SM90 FP8 frozen weights (fwd_op, bwd_op) keyed by (backend, param id, version).
 _fp8_frozen_cache: dict[
     tuple[str, int],
     tuple[
         weakref.ref[torch.Tensor],
         int,
-        tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+        tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None],
     ],
 ] = {}
 
@@ -465,6 +466,8 @@ def _psum_place_kernel(
     src_tok_psum_ptr,
     weights_psum_ptr,
     psum_packed_inv_ptr,
+    src_exp_ptr,
+    src_slot_ptr,
     n_rows,
     n_local,
     m_cap,
@@ -475,8 +478,10 @@ def _psum_place_kernel(
     LANE_BITS: tl.constexpr,
     K_BITS: tl.constexpr,
     ROUND_BF16: tl.constexpr,
+    WRITE_SRC_EXP: tl.constexpr = False,
+    WRITE_SRC_SLOT: tl.constexpr = False,
 ):
-    """Place tokens & weights directly into 128-aligned PSUM slots and write packed ``(p << K_BITS) | orig_k`` map."""
+    """Place tokens & weights directly into PSUM/ragged slots and write packed ``(p << K_BITS) | orig_k`` map."""
     lane, slot, exists, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
     pid = tl.program_id(0).to(tl.int64)
     key = tl.where(local, expert, n_local).to(tl.int64)
@@ -493,6 +498,10 @@ def _psum_place_kernel(
     w = w_raw.to(tl.bfloat16).to(tl.float32) if ROUND_BF16 else w_raw.to(tl.float32)
     tl.store(src_tok_psum_ptr + s_dest, s_row.to(tl.int32), mask=s_local)
     tl.store(weights_psum_ptr + s_dest, w, mask=s_local)
+    if WRITE_SRC_EXP:
+        tl.store(src_exp_ptr + s_dest, s_key.to(tl.int16), mask=s_local)
+    if WRITE_SRC_SLOT:
+        tl.store(src_slot_ptr + s_dest, s_slot.to(tl.int32), mask=s_local)
 
     p_at_lane = tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
     orig_k = (lane % K_PAD).to(tl.int64)
@@ -750,25 +759,31 @@ def build_direct_psum_routing_gpu(
         src_tok_psum,
         weights_psum,
         psum_packed_inv,
+        src_tok_psum,
+        src_tok_psum,
         n_rows,
         num_experts,
         m_cap,
         LANE_BITS=_LANE_BITS,
         K_BITS=_DIRECT_K_BITS,
         ROUND_BF16=round_bf16,
+        WRITE_SRC_EXP=False,
+        WRITE_SRC_SLOT=False,
         **block,
     )
     return psum_ends, src_tok_psum, weights_psum, psum_packed_inv, m_cap
 
 
-def build_direct_ragged_routing_gpu(
+def _build_direct_ragged_routing_impl(
     experts: torch.Tensor,
     weights: torch.Tensor,
     num_experts: int,
     *,
     round_bf16: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """Fused zero-sync ``ALIGN=1`` counting-sort returning ``(offs, src_tok, weights_sorted, packed_inv, m_cap)``."""
+    with_src_exp: bool = False,
+    with_src_slot: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor | None, torch.Tensor | None]:
+    """Fused zero-sync ``ALIGN=1`` counting-sort returning ``(offs, src_tok, weights_sorted, packed_inv, m_cap, src_exp, src_slot)``."""
     n_rows, top_k = experts.shape
     device = experts.device
     m_cap = max(1, n_rows * top_k)
@@ -786,6 +801,8 @@ def build_direct_ragged_routing_gpu(
     src_tok = torch.full((m_cap,), -1, dtype=torch.int32, device=device)
     weights_sorted = torch.zeros((m_cap,), dtype=torch.float32, device=device)
     packed_inv = torch.empty((n_rows, top_k), dtype=torch.int32, device=device)
+    src_exp = torch.zeros((m_cap,), dtype=torch.int16, device=device) if with_src_exp else None
+    src_slot = torch.full((m_cap,), -1, dtype=torch.int32, device=device) if with_src_slot else None
 
     block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
     _histogram_kernel[(n_blocks,)](experts_c, hist, n_rows, num_experts, **block)
@@ -806,13 +823,31 @@ def build_direct_ragged_routing_gpu(
         src_tok,
         weights_sorted,
         packed_inv,
+        src_exp if src_exp is not None else src_tok,
+        src_slot if src_slot is not None else src_tok,
         n_rows,
         num_experts,
         m_cap,
         LANE_BITS=_LANE_BITS,
         K_BITS=_DIRECT_K_BITS,
         ROUND_BF16=round_bf16,
+        WRITE_SRC_EXP=with_src_exp,
+        WRITE_SRC_SLOT=with_src_slot,
         **block,
+    )
+    return offs, src_tok, weights_sorted, packed_inv, m_cap, src_exp, src_slot
+
+
+def build_direct_ragged_routing_gpu(
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_experts: int,
+    *,
+    round_bf16: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Fused zero-sync ``ALIGN=1`` counting-sort returning ``(offs, src_tok, weights_sorted, packed_inv, m_cap)``."""
+    offs, src_tok, weights_sorted, packed_inv, m_cap, _, _ = _build_direct_ragged_routing_impl(
+        experts, weights, num_experts, round_bf16=round_bf16, with_src_exp=False, with_src_slot=False
     )
     return offs, src_tok, weights_sorted, packed_inv, m_cap
 
@@ -958,16 +993,56 @@ def _pack_frozen_fp8_weight(
     return packed
 
 
+@triton.jit
+def _fp8_transpose_3d_kernel(src_ptr, dst_ptr, R, C, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):
+    """Coalesced 1-byte 3D matrix transpose ``[E, R, C] -> [E, C, R]`` via ``uint8`` view (~4 TB/s on H200)."""
+    pr = tl.program_id(0)
+    pc = tl.program_id(1)
+    e = tl.program_id(2).to(tl.int64)
+    r = pr * BLOCK_R + tl.arange(0, BLOCK_R)
+    c = pc * BLOCK_C + tl.arange(0, BLOCK_C)
+    base = e * R * C
+    in_mask = (r[:, None] < R) & (c[None, :] < C)
+    tile = tl.load(src_ptr + base + r[:, None].to(tl.int64) * C + c[None, :].to(tl.int64), mask=in_mask, other=0)
+    out_mask = (c[:, None] < C) & (r[None, :] < R)
+    tl.store(dst_ptr + base + c[:, None].to(tl.int64) * R + r[None, :].to(tl.int64), tl.trans(tile), mask=out_mask)
+
+
+def _fp8_transpose_3d(w_fp8: torch.Tensor) -> torch.Tensor:
+    """Transpose contiguous 3D FP8 tensor ``[E, R, C]`` -> contiguous ``[E, C, R]`` at peak HBM bandwidth."""
+    src = w_fp8.contiguous()
+    e, r, c = src.shape
+    dst_u8 = torch.empty((e, c, r), dtype=torch.uint8, device=src.device)
+    if e > 0 and r > 0 and c > 0:
+        grid = (triton.cdiv(r, 128), triton.cdiv(c, 64), e)
+        _fp8_transpose_3d_kernel[grid](src.view(torch.uint8), dst_u8, r, c, BLOCK_R=128, BLOCK_C=64, num_warps=8)
+    return dst_u8.view(src.dtype)
+
+
+def _get_fp8_ones_scale(num_experts: int, cols: int, device: torch.device) -> torch.Tensor:
+    """Cached ``[E, cols]`` all-ones float32 scale buffer for scale-folded 1-copy ``torch._scaled_grouped_mm``."""
+    key = (num_experts, cols, device)
+    cached = _FP8_ONES_SCALE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    ones = torch.ones((num_experts, cols), dtype=torch.float32, device=device)
+    if not torch.cuda.is_current_stream_capturing():
+        _FP8_ONES_SCALE_CACHE[key] = ones
+    return ones
+
+
 def _pack_scaled_fp8_frozen_weight_with_sf(
     w: torch.Tensor,
-) -> tuple[tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
+    *,
+    compact_bwd: bool = False,
+) -> tuple[tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None], torch.Tensor]:
     """Quantize frozen ``[E, K, N]`` BF16 weight to col-major channelwise FP8 operands for ``torch._scaled_grouped_mm``."""
     num_experts, k, n = w.shape
     step = max(1, (256 << 20) // max(1, 4 * k * n))
     w_enk_fp8 = torch.empty((num_experts, n, k), dtype=torch.float8_e4m3fn, device=w.device)
     sf_fwd = torch.empty((num_experts, n), dtype=torch.float32, device=w.device)
-    w_ekn_fp8 = torch.empty((num_experts, k, n), dtype=torch.float8_e4m3fn, device=w.device)
-    sf_bwd = torch.empty((num_experts, k), dtype=torch.float32, device=w.device)
+    w_ekn_fp8 = None if compact_bwd else torch.empty((num_experts, k, n), dtype=torch.float8_e4m3fn, device=w.device)
+    sf_bwd = None if compact_bwd else torch.empty((num_experts, k), dtype=torch.float32, device=w.device)
 
     for start in range(0, num_experts, step):
         stop = min(num_experts, start + step)
@@ -977,19 +1052,64 @@ def _pack_scaled_fp8_frozen_weight_with_sf(
         sf_fwd[start:stop] = s_fwd
         w_enk_fp8[start:stop] = (chunk_t / s_fwd.unsqueeze(-1)).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
 
-        s_bwd = chunk_f.abs().amax(dim=2).clamp(min=REFERENCE_AMAX_FLOOR) / E4M3_MAX
-        sf_bwd[start:stop] = s_bwd
-        w_ekn_fp8[start:stop] = (chunk_f / s_bwd.unsqueeze(-1)).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
+        if w_ekn_fp8 is not None and sf_bwd is not None:
+            s_bwd = chunk_f.abs().amax(dim=2).clamp(min=REFERENCE_AMAX_FLOOR) / E4M3_MAX
+            sf_bwd[start:stop] = s_bwd
+            w_ekn_fp8[start:stop] = (chunk_f / s_bwd.unsqueeze(-1)).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
         del chunk_f, chunk_t
 
+    if w_ekn_fp8 is None or sf_bwd is None:
+        return ((w_enk_fp8.transpose(-2, -1), sf_fwd), None), sf_fwd
     return ((w_enk_fp8.transpose(-2, -1), sf_fwd), (w_ekn_fp8.transpose(-2, -1), sf_bwd)), sf_bwd
 
 
 def _pack_scaled_fp8_frozen_weight(
     w: torch.Tensor,
-) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
-    packed, _ = _pack_scaled_fp8_frozen_weight_with_sf(w)
+    *,
+    compact_bwd: bool = False,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None]:
+    packed, _ = _pack_scaled_fp8_frozen_weight_with_sf(w, compact_bwd=compact_bwd)
     return packed
+
+
+def compact_sm100_frozen_fp8_bwd_weights(text_model: nn.Module) -> int:
+    """Drop duplicated backward FP8 weight banks on SM90 ``scaled_fp8`` layers (+22.8 GiB HBM on Inkling-2-Mini).
+
+    Backward reconstructs the transposed operand on the fly via ``_fp8_transpose_3d`` while folding ``sf_fwd`` into the
+    upstream gradient quantization pass, keeping forward bit-identical and backward strictly 1-copy quantized.
+    """
+    if not env_flag("HALO_SM90_COMPACT_FP8_BWD", True):
+        return 0
+    layers = getattr(text_model, "layers", None)
+    if layers is None:
+        return 0
+    compacted = 0
+    for layer in layers:
+        mlp = getattr(layer, "mlp", None)
+        if mlp is None:
+            continue
+        did = False
+        for fp8_attr, sf_attr in (("_sm100_fp8_w1", "_sm100_fp8_w1_sf"), ("_sm100_fp8_w2", "_sm100_fp8_w2_sf")):
+            packed = getattr(mlp, fp8_attr, None)
+            if (
+                packed is not None
+                and len(packed) == 2
+                and packed[1] is not None
+                and len(packed[0]) == 2
+                and isinstance(packed[0][0], torch.Tensor)
+                and isinstance(packed[0][1], torch.Tensor)
+                and packed[0][1].ndim == 2
+            ):
+                fwd_mat, sf_fwd = packed[0]
+                setattr(mlp, fp8_attr, ((fwd_mat, sf_fwd), None))
+                setattr(mlp, sf_attr, sf_fwd)
+                _get_fp8_ones_scale(fwd_mat.shape[0], fwd_mat.shape[1], fwd_mat.device)
+                did = True
+        if did:
+            compacted += 1
+    if compacted > 0 and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return compacted
 
 
 def dequantize_sm100_fp8_weight(data: torch.Tensor, sf: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -1018,8 +1138,11 @@ def restore_sm100_frozen_bf16_weights(mlp: nn.Module) -> bool:
         sf = getattr(mlp, sf_attr, None)
         if packed is None or sf is None:
             continue
-        data_ekn = packed[1][0].transpose(-2, -1) if sf.ndim == 2 else packed[1][0]
-        deq = dequantize_sm100_fp8_weight(data_ekn, sf, w.dtype)
+        if packed[1] is None:
+            deq = (packed[0][0].to(torch.float32) * packed[0][1].unsqueeze(1)).to(w.dtype).contiguous()
+        else:
+            data_ekn = packed[1][0].transpose(-2, -1) if sf.ndim == 2 else packed[1][0]
+            deq = dequantize_sm100_fp8_weight(data_ekn, sf, w.dtype).contiguous()
         w.data.untyped_storage().resize_(deq.untyped_storage().nbytes())
         w.data.copy_(deq)
         restored = True
@@ -1034,7 +1157,7 @@ def _get_cached_fp8_frozen_weight(
     w: torch.Tensor,
     *,
     backend: str = "deepgemm_fp8",
-) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None]:
     key = (backend, id(w))
     ver = w._version
     hit = _fp8_frozen_cache.get(key)
@@ -1047,7 +1170,12 @@ def _get_cached_fp8_frozen_weight(
     return op
 
 
-def prepare_sm100_frozen_fp8_weights(text_model: nn.Module, *, world_size: int = 1) -> int:
+def prepare_sm100_frozen_fp8_weights(
+    text_model: nn.Module,
+    *,
+    world_size: int = 1,
+    compact_bwd: bool = False,
+) -> int:
     """Quantize frozen Inkling-2 MoE BF16 weights once into SM100/SM90 FP8 banks and release redundant BF16 storage."""
     if sm100_frozen_moe_mode() not in ("deepgemm_fp8", "scaled_fp8") or world_size > 1:
         return 0
@@ -1086,9 +1214,20 @@ def prepare_sm100_frozen_fp8_weights(text_model: nn.Module, *, world_size: int =
         backend = _resolve_frozen_moe_backend(w1.device, w1, w2)
         if backend not in ("deepgemm_fp8", "scaled_fp8"):
             continue
-        packer = _pack_scaled_fp8_frozen_weight_with_sf if backend == "scaled_fp8" else _pack_frozen_fp8_weight_with_sf
-        mlp._sm100_fp8_w1, mlp._sm100_fp8_w1_sf = packer(w1)
-        mlp._sm100_fp8_w2, mlp._sm100_fp8_w2_sf = packer(w2)
+        if backend == "scaled_fp8":
+            use_compact = compact_bwd and env_flag("HALO_SM90_COMPACT_FP8_BWD", True)
+            mlp._sm100_fp8_w1, mlp._sm100_fp8_w1_sf = _pack_scaled_fp8_frozen_weight_with_sf(
+                w1, compact_bwd=use_compact
+            )
+            mlp._sm100_fp8_w2, mlp._sm100_fp8_w2_sf = _pack_scaled_fp8_frozen_weight_with_sf(
+                w2, compact_bwd=use_compact
+            )
+            if use_compact:
+                _get_fp8_ones_scale(w1.shape[0], w1.shape[1], w1.device)
+                _get_fp8_ones_scale(w2.shape[0], w2.shape[1], w2.device)
+        else:
+            mlp._sm100_fp8_w1, mlp._sm100_fp8_w1_sf = _pack_frozen_fp8_weight_with_sf(w1)
+            mlp._sm100_fp8_w2, mlp._sm100_fp8_w2_sf = _pack_frozen_fp8_weight_with_sf(w2)
         if not getattr(mlp, "_sm100_fp8_state_dict_hook_registered", False):
             mlp.register_state_dict_pre_hook(_restore_bf16_state_dict_pre_hook)
             mlp._sm100_fp8_state_dict_hook_registered = True
@@ -1641,7 +1780,8 @@ def warm_sm100_frozen_moe_kernels(
         w1 = torch.zeros((min(num_experts, 4), hidden, 2 * intermediate), device=device, dtype=torch.bfloat16)
         w2 = torch.zeros((min(num_experts, 4), intermediate, hidden), device=device, dtype=torch.bfloat16)
         e_warm = min(num_experts, 4)
-        if not supports_sm100_frozen_moe(tok.detach(), w1, w2):
+        backend = _resolve_frozen_moe_backend(device, w1, w2)
+        if backend == "off":
             return
         for remat in (False, True):
             prev = set_sm100_frozen_moe_remat_w2(remat)
@@ -1652,6 +1792,22 @@ def warm_sm100_frozen_moe_kernels(
                 wts.grad = None
             finally:
                 set_sm100_frozen_moe_remat_w2(prev)
+        if backend == "scaled_fp8" and env_flag("HALO_SM90_COMPACT_FP8_BWD", True):
+            w1_compact = _pack_scaled_fp8_frozen_weight(w1, compact_bwd=True)
+            w2_compact = _pack_scaled_fp8_frozen_weight(w2, compact_bwd=True)
+            _get_fp8_ones_scale(num_experts, hidden, device)
+            _get_fp8_ones_scale(num_experts, intermediate, device)
+            for remat in (False, True):
+                prev = set_sm100_frozen_moe_remat_w2(remat)
+                try:
+                    out = sm100_frozen_moe_forward(
+                        tok, exp, wts, w1, w2, glu, e_warm, torch.bfloat16, w1_fp8=w1_compact, w2_fp8=w2_compact
+                    )
+                    out.sum().backward()
+                    tok.grad = None
+                    wts.grad = None
+                finally:
+                    set_sm100_frozen_moe_remat_w2(prev)
 
 
 # ---------------------------------------------------------------------------
@@ -1664,6 +1820,8 @@ def _gather_cast_rowwise_fp8_kernel(
     src_ptr,
     src_tok_ptr,
     weights_ptr,
+    src_exp_ptr,
+    w_scale_ptr,
     out_fp8_ptr,
     out_scale_ptr,
     m_cap,
@@ -1672,9 +1830,10 @@ def _gather_cast_rowwise_fp8_kernel(
     FMAX: tl.constexpr,
     BLOCK_C: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
+    HAS_W_SCALE: tl.constexpr,
     SINGLE_PASS: tl.constexpr,
 ):
-    """Fused ``src[src_tok] (* weight)`` gather + 1D rowwise float32-scaled FP8 cast (1 CTA per row, 0 padding)."""
+    """Fused ``src[src_tok] (* weight) (* w_scale[exp])`` gather + 1D rowwise float32-scaled FP8 cast."""
     r = tl.program_id(0).to(tl.int64)
     if r >= m_cap:
         return
@@ -1689,12 +1848,15 @@ def _gather_cast_rowwise_fp8_kernel(
         return
 
     w = tl.load(weights_ptr + r).to(tl.float32) if HAS_WEIGHT else 1.0
+    exp = tl.load(src_exp_ptr + r).to(tl.int64) if HAS_W_SCALE else 0
     if SINGLE_PASS:
         c = tl.arange(0, BLOCK_C)
         in_c = c < cols
         x = tl.load(src_ptr + tok * cols + c, mask=in_c, other=0.0).to(tl.float32)
         if HAS_WEIGHT:
             x = x * w
+        if HAS_W_SCALE:
+            x = x * tl.load(w_scale_ptr + exp * cols + c, mask=in_c, other=0.0).to(tl.float32)
         amax = tl.maximum(tl.max(tl.where(in_c, tl.abs(x), 0.0), axis=0), FLOOR)
         scale = amax / FMAX
         inv_scale = FMAX / amax
@@ -1709,6 +1871,8 @@ def _gather_cast_rowwise_fp8_kernel(
             x = tl.load(src_ptr + tok * cols + c, mask=in_c, other=0.0).to(tl.float32)
             if HAS_WEIGHT:
                 x = x * w
+            if HAS_W_SCALE:
+                x = x * tl.load(w_scale_ptr + exp * cols + c, mask=in_c, other=0.0).to(tl.float32)
             amax = tl.maximum(amax, tl.max(tl.where(in_c, tl.abs(x), 0.0), axis=0))
         scale = amax / FMAX
         inv_scale = FMAX / amax
@@ -1719,8 +1883,67 @@ def _gather_cast_rowwise_fp8_kernel(
             x = tl.load(src_ptr + tok * cols + c, mask=in_c, other=0.0).to(tl.float32)
             if HAS_WEIGHT:
                 x = x * w
+            if HAS_W_SCALE:
+                x = x * tl.load(w_scale_ptr + exp * cols + c, mask=in_c, other=0.0).to(tl.float32)
             q = tl.clamp(x * inv_scale, -FMAX, FMAX).to(tl.float8e4nv)
             tl.store(out_fp8_ptr + r * cols + c, q, mask=in_c)
+
+
+@triton.jit(do_not_specialize=["m_cap"])
+def _gather_cast_rowwise_fp8_split_kernel(
+    src_ptr,
+    src_tok_ptr,
+    weights_ptr,
+    src_exp_ptr,
+    w_scale_ptr,
+    out_fp8_ptr,
+    out_scale_ptr,
+    m_cap,
+    cols,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    HAS_W_SCALE: tl.constexpr,
+):
+    """Zero-waste split-vector gather + rowwise FP8 cast (exact ``2048 + 256`` for ``cols=2304``)."""
+    r = tl.program_id(0).to(tl.int64)
+    if r >= m_cap:
+        return
+    c0 = tl.arange(0, BLOCK_LO)
+    c1 = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    in1 = c1 < cols
+    tok = tl.load(src_tok_ptr + r).to(tl.int64)
+    if tok < 0:
+        tl.store(out_fp8_ptr + r * cols + c0, tl.zeros([BLOCK_LO], dtype=tl.float32).to(tl.float8e4nv))
+        tl.store(out_fp8_ptr + r * cols + c1, tl.zeros([BLOCK_HI], dtype=tl.float32).to(tl.float8e4nv), mask=in1)
+        tl.store(out_scale_ptr + r, 1.0)
+        return
+
+    src_base = tok * cols
+    x0 = tl.load(src_ptr + src_base + c0).to(tl.float32)
+    x1 = tl.load(src_ptr + src_base + c1, mask=in1, other=0.0).to(tl.float32)
+    if HAS_WEIGHT:
+        w = tl.load(weights_ptr + r).to(tl.float32)
+        x0 = x0 * w
+        x1 = x1 * w
+    if HAS_W_SCALE:
+        exp = tl.load(src_exp_ptr + r).to(tl.int64)
+        ws_base = exp * cols
+        x0 = x0 * tl.load(w_scale_ptr + ws_base + c0).to(tl.float32)
+        x1 = x1 * tl.load(w_scale_ptr + ws_base + c1, mask=in1, other=0.0).to(tl.float32)
+
+    amax = tl.maximum(
+        tl.maximum(tl.max(tl.abs(x0), axis=0), tl.max(tl.where(in1, tl.abs(x1), 0.0), axis=0)),
+        FLOOR,
+    )
+    scale = amax / FMAX
+    inv_scale = FMAX / amax
+    out_base = r * cols
+    tl.store(out_fp8_ptr + out_base + c0, tl.clamp(x0 * inv_scale, -FMAX, FMAX).to(tl.float8e4nv))
+    tl.store(out_fp8_ptr + out_base + c1, tl.clamp(x1 * inv_scale, -FMAX, FMAX).to(tl.float8e4nv), mask=in1)
+    tl.store(out_scale_ptr + r, scale)
 
 
 @triton.jit(do_not_specialize=["m_cap"])
@@ -1729,6 +1952,8 @@ def _softcapped_glu_cast_rowwise_fp8_kernel(
     src_tok_ptr,
     out_fp8_ptr,
     out_scale_ptr,
+    d1_fp8_ptr,
+    d1_scale_ptr,
     m_cap,
     inter,
     gate_cap,
@@ -1739,27 +1964,47 @@ def _softcapped_glu_cast_rowwise_fp8_kernel(
     FMAX: tl.constexpr,
     BLOCK_I: tl.constexpr,
     SINGLE_PASS: tl.constexpr,
+    SAVE_D1_FP8: tl.constexpr,
 ):
-    """Fused softcapped SwiGLU + 1D rowwise float32-scaled FP8 cast (zero BF16 ``glu_out`` buffer)."""
+    """Fused softcapped SwiGLU + 1D rowwise FP8 cast (with optional fused FP8 ``d1`` save for ``remat_w2``)."""
     r = tl.program_id(0).to(tl.int64)
     if r >= m_cap:
         return
+    row_2i = r * (2 * inter)
     tok = tl.load(src_tok_ptr + r).to(tl.int64)
     if tok < 0:
         for start in range(0, inter, BLOCK_I):
             c = start + tl.arange(0, BLOCK_I)
-            tl.store(
-                out_fp8_ptr + r * inter + c, tl.zeros([BLOCK_I], dtype=tl.float32).to(tl.float8e4nv), mask=c < inter
-            )
+            in_c = c < inter
+            z = tl.zeros([BLOCK_I], dtype=tl.float32).to(tl.float8e4nv)
+            tl.store(out_fp8_ptr + r * inter + c, z, mask=in_c)
+            if SAVE_D1_FP8:
+                tl.store(d1_fp8_ptr + row_2i + c, z, mask=in_c)
+                tl.store(d1_fp8_ptr + row_2i + inter + c, z, mask=in_c)
         tl.store(out_scale_ptr + r, 1.0)
+        if SAVE_D1_FP8:
+            tl.store(d1_scale_ptr + r * 2, 1.0)
+            tl.store(d1_scale_ptr + r * 2 + 1, 1.0)
         return
 
-    row_2i = r * (2 * inter)
     if SINGLE_PASS:
         c = tl.arange(0, BLOCK_I)
         in_c = c < inter
         gate = tl.load(gate_up_ptr + row_2i + c, mask=in_c, other=0.0).to(tl.float32)
         up = tl.load(gate_up_ptr + row_2i + inter + c, mask=in_c, other=0.0).to(tl.float32)
+        if SAVE_D1_FP8:
+            amax_g = tl.maximum(tl.max(tl.where(in_c, tl.abs(gate), 0.0), axis=0), FLOOR)
+            sg = amax_g / FMAX
+            inv_sg = FMAX / amax_g
+            tl.store(d1_fp8_ptr + row_2i + c, tl.clamp(gate * inv_sg, -FMAX, FMAX).to(tl.float8e4nv), mask=in_c)
+            tl.store(d1_scale_ptr + r * 2, sg)
+
+            amax_u = tl.maximum(tl.max(tl.where(in_c, tl.abs(up), 0.0), axis=0), FLOOR)
+            su = amax_u / FMAX
+            inv_su = FMAX / amax_u
+            tl.store(d1_fp8_ptr + row_2i + inter + c, tl.clamp(up * inv_su, -FMAX, FMAX).to(tl.float8e4nv), mask=in_c)
+            tl.store(d1_scale_ptr + r * 2 + 1, su)
+
         g_cap = gate_cap * _fast_tanh(gate * inv_gate_cap)
         u_cap = up_cap * _fast_tanh(up * inv_up_cap)
         y = tl.where(in_c, g_cap * tl.sigmoid(gate) * u_cap, 0.0)
@@ -1771,11 +2016,16 @@ def _softcapped_glu_cast_rowwise_fp8_kernel(
         tl.store(out_scale_ptr + r, scale)
     else:
         amax = tl.full((), FLOOR, dtype=tl.float32)
+        amax_g = tl.full((), FLOOR, dtype=tl.float32)
+        amax_u = tl.full((), FLOOR, dtype=tl.float32)
         for start in range(0, inter, BLOCK_I):
             c = start + tl.arange(0, BLOCK_I)
             in_c = c < inter
             gate = tl.load(gate_up_ptr + row_2i + c, mask=in_c, other=0.0).to(tl.float32)
             up = tl.load(gate_up_ptr + row_2i + inter + c, mask=in_c, other=0.0).to(tl.float32)
+            if SAVE_D1_FP8:
+                amax_g = tl.maximum(amax_g, tl.max(tl.where(in_c, tl.abs(gate), 0.0), axis=0))
+                amax_u = tl.maximum(amax_u, tl.max(tl.where(in_c, tl.abs(up), 0.0), axis=0))
             y = tl.where(
                 in_c,
                 (gate_cap * _fast_tanh(gate * inv_gate_cap))
@@ -1787,11 +2037,21 @@ def _softcapped_glu_cast_rowwise_fp8_kernel(
         scale = amax / FMAX
         inv_scale = FMAX / amax
         tl.store(out_scale_ptr + r, scale)
+        inv_sg = FMAX / amax_g
+        inv_su = FMAX / amax_u
+        if SAVE_D1_FP8:
+            tl.store(d1_scale_ptr + r * 2, amax_g / FMAX)
+            tl.store(d1_scale_ptr + r * 2 + 1, amax_u / FMAX)
         for start in range(0, inter, BLOCK_I):
             c = start + tl.arange(0, BLOCK_I)
             in_c = c < inter
             gate = tl.load(gate_up_ptr + row_2i + c, mask=in_c, other=0.0).to(tl.float32)
             up = tl.load(gate_up_ptr + row_2i + inter + c, mask=in_c, other=0.0).to(tl.float32)
+            if SAVE_D1_FP8:
+                tl.store(d1_fp8_ptr + row_2i + c, tl.clamp(gate * inv_sg, -FMAX, FMAX).to(tl.float8e4nv), mask=in_c)
+                tl.store(
+                    d1_fp8_ptr + row_2i + inter + c, tl.clamp(up * inv_su, -FMAX, FMAX).to(tl.float8e4nv), mask=in_c
+                )
             y = (
                 (gate_cap * _fast_tanh(gate * inv_gate_cap))
                 * tl.sigmoid(gate)
@@ -1802,10 +2062,98 @@ def _softcapped_glu_cast_rowwise_fp8_kernel(
 
 
 @triton.jit(do_not_specialize=["m_cap"])
+def _softcapped_glu_cast_rowwise_fp8_split_kernel(
+    gate_up_ptr,
+    src_tok_ptr,
+    out_fp8_ptr,
+    out_scale_ptr,
+    d1_fp8_ptr,
+    d1_scale_ptr,
+    m_cap,
+    inter,
+    gate_cap,
+    inv_gate_cap,
+    up_cap,
+    inv_up_cap,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+    SAVE_D1_FP8: tl.constexpr,
+):
+    """Zero-waste split-vector softcapped SwiGLU + rowwise FP8 cast (exact ``1024 + 128`` for ``inter=1152``)."""
+    r = tl.program_id(0).to(tl.int64)
+    if r >= m_cap:
+        return
+    row_2i = r * (2 * inter)
+    c0 = tl.arange(0, BLOCK_LO)
+    c1 = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    in1 = c1 < inter
+    tok = tl.load(src_tok_ptr + r).to(tl.int64)
+    if tok < 0:
+        z0 = tl.zeros([BLOCK_LO], dtype=tl.float32).to(tl.float8e4nv)
+        z1 = tl.zeros([BLOCK_HI], dtype=tl.float32).to(tl.float8e4nv)
+        tl.store(out_fp8_ptr + r * inter + c0, z0)
+        tl.store(out_fp8_ptr + r * inter + c1, z1, mask=in1)
+        tl.store(out_scale_ptr + r, 1.0)
+        if SAVE_D1_FP8:
+            tl.store(d1_fp8_ptr + row_2i + c0, z0)
+            tl.store(d1_fp8_ptr + row_2i + c1, z1, mask=in1)
+            tl.store(d1_fp8_ptr + row_2i + inter + c0, z0)
+            tl.store(d1_fp8_ptr + row_2i + inter + c1, z1, mask=in1)
+            tl.store(d1_scale_ptr + r * 2, 1.0)
+            tl.store(d1_scale_ptr + r * 2 + 1, 1.0)
+        return
+
+    gate0 = tl.load(gate_up_ptr + row_2i + c0).to(tl.float32)
+    gate1 = tl.load(gate_up_ptr + row_2i + c1, mask=in1, other=0.0).to(tl.float32)
+    up0 = tl.load(gate_up_ptr + row_2i + inter + c0).to(tl.float32)
+    up1 = tl.load(gate_up_ptr + row_2i + inter + c1, mask=in1, other=0.0).to(tl.float32)
+
+    if SAVE_D1_FP8:
+        amax_g = tl.maximum(
+            tl.maximum(tl.max(tl.abs(gate0), axis=0), tl.max(tl.where(in1, tl.abs(gate1), 0.0), axis=0)), FLOOR
+        )
+        sg = amax_g / FMAX
+        inv_sg = FMAX / amax_g
+        tl.store(d1_fp8_ptr + row_2i + c0, tl.clamp(gate0 * inv_sg, -FMAX, FMAX).to(tl.float8e4nv))
+        tl.store(d1_fp8_ptr + row_2i + c1, tl.clamp(gate1 * inv_sg, -FMAX, FMAX).to(tl.float8e4nv), mask=in1)
+        tl.store(d1_scale_ptr + r * 2, sg)
+
+        amax_u = tl.maximum(
+            tl.maximum(tl.max(tl.abs(up0), axis=0), tl.max(tl.where(in1, tl.abs(up1), 0.0), axis=0)), FLOOR
+        )
+        su = amax_u / FMAX
+        inv_su = FMAX / amax_u
+        tl.store(d1_fp8_ptr + row_2i + inter + c0, tl.clamp(up0 * inv_su, -FMAX, FMAX).to(tl.float8e4nv))
+        tl.store(d1_fp8_ptr + row_2i + inter + c1, tl.clamp(up1 * inv_su, -FMAX, FMAX).to(tl.float8e4nv), mask=in1)
+        tl.store(d1_scale_ptr + r * 2 + 1, su)
+
+    y0 = (gate_cap * _fast_tanh(gate0 * inv_gate_cap)) * tl.sigmoid(gate0) * (up_cap * _fast_tanh(up0 * inv_up_cap))
+    y1 = tl.where(
+        in1,
+        (gate_cap * _fast_tanh(gate1 * inv_gate_cap)) * tl.sigmoid(gate1) * (up_cap * _fast_tanh(up1 * inv_up_cap)),
+        0.0,
+    )
+    amax = tl.maximum(tl.maximum(tl.max(tl.abs(y0), axis=0), tl.max(tl.abs(y1), axis=0)), FLOOR)
+    scale = amax / FMAX
+    inv_scale = FMAX / amax
+    tl.store(out_fp8_ptr + r * inter + c0, tl.clamp(y0 * inv_scale, -FMAX, FMAX).to(tl.float8e4nv))
+    tl.store(out_fp8_ptr + r * inter + c1, tl.clamp(y1 * inv_scale, -FMAX, FMAX).to(tl.float8e4nv), mask=in1)
+    tl.store(out_scale_ptr + r, scale)
+
+
+@triton.jit(do_not_specialize=["m_cap"])
 def _softcapped_glu_bwd_cast_rowwise_fp8_kernel(
     gate_up_ptr,
     d_glu_ptr,
     src_tok_ptr,
+    d1_scale_ptr,
+    src_exp_ptr,
+    w_scale_ptr,
+    weights_sorted_ptr,
+    src_slot_ptr,
+    d_weights_ptr,
     out_fp8_ptr,
     out_scale_ptr,
     m_cap,
@@ -1818,8 +2166,13 @@ def _softcapped_glu_bwd_cast_rowwise_fp8_kernel(
     FMAX: tl.constexpr,
     BLOCK_I: tl.constexpr,
     SINGLE_PASS: tl.constexpr,
+    D1_IS_FP8: tl.constexpr,
+    HAS_W_SCALE: tl.constexpr,
+    MUL_ROUTER_W: tl.constexpr = False,
+    COMPUTE_DW: tl.constexpr = False,
+    ROUND_DW_BF16: tl.constexpr = True,
 ):
-    """Fused softcapped SwiGLU backward + joint 2*inter 1D rowwise FP8 cast (zero BF16 ``d_gate_up`` buffer)."""
+    """Fused softcapped SwiGLU backward + adjoint router-weight grad + joint 2*inter rowwise FP8 cast."""
     r = tl.program_id(0).to(tl.int64)
     if r >= m_cap:
         return
@@ -1834,20 +2187,47 @@ def _softcapped_glu_bwd_cast_rowwise_fp8_kernel(
         tl.store(out_scale_ptr + r, 1.0)
         return
 
+    sg = tl.load(d1_scale_ptr + r * 2).to(tl.float32) if D1_IS_FP8 else 1.0
+    su = tl.load(d1_scale_ptr + r * 2 + 1).to(tl.float32) if D1_IS_FP8 else 1.0
+    exp = tl.load(src_exp_ptr + r).to(tl.int64) if HAS_W_SCALE else 0
+    w_base = exp * (2 * inter)
+    rw = tl.load(weights_sorted_ptr + r).to(tl.float32) if MUL_ROUTER_W else 1.0
+
     if SINGLE_PASS:
         c = tl.arange(0, BLOCK_I)
         in_c = c < inter
         gate = tl.load(gate_up_ptr + row_2i + c, mask=in_c, other=0.0).to(tl.float32)
         up = tl.load(gate_up_ptr + row_2i + inter + c, mask=in_c, other=0.0).to(tl.float32)
-        dy = tl.load(d_glu_ptr + r * inter + c, mask=in_c, other=0.0).to(tl.float32)
+        if D1_IS_FP8:
+            gate = gate * sg
+            up = up * su
+        u_glu = tl.load(d_glu_ptr + r * inter + c, mask=in_c, other=0.0).to(tl.float32)
 
         tg = _fast_tanh(gate * inv_gate_cap)
         tu = _fast_tanh(up * inv_up_cap)
         g_cap = gate_cap * tg
         u_cap = up_cap * tu
         sig = tl.sigmoid(gate)
-        d_gate = tl.where(in_c, dy * u_cap * ((1.0 - tg * tg) * sig + g_cap * sig * (1.0 - sig)), 0.0)
-        d_up = tl.where(in_c, dy * (g_cap * sig) * (1.0 - tu * tu), 0.0)
+        gs = g_cap * sig
+
+        if COMPUTE_DW:
+            y = tl.where(in_c, gs * u_cap, 0.0)
+            dw_val = tl.sum(u_glu * y, axis=0)
+            s_slot = tl.load(src_slot_ptr + r).to(tl.int64)
+            if s_slot >= 0:
+                dw_out = (
+                    dw_val.to(tl.bfloat16).to(d_weights_ptr.dtype.element_ty)
+                    if ROUND_DW_BF16
+                    else dw_val.to(d_weights_ptr.dtype.element_ty)
+                )
+                tl.store(d_weights_ptr + s_slot, dw_out)
+
+        dy = u_glu * rw if MUL_ROUTER_W else u_glu
+        d_gate = tl.where(in_c, dy * u_cap * ((1.0 - tg * tg) * sig + gs * (1.0 - sig)), 0.0)
+        d_up = tl.where(in_c, dy * gs * (1.0 - tu * tu), 0.0)
+        if HAS_W_SCALE:
+            d_gate = d_gate * tl.load(w_scale_ptr + w_base + c, mask=in_c, other=0.0).to(tl.float32)
+            d_up = d_up * tl.load(w_scale_ptr + w_base + inter + c, mask=in_c, other=0.0).to(tl.float32)
 
         amax = tl.maximum(tl.maximum(tl.max(tl.abs(d_gate), axis=0), tl.max(tl.abs(d_up), axis=0)), FLOOR)
         scale = amax / FMAX
@@ -1859,20 +2239,40 @@ def _softcapped_glu_bwd_cast_rowwise_fp8_kernel(
         tl.store(out_scale_ptr + r, scale)
     else:
         amax = tl.full((), FLOOR, dtype=tl.float32)
+        dw_acc = tl.full((), 0.0, dtype=tl.float32)
         for start in range(0, inter, BLOCK_I):
             c = start + tl.arange(0, BLOCK_I)
             in_c = c < inter
             gate = tl.load(gate_up_ptr + row_2i + c, mask=in_c, other=0.0).to(tl.float32)
             up = tl.load(gate_up_ptr + row_2i + inter + c, mask=in_c, other=0.0).to(tl.float32)
-            dy = tl.load(d_glu_ptr + r * inter + c, mask=in_c, other=0.0).to(tl.float32)
+            if D1_IS_FP8:
+                gate = gate * sg
+                up = up * su
+            u_glu = tl.load(d_glu_ptr + r * inter + c, mask=in_c, other=0.0).to(tl.float32)
             tg = _fast_tanh(gate * inv_gate_cap)
             tu = _fast_tanh(up * inv_up_cap)
             g_cap = gate_cap * tg
             u_cap = up_cap * tu
             sig = tl.sigmoid(gate)
-            dg = tl.where(in_c, dy * u_cap * ((1.0 - tg * tg) * sig + g_cap * sig * (1.0 - sig)), 0.0)
-            du = tl.where(in_c, dy * (g_cap * sig) * (1.0 - tu * tu), 0.0)
+            gs = g_cap * sig
+            if COMPUTE_DW:
+                dw_acc += tl.sum(u_glu * tl.where(in_c, gs * u_cap, 0.0), axis=0)
+            dy = u_glu * rw if MUL_ROUTER_W else u_glu
+            dg = tl.where(in_c, dy * u_cap * ((1.0 - tg * tg) * sig + gs * (1.0 - sig)), 0.0)
+            du = tl.where(in_c, dy * gs * (1.0 - tu * tu), 0.0)
+            if HAS_W_SCALE:
+                dg = dg * tl.load(w_scale_ptr + w_base + c, mask=in_c, other=0.0).to(tl.float32)
+                du = du * tl.load(w_scale_ptr + w_base + inter + c, mask=in_c, other=0.0).to(tl.float32)
             amax = tl.maximum(amax, tl.maximum(tl.max(tl.abs(dg), axis=0), tl.max(tl.abs(du), axis=0)))
+        if COMPUTE_DW:
+            s_slot = tl.load(src_slot_ptr + r).to(tl.int64)
+            if s_slot >= 0:
+                dw_out = (
+                    dw_acc.to(tl.bfloat16).to(d_weights_ptr.dtype.element_ty)
+                    if ROUND_DW_BF16
+                    else dw_acc.to(d_weights_ptr.dtype.element_ty)
+                )
+                tl.store(d_weights_ptr + s_slot, dw_out)
         scale = amax / FMAX
         inv_scale = FMAX / amax
         tl.store(out_scale_ptr + r, scale)
@@ -1881,18 +2281,149 @@ def _softcapped_glu_bwd_cast_rowwise_fp8_kernel(
             in_c = c < inter
             gate = tl.load(gate_up_ptr + row_2i + c, mask=in_c, other=0.0).to(tl.float32)
             up = tl.load(gate_up_ptr + row_2i + inter + c, mask=in_c, other=0.0).to(tl.float32)
-            dy = tl.load(d_glu_ptr + r * inter + c, mask=in_c, other=0.0).to(tl.float32)
+            if D1_IS_FP8:
+                gate = gate * sg
+                up = up * su
+            u_glu = tl.load(d_glu_ptr + r * inter + c, mask=in_c, other=0.0).to(tl.float32)
+            dy = u_glu * rw if MUL_ROUTER_W else u_glu
             tg = _fast_tanh(gate * inv_gate_cap)
             tu = _fast_tanh(up * inv_up_cap)
             g_cap = gate_cap * tg
             u_cap = up_cap * tu
             sig = tl.sigmoid(gate)
-            dg = dy * u_cap * ((1.0 - tg * tg) * sig + g_cap * sig * (1.0 - sig))
-            du = dy * (g_cap * sig) * (1.0 - tu * tu)
+            gs = g_cap * sig
+            dg = dy * u_cap * ((1.0 - tg * tg) * sig + gs * (1.0 - sig))
+            du = dy * gs * (1.0 - tu * tu)
+            if HAS_W_SCALE:
+                dg = dg * tl.load(w_scale_ptr + w_base + c, mask=in_c, other=0.0).to(tl.float32)
+                du = du * tl.load(w_scale_ptr + w_base + inter + c, mask=in_c, other=0.0).to(tl.float32)
             tl.store(out_fp8_ptr + row_2i + c, tl.clamp(dg * inv_scale, -FMAX, FMAX).to(tl.float8e4nv), mask=in_c)
             tl.store(
                 out_fp8_ptr + row_2i + inter + c, tl.clamp(du * inv_scale, -FMAX, FMAX).to(tl.float8e4nv), mask=in_c
             )
+
+
+@triton.jit(do_not_specialize=["m_cap"])
+def _softcapped_glu_bwd_cast_rowwise_fp8_split_kernel(
+    gate_up_ptr,
+    d_glu_ptr,
+    src_tok_ptr,
+    d1_scale_ptr,
+    src_exp_ptr,
+    w_scale_ptr,
+    weights_sorted_ptr,
+    src_slot_ptr,
+    d_weights_ptr,
+    out_fp8_ptr,
+    out_scale_ptr,
+    m_cap,
+    inter,
+    gate_cap,
+    inv_gate_cap,
+    up_cap,
+    inv_up_cap,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+    D1_IS_FP8: tl.constexpr,
+    HAS_W_SCALE: tl.constexpr,
+    MUL_ROUTER_W: tl.constexpr = False,
+    COMPUTE_DW: tl.constexpr = False,
+    ROUND_DW_BF16: tl.constexpr = True,
+):
+    """Zero-waste split-vector SwiGLU backward + adjoint router-weight grad + rowwise FP8 cast (``1024 + 128``)."""
+    r = tl.program_id(0).to(tl.int64)
+    if r >= m_cap:
+        return
+    row_2i = r * (2 * inter)
+    c0 = tl.arange(0, BLOCK_LO)
+    c1 = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    in1 = c1 < inter
+    tok = tl.load(src_tok_ptr + r).to(tl.int64)
+    if tok < 0:
+        z0 = tl.zeros([BLOCK_LO], dtype=tl.float32).to(tl.float8e4nv)
+        z1 = tl.zeros([BLOCK_HI], dtype=tl.float32).to(tl.float8e4nv)
+        tl.store(out_fp8_ptr + row_2i + c0, z0)
+        tl.store(out_fp8_ptr + row_2i + c1, z1, mask=in1)
+        tl.store(out_fp8_ptr + row_2i + inter + c0, z0)
+        tl.store(out_fp8_ptr + row_2i + inter + c1, z1, mask=in1)
+        tl.store(out_scale_ptr + r, 1.0)
+        return
+
+    gate0 = tl.load(gate_up_ptr + row_2i + c0).to(tl.float32)
+    gate1 = tl.load(gate_up_ptr + row_2i + c1, mask=in1, other=0.0).to(tl.float32)
+    up0 = tl.load(gate_up_ptr + row_2i + inter + c0).to(tl.float32)
+    up1 = tl.load(gate_up_ptr + row_2i + inter + c1, mask=in1, other=0.0).to(tl.float32)
+    if D1_IS_FP8:
+        sg = tl.load(d1_scale_ptr + r * 2).to(tl.float32)
+        su = tl.load(d1_scale_ptr + r * 2 + 1).to(tl.float32)
+        gate0 = gate0 * sg
+        gate1 = gate1 * sg
+        up0 = up0 * su
+        up1 = up1 * su
+
+    u0 = tl.load(d_glu_ptr + r * inter + c0).to(tl.float32)
+    u1 = tl.load(d_glu_ptr + r * inter + c1, mask=in1, other=0.0).to(tl.float32)
+
+    tg0 = _fast_tanh(gate0 * inv_gate_cap)
+    tu0 = _fast_tanh(up0 * inv_up_cap)
+    g_cap0 = gate_cap * tg0
+    u_cap0 = up_cap * tu0
+    sig0 = tl.sigmoid(gate0)
+    gs0 = g_cap0 * sig0
+
+    tg1 = _fast_tanh(gate1 * inv_gate_cap)
+    tu1 = _fast_tanh(up1 * inv_up_cap)
+    g_cap1 = gate_cap * tg1
+    u_cap1 = up_cap * tu1
+    sig1 = tl.sigmoid(gate1)
+    gs1 = g_cap1 * sig1
+
+    if COMPUTE_DW:
+        y0 = gs0 * u_cap0
+        y1 = tl.where(in1, gs1 * u_cap1, 0.0)
+        dw_val = tl.sum(u0 * y0, axis=0) + tl.sum(u1 * y1, axis=0)
+        s_slot = tl.load(src_slot_ptr + r).to(tl.int64)
+        if s_slot >= 0:
+            dw_out = (
+                dw_val.to(tl.bfloat16).to(d_weights_ptr.dtype.element_ty)
+                if ROUND_DW_BF16
+                else dw_val.to(d_weights_ptr.dtype.element_ty)
+            )
+            tl.store(d_weights_ptr + s_slot, dw_out)
+
+    if MUL_ROUTER_W:
+        rw = tl.load(weights_sorted_ptr + r).to(tl.float32)
+        dy0 = u0 * rw
+        dy1 = u1 * rw
+    else:
+        dy0 = u0
+        dy1 = u1
+
+    dg0 = dy0 * u_cap0 * ((1.0 - tg0 * tg0) * sig0 + gs0 * (1.0 - sig0))
+    du0 = dy0 * gs0 * (1.0 - tu0 * tu0)
+    dg1 = tl.where(in1, dy1 * u_cap1 * ((1.0 - tg1 * tg1) * sig1 + gs1 * (1.0 - sig1)), 0.0)
+    du1 = tl.where(in1, dy1 * gs1 * (1.0 - tu1 * tu1), 0.0)
+
+    if HAS_W_SCALE:
+        exp = tl.load(src_exp_ptr + r).to(tl.int64)
+        w_base = exp * (2 * inter)
+        dg0 = dg0 * tl.load(w_scale_ptr + w_base + c0).to(tl.float32)
+        dg1 = dg1 * tl.load(w_scale_ptr + w_base + c1, mask=in1, other=0.0).to(tl.float32)
+        du0 = du0 * tl.load(w_scale_ptr + w_base + inter + c0).to(tl.float32)
+        du1 = du1 * tl.load(w_scale_ptr + w_base + inter + c1, mask=in1, other=0.0).to(tl.float32)
+
+    amax0 = tl.maximum(tl.max(tl.abs(dg0), axis=0), tl.max(tl.abs(du0), axis=0))
+    amax1 = tl.maximum(tl.max(tl.abs(dg1), axis=0), tl.max(tl.abs(du1), axis=0))
+    amax = tl.maximum(tl.maximum(amax0, amax1), FLOOR)
+    scale = amax / FMAX
+    inv_scale = FMAX / amax
+    tl.store(out_fp8_ptr + row_2i + c0, tl.clamp(dg0 * inv_scale, -FMAX, FMAX).to(tl.float8e4nv))
+    tl.store(out_fp8_ptr + row_2i + c1, tl.clamp(dg1 * inv_scale, -FMAX, FMAX).to(tl.float8e4nv), mask=in1)
+    tl.store(out_fp8_ptr + row_2i + inter + c0, tl.clamp(du0 * inv_scale, -FMAX, FMAX).to(tl.float8e4nv))
+    tl.store(out_fp8_ptr + row_2i + inter + c1, tl.clamp(du1 * inv_scale, -FMAX, FMAX).to(tl.float8e4nv), mask=in1)
+    tl.store(out_scale_ptr + r, scale)
 
 
 def _rowwise_block_and_warps(cols: int) -> tuple[int, int, bool]:
@@ -1909,19 +2440,47 @@ def _gather_cast_rowwise_fp8(
     cols: int,
     *,
     weights_sorted: torch.Tensor | None = None,
+    src_exp: torch.Tensor | None = None,
+    w_scale: torch.Tensor | None = None,
     floor: float = REFERENCE_AMAX_FLOOR,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     src_c = src_bf16.contiguous()
     m_cap = int(src_tok.numel())
     out_fp8 = src_c.new_empty((m_cap, cols), dtype=torch.float8_e4m3fn)
     out_scale = src_c.new_empty((m_cap,), dtype=torch.float32)
-    blk, warps, single = _rowwise_block_and_warps(cols)
     has_w = weights_sorted is not None
+    has_ws = src_exp is not None and w_scale is not None
     w_arg = weights_sorted if has_w else out_scale
+    exp_arg = src_exp if has_ws else src_tok
+    ws_arg = w_scale if has_ws else out_scale
+    if 2048 < cols <= 4096:
+        blk_hi = max(64, triton.next_power_of_2(cols - 2048))
+        _gather_cast_rowwise_fp8_split_kernel[(m_cap,)](
+            src_c,
+            src_tok,
+            w_arg,
+            exp_arg,
+            ws_arg,
+            out_fp8,
+            out_scale,
+            m_cap,
+            cols,
+            FLOOR=floor,
+            FMAX=E4M3_MAX,
+            BLOCK_LO=2048,
+            BLOCK_HI=blk_hi,
+            HAS_WEIGHT=has_w,
+            HAS_W_SCALE=has_ws,
+            num_warps=4,
+        )
+        return out_fp8, out_scale
+    blk, warps, single = _rowwise_block_and_warps(cols)
     _gather_cast_rowwise_fp8_kernel[(m_cap,)](
         src_c,
         src_tok,
         w_arg,
+        exp_arg,
+        ws_arg,
         out_fp8,
         out_scale,
         m_cap,
@@ -1930,6 +2489,7 @@ def _gather_cast_rowwise_fp8(
         FMAX=E4M3_MAX,
         BLOCK_C=blk,
         HAS_WEIGHT=has_w,
+        HAS_W_SCALE=has_ws,
         SINGLE_PASS=single,
         num_warps=warps,
     )
@@ -1940,19 +2500,50 @@ def _fused_softcapped_glu_cast_rowwise_fp8(
     d1: torch.Tensor,
     src_tok: torch.Tensor,
     glu_combine: GluCombine,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    save_d1_fp8: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     m_cap, two_inter = d1.shape
     inter = two_inter // 2
     out_fp8 = d1.new_empty((m_cap, inter), dtype=torch.float8_e4m3fn)
     out_scale = d1.new_empty((m_cap,), dtype=torch.float32)
+    d1_fp8 = d1.new_empty((m_cap, two_inter), dtype=torch.float8_e4m3fn) if save_d1_fp8 else None
+    d1_scale = d1.new_empty((m_cap, 2), dtype=torch.float32) if save_d1_fp8 else None
+    d1_fp8_arg = d1_fp8 if save_d1_fp8 else out_fp8
+    d1_scale_arg = d1_scale if save_d1_fp8 else out_scale
     gate_cap = float(glu_combine.gate_softcap)
     up_cap = float(glu_combine.up_softcap)
+    if 1024 < inter <= 2048:
+        blk_hi = max(64, triton.next_power_of_2(inter - 1024))
+        _softcapped_glu_cast_rowwise_fp8_split_kernel[(m_cap,)](
+            d1,
+            src_tok,
+            out_fp8,
+            out_scale,
+            d1_fp8_arg,
+            d1_scale_arg,
+            m_cap,
+            inter,
+            gate_cap,
+            1.0 / gate_cap,
+            up_cap,
+            1.0 / up_cap,
+            FLOOR=REFERENCE_AMAX_FLOOR,
+            FMAX=E4M3_MAX,
+            BLOCK_LO=1024,
+            BLOCK_HI=blk_hi,
+            SAVE_D1_FP8=save_d1_fp8,
+            num_warps=4,
+        )
+        return out_fp8, out_scale, d1_fp8, d1_scale
     blk, warps, single = _rowwise_block_and_warps(inter)
     _softcapped_glu_cast_rowwise_fp8_kernel[(m_cap,)](
         d1,
         src_tok,
         out_fp8,
         out_scale,
+        d1_fp8_arg,
+        d1_scale_arg,
         m_cap,
         inter,
         gate_cap,
@@ -1963,9 +2554,10 @@ def _fused_softcapped_glu_cast_rowwise_fp8(
         FMAX=E4M3_MAX,
         BLOCK_I=blk,
         SINGLE_PASS=single,
+        SAVE_D1_FP8=save_d1_fp8,
         num_warps=warps,
     )
-    return out_fp8, out_scale
+    return out_fp8, out_scale, d1_fp8, d1_scale
 
 
 def _fused_softcapped_glu_bwd_cast_rowwise_fp8(
@@ -1973,18 +2565,73 @@ def _fused_softcapped_glu_bwd_cast_rowwise_fp8(
     d_glu: torch.Tensor,
     src_tok: torch.Tensor,
     glu_combine: GluCombine,
+    *,
+    d1_scale: torch.Tensor | None = None,
+    src_exp: torch.Tensor | None = None,
+    w_scale: torch.Tensor | None = None,
+    weights_sorted: torch.Tensor | None = None,
+    src_slot: torch.Tensor | None = None,
+    d_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     m_cap, two_inter = d1.shape
     inter = two_inter // 2
     out_fp8 = d1.new_empty((m_cap, two_inter), dtype=torch.float8_e4m3fn)
     out_scale = d1.new_empty((m_cap,), dtype=torch.float32)
+    d1_is_fp8 = d1_scale is not None
+    has_ws = src_exp is not None and w_scale is not None
+    mul_rw = weights_sorted is not None
+    compute_dw = src_slot is not None and d_weights is not None
+    d1_scale_arg = d1_scale if d1_is_fp8 else out_scale
+    exp_arg = src_exp if has_ws else src_tok
+    ws_arg = w_scale if has_ws else out_scale
+    rw_arg = weights_sorted if mul_rw else out_scale
+    slot_arg = src_slot if compute_dw else src_tok
+    dw_arg = d_weights if compute_dw else out_scale
     gate_cap = float(glu_combine.gate_softcap)
     up_cap = float(glu_combine.up_softcap)
+    if 1024 < inter <= 2048:
+        blk_hi = max(64, triton.next_power_of_2(inter - 1024))
+        _softcapped_glu_bwd_cast_rowwise_fp8_split_kernel[(m_cap,)](
+            d1,
+            d_glu,
+            src_tok,
+            d1_scale_arg,
+            exp_arg,
+            ws_arg,
+            rw_arg,
+            slot_arg,
+            dw_arg,
+            out_fp8,
+            out_scale,
+            m_cap,
+            inter,
+            gate_cap,
+            1.0 / gate_cap,
+            up_cap,
+            1.0 / up_cap,
+            FLOOR=GRADIENT_AMAX_FLOOR,
+            FMAX=E4M3_MAX,
+            BLOCK_LO=1024,
+            BLOCK_HI=blk_hi,
+            D1_IS_FP8=d1_is_fp8,
+            HAS_W_SCALE=has_ws,
+            MUL_ROUTER_W=mul_rw,
+            COMPUTE_DW=compute_dw,
+            ROUND_DW_BF16=True,
+            num_warps=4,
+        )
+        return out_fp8, out_scale
     blk, warps, single = _rowwise_block_and_warps(inter)
     _softcapped_glu_bwd_cast_rowwise_fp8_kernel[(m_cap,)](
         d1,
         d_glu,
         src_tok,
+        d1_scale_arg,
+        exp_arg,
+        ws_arg,
+        rw_arg,
+        slot_arg,
+        dw_arg,
         out_fp8,
         out_scale,
         m_cap,
@@ -1997,13 +2644,18 @@ def _fused_softcapped_glu_bwd_cast_rowwise_fp8(
         FMAX=E4M3_MAX,
         BLOCK_I=blk,
         SINGLE_PASS=single,
+        D1_IS_FP8=d1_is_fp8,
+        HAS_W_SCALE=has_ws,
+        MUL_ROUTER_W=mul_rw,
+        COMPUTE_DW=compute_dw,
+        ROUND_DW_BF16=True,
         num_warps=warps,
     )
     return out_fp8, out_scale
 
 
 class _ScaledGroupedMMDirectFrozenMoE(Function):
-    """Zero-sync ragged SM90+ ``torch._scaled_grouped_mm`` FP8 frozen-expert MoE with ``remat_w2`` support."""
+    """Zero-sync ragged SM90+ ``torch._scaled_grouped_mm`` FP8 frozen-expert MoE with adjoint ``d_weights`` (zero ``d2``/``a2`` saved)."""
 
     @staticmethod
     def forward(
@@ -2011,8 +2663,8 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
         tokens_bf16: torch.Tensor,
         weights: torch.Tensor,
         experts: torch.Tensor,
-        w1_fp8: tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
-        w2_fp8: tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+        w1_fp8: tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None],
+        w2_fp8: tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None],
         glu_combine: GluCombine,
         num_local_experts: int,
         remat_w2: bool,
@@ -2020,33 +2672,41 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
         w1_fwd, w1_bwd = w1_fp8
         w2_fwd, w2_bwd = w2_fp8
         hidden = tokens_bf16.shape[1]
+        need_dw = bool(weights.requires_grad)
+        need_src_exp = (w1_bwd is None) or (w2_bwd is None)
 
-        offs, src_tok, weights_sorted, packed_inv, m_cap = build_direct_ragged_routing_gpu(
-            experts, weights, num_local_experts, round_bf16=True
+        offs, src_tok, weights_sorted, packed_inv, m_cap, src_exp, src_slot = _build_direct_ragged_routing_impl(
+            experts,
+            weights,
+            num_local_experts,
+            round_bf16=True,
+            with_src_exp=need_src_exp,
+            with_src_slot=need_dw,
         )
         a1_fp8, a1_scale = _gather_cast_rowwise_fp8(tokens_bf16, src_tok, hidden)
         d1 = torch._scaled_grouped_mm(a1_fp8, w1_fwd[0], a1_scale, w1_fwd[1], offs=offs, out_dtype=torch.bfloat16)
         del a1_fp8, a1_scale
 
-        a2_fp8, a2_scale = _fused_softcapped_glu_cast_rowwise_fp8(d1, src_tok, glu_combine)
-        d2 = torch._scaled_grouped_mm(a2_fp8, w2_fwd[0], a2_scale, w2_fwd[1], offs=offs, out_dtype=torch.bfloat16)
-        out = _weighted_unpermute_psum_fwd(d2, weights_sorted, packed_inv, k_bits=_DIRECT_K_BITS)
-
-        need_dw = bool(weights.requires_grad)
-        use_remat_w2 = bool(remat_w2 and need_dw)
-        if not need_dw:
-            del a2_fp8, a2_scale, d2
-            ctx.save_for_backward(d1, None, None, offs, src_tok, weights_sorted, packed_inv)
-        elif use_remat_w2:
-            del d2
-            ctx.save_for_backward(d1, a2_fp8, a2_scale, offs, src_tok, weights_sorted, packed_inv)
+        use_d1_fp8 = bool(remat_w2 and w1_bwd is None and env_flag("HALO_SM90_REMAT_D1_FP8", True))
+        a2_fp8, a2_scale, d1_fp8, d1_scale = _fused_softcapped_glu_cast_rowwise_fp8(
+            d1, src_tok, glu_combine, save_d1_fp8=use_d1_fp8
+        )
+        if use_d1_fp8:
+            saved_d1 = d1_fp8
+            del d1
         else:
-            del a2_fp8, a2_scale
-            ctx.save_for_backward(d1, d2, None, offs, src_tok, weights_sorted, packed_inv)
+            saved_d1 = d1
+            d1_scale = None
 
-        ctx.remat_w2 = use_remat_w2
+        d2 = torch._scaled_grouped_mm(a2_fp8, w2_fwd[0], a2_scale, w2_fwd[1], offs=offs, out_dtype=torch.bfloat16)
+        del a2_fp8, a2_scale
+        out = _weighted_unpermute_psum_fwd(d2, weights_sorted, packed_inv, k_bits=_DIRECT_K_BITS)
+        del d2
+
+        ctx.save_for_backward(saved_d1, d1_scale, offs, src_tok, weights_sorted, packed_inv, src_exp, src_slot)
+        ctx.w1_fwd = w1_fwd if w1_bwd is None else None
         ctx.w1_bwd = w1_bwd
-        ctx.w2_fwd = w2_fwd if use_remat_w2 else None
+        ctx.w2_fwd = w2_fwd if w2_bwd is None else None
         ctx.w2_bwd = w2_bwd
         ctx.glu_combine = glu_combine
         ctx.m_cap = m_cap
@@ -2061,62 +2721,66 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
         if not (need_dtok or need_dw):
             return (None,) * 8
 
-        d1, saved_d2_or_a2, saved_a2_scale, offs, src_tok, weights_sorted, packed_inv = ctx.saved_tensors
+        saved_d1, saved_d1_scale, offs, src_tok, weights_sorted, packed_inv, src_exp, src_slot = ctx.saved_tensors
         grad_c = grad_out.contiguous()
         num_tokens, top_k = packed_inv.shape
         hidden = grad_c.shape[1]
 
-        d_weights = None
-        if need_dw:
-            if ctx.remat_w2:
-                d2 = torch._scaled_grouped_mm(
-                    saved_d2_or_a2,
-                    ctx.w2_fwd[0],
-                    saved_a2_scale,
-                    ctx.w2_fwd[1],
-                    offs=offs,
-                    out_dtype=torch.bfloat16,
-                )
-            else:
-                d2 = saved_d2_or_a2
+        # Adjoint identity: u_glu = g @ W2^T yields BOTH d_weights = <u_glu, SwiGLU(d1)> and d_glu = w * u_glu
+        # with zero saved d2/a2 and zero w2 rematerialization GEMMs!
+        if ctx.w2_bwd is None:
+            g_fp8, g_scale = _gather_cast_rowwise_fp8(
+                grad_c,
+                src_tok,
+                hidden,
+                src_exp=src_exp,
+                w_scale=ctx.w2_fwd[1],
+                floor=GRADIENT_AMAX_FLOOR,
+            )
+            w2_bwd_mat = _fp8_transpose_3d(ctx.w2_fwd[0].transpose(-2, -1)).transpose(-2, -1)
+            w2_bwd_scale = _get_fp8_ones_scale(w2_bwd_mat.shape[0], w2_bwd_mat.shape[2], w2_bwd_mat.device)
+            u_glu = torch._scaled_grouped_mm(
+                g_fp8, w2_bwd_mat, g_scale, w2_bwd_scale, offs=offs, out_dtype=torch.bfloat16
+            )
+            del g_fp8, g_scale, w2_bwd_mat
+        else:
+            g_fp8, g_scale = _gather_cast_rowwise_fp8(grad_c, src_tok, hidden, floor=GRADIENT_AMAX_FLOOR)
+            u_glu = torch._scaled_grouped_mm(
+                g_fp8, ctx.w2_bwd[0], g_scale, ctx.w2_bwd[1], offs=offs, out_dtype=torch.bfloat16
+            )
+            del g_fp8, g_scale
 
-            d_weights = grad_c.new_empty((num_tokens, top_k), dtype=ctx.weights_dtype)
-            if num_tokens > 0:
-                k_pad = max(1, triton.next_power_of_2(top_k))
-                _weighted_unpermute_psum_bwd_dw_direct_kernel[(num_tokens,)](
-                    grad_c,
-                    d2,
-                    packed_inv,
-                    d_weights,
-                    num_tokens,
-                    hidden,
-                    TOP_K=top_k,
-                    K_PAD=k_pad,
-                    BLOCK_H=_PSUM_DW_H,
-                    K_BITS=_DIRECT_K_BITS,
-                    ROUND_BF16=True,
-                    num_warps=4,
-                )
-            del d2
+        d_weights = grad_c.new_zeros((num_tokens, top_k), dtype=ctx.weights_dtype) if need_dw else None
+        dgu_fp8, dgu_scale = _fused_softcapped_glu_bwd_cast_rowwise_fp8(
+            saved_d1,
+            u_glu,
+            src_tok,
+            ctx.glu_combine,
+            d1_scale=saved_d1_scale,
+            src_exp=src_exp if ctx.w1_bwd is None else None,
+            w_scale=ctx.w1_fwd[1] if ctx.w1_bwd is None else None,
+            weights_sorted=weights_sorted,
+            src_slot=src_slot if need_dw else None,
+            d_weights=d_weights,
+        )
+        del u_glu
 
         if not need_dtok:
+            del dgu_fp8, dgu_scale
             return None, d_weights, None, None, None, None, None, None
 
-        gd2_fp8, gd2_scale = _gather_cast_rowwise_fp8(
-            grad_c, src_tok, hidden, weights_sorted=weights_sorted, floor=GRADIENT_AMAX_FLOOR
-        )
-        d_glu = torch._scaled_grouped_mm(
-            gd2_fp8, ctx.w2_bwd[0], gd2_scale, ctx.w2_bwd[1], offs=offs, out_dtype=torch.bfloat16
-        )
-        del gd2_fp8, gd2_scale
-
-        dgu_fp8, dgu_scale = _fused_softcapped_glu_bwd_cast_rowwise_fp8(d1, d_glu, src_tok, ctx.glu_combine)
-        del d_glu
-
-        d_tok_sorted = torch._scaled_grouped_mm(
-            dgu_fp8, ctx.w1_bwd[0], dgu_scale, ctx.w1_bwd[1], offs=offs, out_dtype=torch.bfloat16
-        )
-        del dgu_fp8, dgu_scale
+        if ctx.w1_bwd is None:
+            w1_bwd_mat = _fp8_transpose_3d(ctx.w1_fwd[0].transpose(-2, -1)).transpose(-2, -1)
+            w1_bwd_scale = _get_fp8_ones_scale(w1_bwd_mat.shape[0], w1_bwd_mat.shape[2], w1_bwd_mat.device)
+            d_tok_sorted = torch._scaled_grouped_mm(
+                dgu_fp8, w1_bwd_mat, dgu_scale, w1_bwd_scale, offs=offs, out_dtype=torch.bfloat16
+            )
+            del dgu_fp8, dgu_scale, w1_bwd_mat
+        else:
+            d_tok_sorted = torch._scaled_grouped_mm(
+                dgu_fp8, ctx.w1_bwd[0], dgu_scale, ctx.w1_bwd[1], offs=offs, out_dtype=torch.bfloat16
+            )
+            del dgu_fp8, dgu_scale
 
         d_tokens = grad_c.new_empty((num_tokens, hidden))
         if num_tokens > 0:
@@ -2146,8 +2810,8 @@ def sm100_frozen_moe_forward(
     *,
     recv_counts: tuple[int, ...] | None = None,
     mode: str | None = None,
-    w1_fp8: tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
-    w2_fp8: tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
+    w1_fp8: tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None] | None = None,
+    w2_fp8: tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None] | None = None,
 ) -> torch.Tensor:
     """Execute frozen-expert Inkling 2 MoE on Hopper SM90 or Blackwell SM100+."""
     backend = _resolve_frozen_moe_backend(tokens.device, gate_up_proj, down_proj, mode=mode)
@@ -2188,7 +2852,7 @@ def sm100_frozen_moe_forward(
             a1_fp8, a1_scale = _gather_cast_rowwise_fp8(tokens_bf16, src_tok, hidden)
             d1 = torch._scaled_grouped_mm(a1_fp8, w1_fwd[0], a1_scale, w1_fwd[1], offs=offs, out_dtype=torch.bfloat16)
             del a1_fp8, a1_scale
-            a2_fp8, a2_scale = _fused_softcapped_glu_cast_rowwise_fp8(d1, src_tok, glu_combine)
+            a2_fp8, a2_scale, _, _ = _fused_softcapped_glu_cast_rowwise_fp8(d1, src_tok, glu_combine)
             del d1
             d2 = torch._scaled_grouped_mm(a2_fp8, w2_fwd[0], a2_scale, w2_fwd[1], offs=offs, out_dtype=torch.bfloat16)
             del a2_fp8, a2_scale

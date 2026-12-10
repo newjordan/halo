@@ -47,6 +47,7 @@ from halo.kernels.message_gate import (
     supports_fused_rank64_qkv_message_gate,
 )
 from halo.kernels.sm100_frozen_moe import (
+    compact_sm100_frozen_fp8_bwd_weights,
     prepare_sm100_frozen_fp8_weights,
     set_sm100_frozen_moe_remat_w2,
     warm_sm100_frozen_moe_kernels,
@@ -127,7 +128,7 @@ class _SelectiveGCState:
 _selective_gc_local = threading.local()
 _mlp_gc_local = threading.local()
 _selective_gc_plan_cache: dict[
-    tuple[int, int, str, int, bool, bool, bool],
+    tuple[int, int, str, int, bool, bool, bool, bool],
     tuple[frozenset[int], frozenset[int], frozenset[int]],
 ] = {}
 _SELECTIVE_GC_SAFETY_FACTOR = 1.12
@@ -137,7 +138,26 @@ _SELECTIVE_GC_RESERVE_FRACTION = 0.09
 _SELECTIVE_GC_FP8_MIN_RESERVE_BYTES = 12 * 1024**3
 _SELECTIVE_GC_FP8_MAX_MIN_RESERVE_BYTES = 14 * 1024**3
 _SELECTIVE_GC_FP8_RESERVE_FRACTION = 0.055
+_SELECTIVE_GC_SM90_COMPACT_MIN_RESERVE_BYTES = 5632 * 1024**2  # 5.5 GiB
 _SELECTIVE_GC_FP8_MOE_SAFETY_FACTOR = 1.04
+
+
+def _layer_has_scaled_fp8_moe(layer: nn.Module) -> bool:
+    """True when ``layer.mlp`` holds SM90 ``scaled_fp8`` weights (2D channelwise forward scales)."""
+    w1 = getattr(getattr(layer, "mlp", None), "_sm100_fp8_w1", None)
+    return (
+        w1 is not None
+        and len(w1) == 2
+        and len(w1[0]) == 2
+        and isinstance(w1[0][1], torch.Tensor)
+        and w1[0][1].ndim == 2
+    )
+
+
+def _layer_has_compact_scaled_fp8_moe(layer: nn.Module) -> bool:
+    """True when ``layer.mlp`` holds 1-copy compacted SM90 ``scaled_fp8`` weights (``bwd`` bank released)."""
+    w1 = getattr(getattr(layer, "mlp", None), "_sm100_fp8_w1", None)
+    return _layer_has_scaled_fp8_moe(layer) and w1[1] is None
 
 
 def _active_selective_gc() -> _SelectiveGCState | None:
@@ -199,14 +219,28 @@ def _estimate_layer_saved_bytes(config, num_tokens: int, *, has_messages: bool, 
     return attn_b + moe_b
 
 
-def _estimate_sm100_fp8_moe_tier_bytes(config, num_tokens: int) -> tuple[int, int]:
-    """Marginal saved bytes above ``mlp_only_gc`` for ``(full_skip_bytes, remat_w2_bytes)`` on SM100 FP8 PSUM MoE."""
+def _estimate_sm100_fp8_moe_tier_bytes(
+    config,
+    num_tokens: int,
+    *,
+    scaled_fp8: bool = False,
+    compact_d1_fp8: bool = False,
+) -> tuple[int, int]:
+    """Marginal saved bytes above ``mlp_only_gc`` for ``(full_skip_bytes, remat_w2_bytes)`` on SM90/SM100 FP8 MoE."""
     hidden = int(getattr(config, "hidden_size", 2304))
     top_k = int(getattr(config, "num_experts_per_tok", 8))
     intermediate = int(getattr(config, "moe_intermediate_size", getattr(config, "intermediate_size", 1152)))
     sf_bytes = ((intermediate + 127) // 128) * 4
-    full_per_tok = top_k * (2 * intermediate * 2 + hidden * 2 + 28)
-    remat_per_tok = top_k * (2 * intermediate * 2 + intermediate + sf_bytes + 28)
+    if scaled_fp8:
+        # SM90 adjoint d_weights never saves d2 or a2_fp8: full_skip saves BF16 d1; compact remat saves FP8 d1.
+        full_per_tok = top_k * (2 * intermediate * 2 + 24)
+        remat_per_tok = top_k * (2 * intermediate + 32) if compact_d1_fp8 else full_per_tok
+    elif compact_d1_fp8:
+        full_per_tok = top_k * (2 * intermediate * 2 + hidden * 2 + 28)
+        remat_per_tok = top_k * (2 * intermediate + 32)
+    else:
+        full_per_tok = top_k * (2 * intermediate * 2 + hidden * 2 + 28)
+        remat_per_tok = top_k * (2 * intermediate * 2 + intermediate + sf_bytes + 28)
     return (
         int(num_tokens * full_per_tok * _SELECTIVE_GC_FP8_MOE_SAFETY_FACTOR),
         int(num_tokens * remat_per_tok * _SELECTIVE_GC_FP8_MOE_SAFETY_FACTOR),
@@ -248,6 +282,9 @@ def _plan_selective_gc_schedule(
     has_sm100_fp8_frozen = any(
         getattr(getattr(layer, "mlp", None), "_sm100_fp8_w1", None) is not None for layer in layers
     )
+    has_scaled_fp8_frozen = has_sm100_fp8_frozen and any(_layer_has_scaled_fp8_moe(layer) for layer in layers)
+    has_compact_scaled_fp8 = has_scaled_fp8_frozen and any(_layer_has_compact_scaled_fp8_moe(layer) for layer in layers)
+    use_compact_d1_fp8 = has_compact_scaled_fp8 and env_flag("HALO_SM90_REMAT_D1_FP8", True)
     max_skip_override = env_int("HALO_INKLING2_SELECTIVE_GC_MAX_SKIP", None)
     cache_key = None
     if budget_bytes is None and device.type == "cuda":
@@ -259,6 +296,7 @@ def _plan_selective_gc_schedule(
             factorized_bias,
             use_mlp_only_tier,
             has_sm100_fp8_frozen,
+            use_compact_d1_fp8,
         )
         cached = _selective_gc_plan_cache.get(cache_key)
         if cached is not None:
@@ -267,18 +305,22 @@ def _plan_selective_gc_schedule(
         cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
         available = free_bytes + cached_free
         reserve_gib = env_float("HALO_INKLING2_SELECTIVE_GC_RESERVE_GIB", None)
+        hidden = int(getattr(config, "hidden_size", 2304))
+        high_tok_reserve = max(0, num_tokens - 32768) * hidden * 160
         if reserve_gib is not None:
-            min_reserve = int(reserve_gib * (1024**3))
+            reserve = int(reserve_gib * (1024**3)) + num_tokens * hidden * 48 + high_tok_reserve
+        elif has_compact_scaled_fp8:
+            # 1-copy SM90 backward transient scales linearly with num_tokens (~160*H B/tok) plus AdamW/transpose margin.
+            reserve = _SELECTIVE_GC_SM90_COMPACT_MIN_RESERVE_BYTES + num_tokens * hidden * 160 + high_tok_reserve
         elif has_sm100_fp8_frozen:
             min_reserve = max(
                 _SELECTIVE_GC_FP8_MIN_RESERVE_BYTES,
                 min(_SELECTIVE_GC_FP8_MAX_MIN_RESERVE_BYTES, int(total_bytes * _SELECTIVE_GC_FP8_RESERVE_FRACTION)),
             )
+            reserve = min_reserve + num_tokens * hidden * 48 + high_tok_reserve
         else:
             min_reserve = max(_SELECTIVE_GC_MIN_RESERVE_BYTES, int(total_bytes * _SELECTIVE_GC_RESERVE_FRACTION))
-        hidden = int(getattr(config, "hidden_size", 2304))
-        high_tok_reserve = max(0, num_tokens - 32768) * hidden * 160
-        reserve = min_reserve + num_tokens * hidden * 48 + high_tok_reserve
+            reserve = min_reserve + num_tokens * hidden * 48 + high_tok_reserve
         budget_bytes = max(0, available - reserve)
     elif budget_bytes is None:
         return frozenset(), frozenset(), frozenset()
@@ -304,7 +346,11 @@ def _plan_selective_gc_schedule(
         call_idx += 1
 
     fp8_moe_full, fp8_moe_remat = (
-        _estimate_sm100_fp8_moe_tier_bytes(config, num_tokens) if has_sm100_fp8_frozen else (0, 0)
+        _estimate_sm100_fp8_moe_tier_bytes(
+            config, num_tokens, scaled_fp8=has_scaled_fp8_frozen, compact_d1_fp8=use_compact_d1_fp8
+        )
+        if has_sm100_fp8_frozen
+        else (0, 0)
     )
     candidates: list[tuple[int, int, int, int, int, int]] = []
     for idx, layer, has_messages in schedule:
@@ -367,8 +413,9 @@ def _plan_selective_gc_schedule(
                     used += moe_cost
                 else:
                     mlp_only_set.add(idx)
-            # Upgrade remat_w2 calls to full_skip once every layer is at least remat_w2.
-            if not mlp_only_set:
+            # Upgrade remat_w2 calls to full_skip once every layer is at least remat_w2 (except SM90 compact FP8-d1,
+            # where adjoint d_weights already does 0 remat GEMMs and FP8 d1 uses half the HBM & backward bandwidth).
+            if not mlp_only_set and not use_compact_d1_fp8:
                 for idx, moe_cost, remat_cost in remat_order:
                     delta = moe_cost - remat_cost
                     if used + delta <= budget_bytes:
@@ -737,6 +784,23 @@ def _loop_text_model_forward(upstream):
                 skip_calls, mlp_only_calls, remat_w2_calls = _plan_selective_gc_schedule(
                     self, num_tokens, budget_bytes=budget_override, use_mlp_only_tier=True
                 )
+                has_gc = any(getattr(layer, "gradient_checkpointing", False) and layer.training for layer in self.layers)
+                if (
+                    has_gc
+                    and total_dynamic_calls > 0
+                    and budget_override is None
+                    and env_flag("HALO_INKLING2_SELECTIVE_GC", True)
+                    and (
+                        len(mlp_only_calls) > 0
+                        or len(skip_calls) + len(remat_w2_calls) < total_dynamic_calls
+                        or len(remat_w2_calls) >= total_dynamic_calls // 2
+                    )
+                    and compact_sm100_frozen_fp8_bwd_weights(self) > 0
+                ):
+                    _selective_gc_plan_cache.clear()
+                    skip_calls, mlp_only_calls, remat_w2_calls = _plan_selective_gc_schedule(
+                        self, num_tokens, budget_bytes=budget_override, use_mlp_only_tier=True
+                    )
                 if skip_calls or mlp_only_calls or remat_w2_calls:
                     selective_state = _SelectiveGCState(
                         skip_calls=skip_calls,
@@ -753,7 +817,7 @@ def _loop_text_model_forward(upstream):
             can_train_opt
             and cudagraph_enabled()
             and selective_state is not None
-            and len(selective_state.skip_calls) == total_dynamic_calls
+            and len(selective_state.skip_calls) + len(selective_state.remat_w2_calls) == total_dynamic_calls
             and isinstance(graph_input, torch.Tensor)
             and graph_input.is_cuda
             and 0 < num_tokens <= max_backbone_graph_tokens(graph_input.device)
@@ -771,7 +835,8 @@ def _loop_text_model_forward(upstream):
             if not graph_cache.is_capturing:
                 from transformers.modeling_outputs import MoeModelOutputWithPast  # noqa: PLC0415
 
-                gkey = graph_cache.make_key(id(self), -2 if use_embeds else -1, (graph_input,))
+                gslot = (-2 if use_embeds else -1) - (10 if selective_state.remat_w2_calls else 0)
+                gkey = graph_cache.make_key(id(self), gslot, (graph_input,))
 
                 def _run_backbone(x: torch.Tensor) -> torch.Tensor:
                     inner_pos = torch.arange(x.shape[1], device=x.device, dtype=torch.long).unsqueeze(0)
@@ -783,7 +848,10 @@ def _loop_text_model_forward(upstream):
                     setattr(inner_pos, _RESTARTS_ATTR, False)
                     prev_defer = getattr(message_input, _DEFER_MESSAGE_READ_ATTR, False)
                     prev_gc = _active_selective_gc()
-                    _selective_gc_local.state = _SelectiveGCState(skip_calls=selective_state.skip_calls)
+                    _selective_gc_local.state = _SelectiveGCState(
+                        skip_calls=selective_state.skip_calls,
+                        remat_w2_calls=selective_state.remat_w2_calls,
+                    )
                     setattr(message_input, _DEFER_MESSAGE_READ_ATTR, False)
                     try:
                         if use_embeds:

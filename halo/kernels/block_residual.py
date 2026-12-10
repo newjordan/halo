@@ -1091,6 +1091,95 @@ def _block_residual_fwd_q3_split_kernel(
 
 
 @triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride", "first", "stop"])
+def _block_residual_bwd_fused_q1_split_kernel(
+    grad_out_ptr,
+    block_states_ptr,
+    partial_ptr,
+    queries_ptr,
+    weights_ptr,
+    inv_rms_ptr,
+    d_block_states_ptr,
+    d_partial_ptr,
+    n_tokens,
+    n_blocks,
+    hidden,
+    block_row_stride,
+    block_stride,
+    scale,
+    first,
+    stop,
+    M_PAD: tl.constexpr,
+    BLOCK_LO: tl.constexpr,
+    BLOCK_HI: tl.constexpr,
+):
+    """Zero-waste split-vector single-kernel fused Q==1 frozen-query backward for 2048 < hidden <= 4096 (4 warps)."""
+    t = tl.program_id(0).to(tl.int64)
+    n_total = n_blocks + 1
+    c_lo = tl.arange(0, BLOCK_LO)
+    m_lo = c_lo < hidden
+    c_hi = BLOCK_LO + tl.arange(0, BLOCK_HI)
+    m_hi = c_hi < hidden
+    m_idx = tl.arange(0, M_PAD)
+    m_mask = m_idx < n_total
+
+    r_base = inv_rms_ptr + t * n_total
+    r_vec = tl.load(r_base + m_idx, mask=m_mask, other=0.0)
+    w_vec = tl.load(weights_ptr + t * n_total + m_idx, mask=m_mask, other=0.0)
+    gb = grad_out_ptr + t * hidden
+    g_lo = tl.load(gb + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    g_hi = tl.load(gb + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+    q_lo = tl.load(queries_ptr + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+    q_hi = tl.load(queries_ptr + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+
+    dw_vec = tl.zeros((M_PAD,), dtype=tl.float32)
+    a_vec = tl.zeros((M_PAD,), dtype=tl.float32)
+
+    for m in range(0, n_blocks + 1):
+        if m < n_blocks:
+            b_base = block_states_ptr + t * block_row_stride + m * block_stride
+            x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            x_hi = tl.load(b_base + c_hi, mask=m_hi, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        else:
+            p_base = partial_ptr + t * hidden
+            x_lo = tl.load(p_base + c_lo, mask=m_lo, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            x_hi = tl.load(p_base + c_hi, mask=m_hi, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        r = tl.load(r_base + m)
+        is_m = m_idx == m
+        dw_vec = tl.where(is_m, r * (tl.sum(g_lo * x_lo, axis=0) + tl.sum(g_hi * x_hi, axis=0)), dw_vec)
+        a_vec = tl.where(is_m, (scale * r) * (tl.sum(q_lo * x_lo, axis=0) + tl.sum(q_hi * x_hi, axis=0)), a_vec)
+
+    softmax_dot = tl.sum(w_vec * dw_vec, axis=0)
+    da_vec = w_vec * (dw_vec - softmax_dot)
+    u_vec = (scale * r_vec) * da_vec
+    alpha_vec = (r_vec * r_vec / hidden) * (w_vec * dw_vec + da_vec * a_vec)
+    rw_vec = r_vec * w_vec
+
+    for m in range(first, stop):
+        is_m = m_idx == m
+        rw_m = tl.sum(tl.where(is_m, rw_vec, 0.0), axis=0)
+        u_m = tl.sum(tl.where(is_m, u_vec, 0.0), axis=0)
+        alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
+        if m < n_blocks:
+            b_base = block_states_ptr + t * block_row_stride + m * block_stride
+            x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+            x_hi = tl.load(b_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+            dx_lo = rw_m * g_lo + u_m * q_lo - alpha_m * x_lo
+            dx_hi = rw_m * g_hi + u_m * q_hi - alpha_m * x_hi
+            ob = (t * n_blocks + m) * hidden
+            tl.store(d_block_states_ptr + ob + c_lo, dx_lo.to(d_block_states_ptr.dtype.element_ty), mask=m_lo)
+            tl.store(d_block_states_ptr + ob + c_hi, dx_hi.to(d_block_states_ptr.dtype.element_ty), mask=m_hi)
+        else:
+            p_base = partial_ptr + t * hidden
+            x_lo = tl.load(p_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+            x_hi = tl.load(p_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+            dx_lo = rw_m * g_lo + u_m * q_lo - alpha_m * x_lo
+            dx_hi = rw_m * g_hi + u_m * q_hi - alpha_m * x_hi
+            ob = t * hidden
+            tl.store(d_partial_ptr + ob + c_lo, dx_lo.to(d_partial_ptr.dtype.element_ty), mask=m_lo)
+            tl.store(d_partial_ptr + ob + c_hi, dx_hi.to(d_partial_ptr.dtype.element_ty), mask=m_hi)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks", "hidden", "block_row_stride", "block_stride", "first", "stop"])
 def _block_residual_bwd_fused_q1_reg_kernel(
     grad_out_ptr,
     block_states_ptr,
@@ -1981,7 +2070,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                     M_PAD=m_pad,
                     BLOCK_LO=_SPLIT_LO_H,
                     BLOCK_HI=_split_hi_h(hidden),
-                    num_warps=4,
+                    num_warps=2,
                 )
             elif num_queries == 1:
                 _block_residual_fwd_q1_kernel[(n_tokens,)](
@@ -2003,7 +2092,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                     M_PAD=m_pad,
                     BLOCK_LO=_SPLIT_LO_H,
                     BLOCK_HI=_split_hi_h(hidden),
-                    num_warps=4,
+                    num_warps=2,
                 )
             elif num_queries == 4 and hidden <= _SPLIT_LO_H:
                 _block_residual_fwd_q4_1pass_kernel[(n_tokens,)](
@@ -2097,13 +2186,27 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 0 if write_dblocks else n_blocks,
                 n_blocks + int(write_dpartial),
             )
-            if num_queries == 1 and hidden <= _FAST_MAX_H:
+            if num_queries == 1 and hidden <= _SPLIT_LO_H:
                 bh = _fast_block_h(hidden)
                 _block_residual_bwd_fused_q1_reg_kernel[(n_tokens,)](
                     *fused_args,
                     M_PAD=m_pad,
                     BLOCK_H=bh,
-                    num_warps=16 if bh == 4096 else (8 if bh >= 1024 else 4),
+                    num_warps=8 if bh >= 1024 else 4,
+                )
+                return (
+                    None if d_blocks is None else d_blocks.view(*lead, n_blocks, hidden),
+                    None if d_partial is None else d_partial.view(*lead, hidden),
+                    d_queries,
+                    None,
+                )
+            if num_queries == 1 and hidden <= _FAST_MAX_H:
+                _block_residual_bwd_fused_q1_split_kernel[(n_tokens,)](
+                    *fused_args,
+                    M_PAD=m_pad,
+                    BLOCK_LO=_SPLIT_LO_H,
+                    BLOCK_HI=_split_hi_h(hidden),
+                    num_warps=4,
                 )
                 return (
                     None if d_blocks is None else d_blocks.view(*lead, n_blocks, hidden),
@@ -2144,7 +2247,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                     M_PAD=m_pad,
                     BLOCK_LO=_SPLIT_LO_H,
                     BLOCK_HI=_split_hi_h(hidden),
-                    num_warps=8,
+                    num_warps=4,
                 )
                 return (
                     None if d_blocks is None else d_blocks.view(*lead, n_blocks, hidden),

@@ -187,14 +187,17 @@ def triton_rel_fa_fwd(
     """Run coalesced relative-bias FlashAttention forward returning ``(out_bshd, lse_bhs)`` matching FA4."""
     batch, seq_len, num_heads, head_dim = q_bshd.shape
     num_kv_heads = k_bshd.shape[2]
-    out_bshd = torch.empty_like(q_bshd)
+    out_bshd = torch.empty(q_bshd.shape, device=q_bshd.device, dtype=q_bshd.dtype)
     lse = torch.empty((batch, num_heads, seq_len), device=q_bshd.device, dtype=torch.float32)
     major, _ = torch.cuda.get_device_capability(q_bshd.device)
-    if major >= 9:
+    window = 0 if window_left is None else int(window_left) + 1
+    if major == 9 and window == 0:
+        # Zero-spill Hopper SM90 full-attention forward tile (-5% to -19% across S=1k..16k, spills 114->0).
+        bm, bn, nw, ns = 64, 32, 4, 3
+    elif major >= 9:
         bm, bn, nw, ns = 128, 128, 8, 2
     else:
         bm, bn, nw, ns = 64, 64, 4, 2
-    window = 0 if window_left is None else int(window_left) + 1
     _inkling2_rel_fa_fwd_kernel[(triton.cdiv(seq_len, bm), num_heads, batch)](
         q_bshd,
         k_bshd,
@@ -369,15 +372,18 @@ def _rel_fa_bwd_dkdv_kernel(
             delta = tl.load(delta_base + offs_m, mask=m_mask, other=0.0)
 
             sT = tl.dot(k, tl.trans(q)) * sm_scale_log2
-            dist = offs_m[None, :] - offs_n[:, None]
-            causal_ok = (
-                (dist >= 0) & (dist < WINDOW) & n_mask[:, None] & m_mask[None, :]
+            # Coalesced [BLOCK_M, BLOCK_N] load along unit-stride rev_idx, then in-register transpose (diff=0.0).
+            dist_mn = offs_m[:, None] - offs_n[None, :]
+            causal_mn = (
+                (dist_mn >= 0) & (dist_mn < WINDOW) & m_mask[:, None] & n_mask[None, :]
                 if WINDOW > 0
-                else (dist >= 0) & n_mask[:, None] & m_mask[None, :]
+                else (dist_mn >= 0) & m_mask[:, None] & n_mask[None, :]
             )
-            in_bias = causal_ok & (dist < EXTENT)
-            rev_idx = (EXTENT - 1) - dist
-            pbT = tl.load(pb_base + offs_m[None, :] * stride_pbq + rev_idx, mask=in_bias, other=0.0).to(tl.float32)
+            in_bias_mn = causal_mn & (dist_mn < EXTENT)
+            rev_idx_mn = (EXTENT - 1) - dist_mn
+            pb_mn = tl.load(pb_base + offs_m[:, None] * stride_pbq + rev_idx_mn, mask=in_bias_mn, other=0.0)
+            pbT = tl.trans(pb_mn).to(tl.float32)
+            causal_ok = tl.trans(causal_mn)
             sT = tl.fma(pbT, _INV_LN2, sT)
             pT = tl.where(causal_ok, tl.math.exp2(sT - lse[None, :] * _INV_LN2), 0.0)
             dv_acc = tl.dot(pT.to(do.dtype), do, dv_acc)
@@ -588,10 +594,19 @@ def triton_rel_fa_bwd(
     dlse_c = dlse.contiguous() if has_dlse and dlse is not None else lse
 
     bm_pre = 64
-    bm_dkdv, bn_dkdv = 64, 64
-    bm_dq, bn_dq = 64, 64
-    nw_bwd = 4 if torch.cuda.get_device_capability(q_bshd.device)[0] == 9 else 8
+    major, _ = torch.cuda.get_device_capability(q_bshd.device)
     window = 0 if window_left is None else int(window_left) + 1
+    if major == 9:
+        # Hopper SM90 tuned backward tiles: 32x64 ns=2 for sliding DKDV (+18%), 64x32 ns=3 for all DQ (+28% win, +13% full).
+        bm_dkdv, bn_dkdv = (32, 64) if window > 0 else (64, 64)
+        bm_dq, bn_dq = 64, 32
+        nw_bwd = 4
+        ns_dkdv, ns_dq = 2, 3
+    else:
+        bm_dkdv, bn_dkdv = 64, 64
+        bm_dq, bn_dq = 64, 64
+        nw_bwd = 8
+        ns_dkdv, ns_dq = 2, 2
     gqa_group = num_heads // num_kv_heads
 
     _rel_fa_bwd_preprocess_kernel[(triton.cdiv(seq_len, bm_pre), num_heads, batch)](
@@ -660,7 +675,7 @@ def triton_rel_fa_bwd(
         BLOCK_M=bm_dkdv,
         BLOCK_N=bn_dkdv,
         num_warps=nw_bwd,
-        num_stages=2,
+        num_stages=ns_dkdv,
     )
 
     dpb_arg = dpb_rev if need_dpb and dpb_rev is not None else pb_rev
@@ -709,7 +724,7 @@ def triton_rel_fa_bwd(
         BLOCK_M=bm_dq,
         BLOCK_N=bn_dq,
         num_warps=nw_bwd,
-        num_stages=2,
+        num_stages=ns_dq,
     )
     return dq, dk, dv, dpb_rev
 
@@ -922,6 +937,12 @@ def supports_inkling2_fa4(
 def _as_bshd(t: torch.Tensor) -> torch.Tensor:
     """``[B, H, S, D]`` -> contiguous ``[B, S, H, D]``."""
     return t.transpose(1, 2).contiguous()
+
+
+def _as_bshd_view_or_contig(t: torch.Tensor) -> torch.Tensor:
+    """Zero-copy ``[B, S, H, D]`` view when head dim is unit-stride (Triton kernels take explicit strides)."""
+    v = t.transpose(1, 2)
+    return v if v.stride(-1) == 1 else v.contiguous()
 
 
 def _select_bwd_mod(dtype: torch.dtype):
@@ -1183,11 +1204,17 @@ def inkling2_fa4_attention(
     scaling: float,
     sliding_window: int | None,
 ) -> torch.Tensor:
-    """Run SM100 FA4 relative-bias attention and apply Inkling 2 sink scaling, returning ``[B, S, H, D]``."""
+    """Run SM100 FA4 / SM90 Triton relative-bias attention and apply Inkling 2 sink scaling, returning ``[B, S, H, D]``."""
     _load_fa4()
-    q_bshd = _as_bshd(query)
-    k_bshd = _as_bshd(key)
-    v_bshd = _as_bshd(value)
+    use_triton_only = (
+        triton_rel_fa_fwd_enabled()
+        and query.shape[1] % key.shape[1] == 0
+        and (not torch.is_grad_enabled() or not _cute_bwd_supported(query.device, query.shape[1], key.shape[1]))
+    )
+    to_bshd = _as_bshd_view_or_contig if use_triton_only else _as_bshd
+    q_bshd = to_bshd(query)
+    k_bshd = to_bshd(key)
+    v_bshd = to_bshd(value)
     # Inkling 2 sliding window allows ``q_idx - kv_idx < sliding_window`` -> window_size_left = sliding_window - 1.
     window_left = None if sliding_window is None else max(0, int(sliding_window) - 1)
     is_factorized = isinstance(position_bias, CompactRelativeBias)
