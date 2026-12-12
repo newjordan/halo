@@ -147,6 +147,17 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_INKLING2_SELECTIVE_GC_RESERVE_GIB` | `15` (or `9%` HBM) | Minimum HBM reserve in GiB held back by `HALO_INKLING2_SELECTIVE_GC` before deciding how many Inkling-2-Mini layer calls can skip gradient checkpointing. |
 | `HALO_INKLING2_SELECTIVE_GC_MAX_SKIP` | all fitting | Optional upper bound on the number of dynamic Inkling-2-Mini layer calls skipped by `HALO_INKLING2_SELECTIVE_GC` per forward pass. |
 | `HALO_INKLING2_SELECTIVE_GC_BUDGET_BYTES` | auto (CUDA HBM) | Explicit activation-budget override in bytes for `HALO_INKLING2_SELECTIVE_GC` (used for controlled ablations and CPU tests). |
+| `HALO_SHORT_SEQ_FP32_DPB` | off on SM90, on elsewhere | Use fp32 relative-bias gradients in factorized sink attention at up to 2,048 tokens. |
+| `HALO_SHORT_SEQ_FP32_LORA` | off on SM90, on elsewhere | Use fp32 for short LoRA products when the target dtype is fp32 and the matrix has at most 2,048 rows. |
+| `HALO_SM90_COMPACT_FP8_BWD` | on | Allow backward to reconstruct transposes from a single FP8 expert bank under memory pressure. |
+| `HALO_SM90_FA3_HYBRID` | on | Use FA3 for keys outside the relative-bias band in full attention on Hopper. |
+| `HALO_SM90_FP8_ATTN_LINEAR` | on | Enable rowwise FP8 products for eligible frozen attention projections on Hopper. |
+| `HALO_SM90_FP8_ATTN_MIN_M` | `2048` | Minimum input rows for the Hopper FP8 attention projection path. |
+| `HALO_SM90_FP8_FAST_ACCUM` | on | Allow fast accumulation in the FP8 grouped expert products where the matrix shape benefits. |
+| `HALO_SM90_FP8_FAST_ACCUM_MIN_TOKENS` | `1` | Minimum input tokens for fast accumulation in those grouped products. |
+| `HALO_SM90_REMAT_D1_FP8` | on | Permit rowwise FP8 storage of the first expert projection for compact backward. |
+| `HALO_SM90_SPLIT_GQA_DKDV` | on | Split small Hopper key and value gradient grids by query head and sum the partials. |
+| `HALO_SM90_TRITON_TMA_FWD` | on | Use Hopper tensor descriptors for eligible sliding-window forward tiles with a partial band or sequence. |
 | `HALO_SM100_FROZEN_MOE` | on | `0` disables the SM90/SM100+ frozen-expert MoE engine (`halo/kernels/sm100_frozen_moe.py`) on Inkling 2 / Inkling-2-Mini EP1 frozen-expert layers, falling back to BF16 `torch._grouped_mm`. |
 | `HALO_SM100_FROZEN_MOE_MODE` | `deepgemm_fp8` | Backend for `HALO_SM100_FROZEN_MOE`: `deepgemm_fp8` (zero-sync GPU PSUM 128x128 FP8 frozen banks on SM100+; auto-selects `scaled_fp8` on SM90 Hopper), `scaled_fp8` (zero-sync ragged `torch._scaled_grouped_mm` rowwise × channelwise FP8 on SM90+), `triton_bf16` (bit-exact zero-gather TMA `triton_kernels.matmul` on SM100+), or `off`. |
 | `HALO_SM100_FROZEN_MOE_DROP_BF16` | on | `0` retains the redundant BF16 storage on frozen Inkling-2 MoE weights after quantizing them into FP8 banks under `HALO_SM100_FROZEN_MOE` (dropping releases redundant BF16 HBM on Inkling-2-Mini). |

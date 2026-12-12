@@ -51,7 +51,7 @@ _PSUM_UNPERM_H = 512
 _PSUM_DW_H = 256
 _DIRECT_K_BITS = 4
 _DIRECT_MAX_MCAP = (1 << 27) - 1
-_FP8_ONES_SCALE_CACHE: dict[tuple[int, int, torch.device], torch.Tensor] = {}
+_fp8_ones_scale_cache: dict[tuple[int, int, torch.device], torch.Tensor] = {}
 
 _remat_w2_local = threading.local()
 
@@ -1144,12 +1144,12 @@ def _fp8_transpose_3d(w_fp8: torch.Tensor) -> torch.Tensor:
 def _get_fp8_ones_scale(num_experts: int, cols: int, device: torch.device) -> torch.Tensor:
     """Cached ``[E, cols]`` all-ones float32 scale buffer for scale-folded 1-copy ``torch._scaled_grouped_mm``."""
     key = (num_experts, cols, device)
-    cached = _FP8_ONES_SCALE_CACHE.get(key)
+    cached = _fp8_ones_scale_cache.get(key)
     if cached is not None:
         return cached
     ones = torch.ones((num_experts, cols), dtype=torch.float32, device=device)
     if not torch.cuda.is_current_stream_capturing():
-        _FP8_ONES_SCALE_CACHE[key] = ones
+        _fp8_ones_scale_cache[key] = ones
     return ones
 
 
@@ -2037,7 +2037,7 @@ def _gather_cast_rowwise_fp8_kernel(
 @triton.jit(do_not_specialize=["m_cap"])
 def _gather_cast_rowwise_fp8_split_kernel(
     src_ptr,
-    src_tok_ptr,
+    route_ptr,
     weights_ptr,
     src_exp_ptr,
     w_scale_ptr,
@@ -2051,15 +2051,17 @@ def _gather_cast_rowwise_fp8_split_kernel(
     BLOCK_HI: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     HAS_W_SCALE: tl.constexpr,
+    FANOUT: tl.constexpr,
+    K_BITS: tl.constexpr,
 ):
-    """Zero-waste split-vector gather + rowwise FP8 cast (exact ``2048 + 256`` for ``cols=2304``)."""
+    """Quantize once per token for unweighted fan-out, or once per destination for expert-specific scales."""
     r = tl.program_id(0).to(tl.int64)
     if r >= m_cap:
         return
     c0 = tl.arange(0, BLOCK_LO)
     c1 = BLOCK_LO + tl.arange(0, BLOCK_HI)
     in1 = c1 < cols
-    tok = tl.load(src_tok_ptr + r).to(tl.int64)
+    tok = r if FANOUT else tl.load(route_ptr + r).to(tl.int64)
     if tok < 0:
         tl.store(out_fp8_ptr + r * cols + c0, tl.zeros([BLOCK_LO], dtype=tl.float32).to(tl.float8e4nv))
         tl.store(out_fp8_ptr + r * cols + c1, tl.zeros([BLOCK_HI], dtype=tl.float32).to(tl.float8e4nv), mask=in1)
@@ -2085,10 +2087,19 @@ def _gather_cast_rowwise_fp8_split_kernel(
     )
     scale = amax / FMAX
     inv_scale = FMAX / amax
-    out_base = r * cols
-    tl.store(out_fp8_ptr + out_base + c0, tl.clamp(x0 * inv_scale, -FMAX, FMAX).to(tl.float8e4nv))
-    tl.store(out_fp8_ptr + out_base + c1, tl.clamp(x1 * inv_scale, -FMAX, FMAX).to(tl.float8e4nv), mask=in1)
-    tl.store(out_scale_ptr + r, scale)
+    y0 = tl.clamp(x0 * inv_scale, -FMAX, FMAX).to(tl.float8e4nv)
+    y1 = tl.clamp(x1 * inv_scale, -FMAX, FMAX).to(tl.float8e4nv)
+    if FANOUT:
+        # Ragged EP1 routing owns every destination exactly once. The low bits encode the original top-k slot.
+        for k in tl.static_range(FANOUT):
+            dst = tl.load(route_ptr + r * FANOUT + k).to(tl.int64) >> K_BITS
+            tl.store(out_fp8_ptr + dst * cols + c0, y0, mask=dst >= 0)
+            tl.store(out_fp8_ptr + dst * cols + c1, y1, mask=(dst >= 0) & in1)
+            tl.store(out_scale_ptr + dst, scale, mask=dst >= 0)
+    else:
+        tl.store(out_fp8_ptr + r * cols + c0, y0)
+        tl.store(out_fp8_ptr + r * cols + c1, y1, mask=in1)
+        tl.store(out_scale_ptr + r, scale)
 
 
 @triton.jit(do_not_specialize=["m_cap"])
@@ -2584,6 +2595,7 @@ def _gather_cast_rowwise_fp8(
     src_tok: torch.Tensor,
     cols: int,
     *,
+    packed_inv: torch.Tensor | None = None,
     weights_sorted: torch.Tensor | None = None,
     src_exp: torch.Tensor | None = None,
     w_scale: torch.Tensor | None = None,
@@ -2600,15 +2612,19 @@ def _gather_cast_rowwise_fp8(
     ws_arg = w_scale if has_ws else out_scale
     if 2048 < cols <= 4096:
         blk_hi = max(64, triton.next_power_of_2(cols - 2048))
-        _gather_cast_rowwise_fp8_split_kernel[(m_cap,)](
+        fanout = 0
+        if packed_inv is not None and not has_w and not has_ws and 2 <= packed_inv.shape[1] <= 8:
+            fanout = packed_inv.shape[1]
+        rows = src_c.shape[0] if fanout else m_cap
+        _gather_cast_rowwise_fp8_split_kernel[(rows,)](
             src_c,
-            src_tok,
+            packed_inv if fanout else src_tok,
             w_arg,
             exp_arg,
             ws_arg,
             out_fp8,
             out_scale,
-            m_cap,
+            rows,
             cols,
             FLOOR=floor,
             FMAX=E4M3_MAX,
@@ -2616,6 +2632,8 @@ def _gather_cast_rowwise_fp8(
             BLOCK_HI=blk_hi,
             HAS_WEIGHT=has_w,
             HAS_W_SCALE=has_ws,
+            FANOUT=fanout,
+            K_BITS=_DIRECT_K_BITS,
             num_warps=4,
         )
         return out_fp8, out_scale
@@ -2831,7 +2849,7 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
             with_src_exp=need_src_exp,
             with_src_slot=need_dw,
         )
-        a1_fp8, a1_scale = _gather_cast_rowwise_fp8(tokens_bf16, src_tok, hidden)
+        a1_fp8, a1_scale = _gather_cast_rowwise_fp8(tokens_bf16, src_tok, hidden, packed_inv=packed_inv)
         d1 = _run_scaled_grouped_mm(a1_fp8, w1_fwd[0], a1_scale, w1_fwd[1], offs, fast_accum=fa_w1)
         del a1_fp8, a1_scale
 
@@ -2895,7 +2913,9 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
             u_glu = _run_scaled_grouped_mm(g_fp8, w2_bwd_mat, g_scale, w2_bwd_scale, offs, fast_accum=fa_w2)
             del g_fp8, g_scale, w2_bwd_mat
         else:
-            g_fp8, g_scale = _gather_cast_rowwise_fp8(grad_c, src_tok, hidden, floor=GRADIENT_AMAX_FLOOR)
+            g_fp8, g_scale = _gather_cast_rowwise_fp8(
+                grad_c, src_tok, hidden, packed_inv=packed_inv, floor=GRADIENT_AMAX_FLOOR
+            )
             u_glu = _run_scaled_grouped_mm(g_fp8, ctx.w2_bwd[0], g_scale, ctx.w2_bwd[1], offs, fast_accum=fa_w2)
             del g_fp8, g_scale
 
@@ -3014,7 +3034,7 @@ def sm100_frozen_moe_forward(
             offs, src_tok, weights_sorted, packed_inv, _ = build_direct_ragged_routing_gpu(
                 experts, weights, num_local_experts, round_bf16=True
             )
-            a1_fp8, a1_scale = _gather_cast_rowwise_fp8(tokens_bf16, src_tok, hidden)
+            a1_fp8, a1_scale = _gather_cast_rowwise_fp8(tokens_bf16, src_tok, hidden, packed_inv=packed_inv)
             d1 = _run_scaled_grouped_mm(a1_fp8, w1_fwd[0], a1_scale, w1_fwd[1], offs, fast_accum=fa_w1)
             del a1_fp8, a1_scale
             a2_fp8, a2_scale, _, _ = _fused_softcapped_glu_cast_rowwise_fp8(d1, src_tok, glu_combine)

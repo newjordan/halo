@@ -175,7 +175,7 @@ def test_sm100_bf16_release_state_dict_and_fallback_restore():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("seq_len", [1, 7, 13, 63, 64, 127, 129, 255, 513])
+@pytest.mark.parametrize("seq_len", [1, 7, 13, 63, 64, 127, 128, 129, 255, 513])
 @pytest.mark.parametrize("window_left", [None, 63, 127])
 def test_triton_rel_fa_fwd_odd_shapes_and_window_gt_extent(seq_len: int, window_left: int | None):
     """Covers S=1..513 with full attention, WINDOW==EXTENT (64), AND WINDOW > EXTENT (128 > 64)."""
@@ -1789,6 +1789,32 @@ def test_wave10_static_conv_k4_shift_register_bit_exact_parity(seq_len: int, wit
     torch.testing.assert_close(x_got.grad, x_ref.grad, atol=2e-2, rtol=2e-2)
     if res_got is not None and res_ref is not None:
         torch.testing.assert_close(res_got.grad, res_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9, reason="Hopper required")
+@pytest.mark.parametrize("extent,window", [(64, 32), (64, 64), (63, 63), (1024, 1024)])
+def test_triton_rel_fa_aligned_band_matches_masked_tail(monkeypatch, extent: int, window: int):
+    """A trailing query with zero upstream gradient cannot affect any earlier causal output or gradient."""
+    monkeypatch.setenv("HALO_SM90_SPLIT_GQA_DKDV", "0")
+    monkeypatch.setenv("HALO_SM90_TRITON_TMA_FWD", "0")
+    length, scale = 256, 128**-0.5
+    torch.manual_seed(909 + length + window - 1 + 1000)
+    q = torch.randn((2, length, 6, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((2, length, 2, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    pb = torch.randn((2, 6, length, extent), device="cuda", dtype=torch.bfloat16) * 0.25
+    dout = torch.randn_like(q)
+    dlse = torch.randn((2, 6, length), device="cuda") * 0.1
+
+    def run(tail: int):
+        qt, kt, vt, dy = (F.pad(x, (0, 0, 0, 0, 0, tail)) for x in (q, k, v, dout))
+        bias = F.pad(pb, (0, 0, 0, tail))
+        out, lse = triton_rel_fa_fwd(qt, kt, vt, bias, scale, window - 1)
+        dq, dk, dv, dpb = triton_rel_fa_bwd(qt, kt, vt, bias, out, dy, lse, F.pad(dlse, (0, tail)), scale, window - 1)
+        return out[:, :length], lse[:, :, :length], dq[:, :length], dk[:, :length], dv[:, :length], dpb[:, :, :length]
+
+    for aligned, masked in zip(run(0), run(1), strict=True):
+        assert torch.equal(aligned, masked)
 
 
 if __name__ == "__main__":

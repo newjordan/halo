@@ -178,6 +178,7 @@ def _inkling2_rel_fa_fwd_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    ALIGNED_BAND: tl.constexpr,
     HAS_SINK: tl.constexpr = False,
 ):
     """Coalesced Blackwell SM100 relative-bias FlashAttention forward (128x128 tmem=512, skips far-past bias loads)."""
@@ -189,7 +190,7 @@ def _inkling2_rel_fa_fwd_kernel(
     q_start = pid_m * BLOCK_M
     offs_m = q_start + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM)
-    q_mask = offs_m < seq_len
+    q_mask = tl.full([BLOCK_M], True, tl.int1) if ALIGNED_BAND else offs_m < seq_len
 
     q = tl.load(
         Q_ptr + b * stride_qb + h * stride_qh + offs_m[:, None] * stride_qs + offs_d[None, :],
@@ -237,16 +238,21 @@ def _inkling2_rel_fa_fwd_kernel(
     # Loop 2: near-band blocks with 128-bit coalesced PB_rev loads.
     for k0 in range(bias_start, kv_end, BLOCK_N):
         offs_n = k0 + offs_n_base
-        k_valid = offs_n < seq_len
+        k_valid = tl.full([BLOCK_N], True, tl.int1) if ALIGNED_BAND else offs_n < seq_len
         k = tl.load(k_base + offs_n[:, None] * stride_ks + offs_d[None, :], mask=k_valid[:, None], other=0.0)
         s = tl.dot(q, tl.trans(k)) * sm_scale_log2
         dist = offs_m[:, None] - offs_n[None, :]
         in_bias = (dist >= 0) & (dist < EXTENT) & q_mask[:, None] & k_valid[None, :]
         rev_idx = (EXTENT - 1) - dist
-        pb = tl.load(pb_base + offs_m[:, None] * stride_pbq + rev_idx, mask=in_bias, other=0.0).to(tl.float32)
+        # When the window equals the bias extent the load predicate is also the entire causal mask.
+        missing: tl.constexpr = -float("inf") if ALIGNED_BAND else 0.0
+        pb = tl.load(pb_base + offs_m[:, None] * stride_pbq + rev_idx, mask=in_bias, other=missing).to(tl.float32)
         s = tl.fma(pb, _INV_LN2, s)
-        causal_ok = (dist >= 0) & (dist < WINDOW) & k_valid[None, :] if WINDOW > 0 else (dist >= 0) & k_valid[None, :]
-        s = tl.where(causal_ok, s, -float("inf"))
+        if not ALIGNED_BAND:
+            causal_ok = (dist >= 0) & k_valid[None, :]
+            if WINDOW > 0:
+                causal_ok = causal_ok & (dist < WINDOW)
+            s = tl.where(causal_ok, s, -float("inf"))
         m_ij = tl.maximum(m_i, tl.max(s, axis=1))
         m_safe = tl.where(m_ij == -float("inf"), 0.0, m_ij)
         p = tl.math.exp2(s - m_safe[:, None])
@@ -526,10 +532,12 @@ def triton_rel_fa_fwd(
     s_ptr = sinks if has_sink else lse
     sb, sh, sl = sink_strides if has_sink and sink_strides is not None else (0, 0, 0)
 
-    # Zero-spill Hopper SM90 TMA sliding-window path (128x128 nw=8 ns=2, 0 spills, bit-exact).
+    # A full 128x128 band uses fewer registers without descriptors. TMA still helps with partial tiles.
+    aligned_band = major == 9 and window == extent and window > 0 and seq_len % 128 == 0
     es = q_bshd.element_size()
     use_tma = (
         major == 9
+        and not aligned_band
         and window > 0
         and window <= extent
         and seq_len >= 128
@@ -641,6 +649,7 @@ def triton_rel_fa_fwd(
         HEAD_DIM=head_dim,
         BLOCK_M=bm,
         BLOCK_N=bn,
+        ALIGNED_BAND=aligned_band,
         HAS_SINK=has_sink,
         num_warps=nw,
         num_stages=ns,
@@ -819,6 +828,7 @@ def _rel_fa_bwd_dkdv_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    ALIGNED_BAND: tl.constexpr,
 ):
     """Lock-free KV-centric relative-bias FlashAttention dK/dV kernel (skips far-future bias loads, O(S*W) windowed)."""
     pid_n = tl.program_id(0)
@@ -828,7 +838,7 @@ def _rel_fa_bwd_dkdv_kernel(
     n0 = pid_n * BLOCK_N
     offs_n = n0 + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, HEAD_DIM)
-    n_mask = offs_n < seq_len
+    n_mask = tl.full([BLOCK_N], True, tl.int1) if ALIGNED_BAND else offs_n < seq_len
 
     k = tl.load(
         K_ptr + b * stride_kb + h_kv * stride_kh + offs_n[:, None] * stride_ks + offs_d[None, :],
@@ -861,7 +871,7 @@ def _rel_fa_bwd_dkdv_kernel(
 
         for m0 in range(m_start, loop1_end, BLOCK_M):
             offs_m = m0 + offs_m_base
-            m_mask = offs_m < seq_len
+            m_mask = tl.full([BLOCK_M], True, tl.int1) if ALIGNED_BAND else offs_m < seq_len
             q = tl.load(q_base + offs_m[:, None] * stride_qs + offs_d[None, :], mask=m_mask[:, None], other=0.0)
             do = tl.load(do_base + offs_m[:, None] * stride_dos + offs_d[None, :], mask=m_mask[:, None], other=0.0)
             lse = tl.load(lse_base + offs_m, mask=m_mask, other=0.0)
@@ -877,7 +887,11 @@ def _rel_fa_bwd_dkdv_kernel(
             )
             in_bias_mn = causal_mn & (dist_mn < EXTENT)
             rev_idx_mn = (EXTENT - 1) - dist_mn
-            pb_mn = tl.load(pb_base + offs_m[:, None] * stride_pbq + rev_idx_mn, mask=in_bias_mn, other=0.0)
+            if ALIGNED_BAND:
+                # Invalid scores are discarded below. Wrap just their addresses into this power-of-two bias row.
+                pb_mn = tl.load(pb_base + offs_m[:, None] * stride_pbq + (rev_idx_mn & (EXTENT - 1)))
+            else:
+                pb_mn = tl.load(pb_base + offs_m[:, None] * stride_pbq + rev_idx_mn, mask=in_bias_mn, other=0.0)
             pbT = tl.trans(pb_mn).to(tl.float32)
             causal_ok = tl.trans(causal_mn)
             sT = tl.fma(pbT, _INV_LN2, sT)
@@ -1108,6 +1122,7 @@ def _rel_fa_bwd_dq_dpb_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    ALIGNED_BAND: tl.constexpr,
 ):
     """Lock-free Q-centric relative-bias FlashAttention dQ + unit-stride coalesced dPB_rev kernel (0 atomics)."""
     pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
@@ -1118,7 +1133,7 @@ def _rel_fa_bwd_dq_dpb_kernel(
     q_start = pid_m * BLOCK_M
     offs_m = q_start + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM)
-    m_mask = offs_m < seq_len
+    m_mask = tl.full([BLOCK_M], True, tl.int1) if ALIGNED_BAND else offs_m < seq_len
 
     q = tl.load(
         Q_ptr + b * stride_qb + h * stride_qh + offs_m[:, None] * stride_qs + offs_d[None, :],
@@ -1165,7 +1180,7 @@ def _rel_fa_bwd_dq_dpb_kernel(
 
     for k0 in range(bias_start, kv_end, BLOCK_N):
         offs_n = k0 + offs_n_base
-        k_valid = offs_n < seq_len
+        k_valid = tl.full([BLOCK_N], True, tl.int1) if ALIGNED_BAND else offs_n < seq_len
         k = tl.load(k_base + offs_n[:, None] * stride_ks + offs_d[None, :], mask=k_valid[:, None], other=0.0)
         v = tl.load(v_base + offs_n[:, None] * stride_vs + offs_d[None, :], mask=k_valid[:, None], other=0.0)
         s = tl.dot(q, tl.trans(k)) * sm_scale_log2
@@ -1177,9 +1192,12 @@ def _rel_fa_bwd_dq_dpb_kernel(
         )
         in_bias = causal_ok & (dist < EXTENT)
         rev_idx = (EXTENT - 1) - dist
-        pb = tl.load(pb_base + offs_m[:, None] * stride_pbq + rev_idx, mask=in_bias, other=0.0).to(tl.float32)
+        missing: tl.constexpr = -float("inf") if ALIGNED_BAND else 0.0
+        pb = tl.load(pb_base + offs_m[:, None] * stride_pbq + rev_idx, mask=in_bias, other=missing).to(tl.float32)
         s = tl.fma(pb, _INV_LN2, s)
-        p = tl.where(causal_ok, tl.math.exp2(s - lse_log2[:, None]), 0.0)
+        p = tl.math.exp2(s - lse_log2[:, None])
+        if not ALIGNED_BAND:
+            p = tl.where(causal_ok, p, 0.0)
         dp = tl.dot(do, tl.trans(v))
         ds = p * (dp - delta[:, None])
         if NEED_DPB:
@@ -1205,6 +1223,7 @@ def _triton_rel_fa_bwd_impl(
     scaling: float,
     window_left: int | None,
     *,
+    allow_split_gqa: bool = True,
     need_dpb: bool = True,
     dpb_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
@@ -1271,9 +1290,12 @@ def _triton_rel_fa_bwd_impl(
         num_warps=4,
     )
 
+    tile = max(bm_dkdv, bn_dkdv, bm_dq, bn_dq)
+    aligned_band = major == 9 and window == extent and window > 0 and seq_len % tile == 0
     num_n_tiles = triton.cdiv(seq_len, bn_dkdv)
     if (
         major == 9
+        and allow_split_gqa
         and gqa_group > 1
         and batch * num_n_tiles * num_kv_heads <= 160
         and env_flag("HALO_SM90_SPLIT_GQA_DKDV", True)
@@ -1373,6 +1395,7 @@ def _triton_rel_fa_bwd_impl(
             HEAD_DIM=head_dim,
             BLOCK_M=bm_dkdv,
             BLOCK_N=bn_dkdv,
+            ALIGNED_BAND=aligned_band and (extent & (extent - 1)) == 0,
             num_warps=nw_bwd,
             num_stages=ns_dkdv,
         )
@@ -1422,6 +1445,7 @@ def _triton_rel_fa_bwd_impl(
         HEAD_DIM=head_dim,
         BLOCK_M=bm_dq,
         BLOCK_N=bn_dq,
+        ALIGNED_BAND=aligned_band,
         num_warps=nw_bwd,
         num_stages=ns_dq,
     )
@@ -1707,11 +1731,23 @@ def warm_inkling2_fa4_kernels(device: torch.device, dtype: torch.dtype, num_head
                     triton_rel_fa_bwd(
                         q, k, k, pb_rev, out, out, lse, None, 128**-0.5, win_left, need_dpb=True, dpb_dtype=dpb_dt
                     )
-        # Warm Hopper SM90 TMA sliding-window kernel + FA3 disjoint-key merge kernel on minimal valid length.
+        if major == 9:
+            # Warm the complete-tile variants, including the grouped backward normally skipped by small grids.
+            q_a = torch.zeros((1, 128, num_heads, 128), device=device, dtype=dtype)
+            k_a = torch.zeros((1, 128, num_kv_heads, 128), device=device, dtype=dtype)
+            pb_a = torch.zeros((1, num_heads, 128, 1024), device=device, dtype=dtype)
+            out, lse = triton_rel_fa_fwd(q_a, k_a, k_a, pb_a, 128**-0.5, 1023, sinks=sinks, sink_strides=s_strides)
+            triton_rel_fa_fwd(q_a, k_a, k_a, pb_a, 128**-0.5, 1023)
+            for dpb_dt in (dtype, torch.float32):
+                _triton_rel_fa_bwd_impl(
+                    q_a, k_a, k_a, pb_a, out, out, lse, None, 128**-0.5, 1023,
+                    allow_split_gqa=False, dpb_dtype=dpb_dt,
+                )
+        # Warm the partial-tile TMA path and the FA3 disjoint-key merge.
         if major == 9 and env_flag("HALO_SM90_TRITON_TMA_FWD", True) and _ensure_triton_tma_allocator():
-            q_t = torch.zeros((1, 128, num_heads, 128), device=device, dtype=dtype)
-            k_t = torch.zeros((1, 128, num_kv_heads, 128), device=device, dtype=dtype)
-            pb_t = torch.zeros((1, num_heads, 128, 1024), device=device, dtype=dtype)
+            q_t = torch.zeros((1, 144, num_heads, 128), device=device, dtype=dtype)
+            k_t = torch.zeros((1, 144, num_kv_heads, 128), device=device, dtype=dtype)
+            pb_t = torch.zeros((1, num_heads, 144, 1024), device=device, dtype=dtype)
             triton_rel_fa_fwd(q_t, k_t, k_t, pb_t, 128**-0.5, 1023, sinks=sinks, sink_strides=s_strides)
             triton_rel_fa_fwd(q_t, k_t, k_t, pb_t, 128**-0.5, 1023)
             if _load_fa3() and env_flag("HALO_SM90_FA3_HYBRID", True):

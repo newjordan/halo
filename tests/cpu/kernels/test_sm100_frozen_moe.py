@@ -27,6 +27,7 @@ from halo.kernels.sm100_frozen_moe import (
     _fused_softcapped_glu_bwd_cast_fp8_psum,
     _fused_softcapped_glu_cast_fp8_psum,
     _gather_cast_fp8_psum_fwd_kernel,
+    _gather_cast_rowwise_fp8,
     _gather_cast_rowwise_fp8_kernel,
     _gather_cast_rowwise_fp8_split_kernel,
     _map_inv_to_psum_kernel,
@@ -518,7 +519,7 @@ def test_sm90_rowwise_fp8_triton_kernels_compile_to_cubin():
             fn=_gather_cast_rowwise_fp8_split_kernel,
             signature={
                 "src_ptr": "*bf16",
-                "src_tok_ptr": "*i32",
+                "route_ptr": "*i32",
                 "weights_ptr": "*fp32",
                 "src_exp_ptr": "*i16",
                 "w_scale_ptr": "*fp32",
@@ -534,6 +535,8 @@ def test_sm90_rowwise_fp8_triton_kernels_compile_to_cubin():
                 "BLOCK_HI": 256,
                 "HAS_WEIGHT": True,
                 "HAS_W_SCALE": True,
+                "FANOUT": 0,
+                "K_BITS": _DIRECT_K_BITS,
             },
         ),
         ASTSource(
@@ -789,6 +792,24 @@ def test_sm90_scaled_fp8_frozen_moe_parity_remat_and_cudagraph():
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(g_out, out_ng)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9, reason="SM90+ required")
+@pytest.mark.parametrize("width,top_k", [(2304, 8), (2336, 3), (3072, 4)])
+@pytest.mark.parametrize("floor", [REFERENCE_AMAX_FLOOR, GRADIENT_AMAX_FLOOR])
+def test_ragged_cast_fanout_matches_gather(width, top_k, floor):
+    """Repeated experts, zero rows and partial vectors must preserve FP8 bits and FP32 scales."""
+    torch.manual_seed(731)
+    experts = torch.randint(0, 13, (87, top_k), device="cuda")
+    weights = torch.rand(experts.shape, device="cuda")
+    _, src_tok, _, packed_inv, _ = build_direct_ragged_routing_gpu(experts, weights, 16)
+    x = torch.randn((87, width), device="cuda", dtype=torch.bfloat16)
+    x[0].zero_()
+    x[1].mul_(1e-8)
+    expected, scales = _gather_cast_rowwise_fp8(x, src_tok, width, floor=floor)
+    actual, fanout_scales = _gather_cast_rowwise_fp8(x, src_tok, width, packed_inv=packed_inv, floor=floor)
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(fanout_scales, scales)
 
 
 if __name__ == "__main__":
