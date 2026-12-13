@@ -167,10 +167,7 @@ def _operands(a: torch.Tensor, b: torch.Tensor, sa: torch.Tensor, sb: torch.Tens
     if not a.is_cuda or torch.cuda.get_device_capability(a.device)[0] != 9:
         raise ValueError("Persistent grouped FP8 requires SM90; use scaled_fp8 on other architectures")
     w4 = b.dtype == torch.uint8
-    if w4:
-        bank = b
-    else:
-        bank = b.transpose(1, 2)
+    bank = b if w4 else b.transpose(1, 2)
     e, rows, width = bank.shape
     cols = width * (2 if w4 else 1)
     k, n = (rows, cols) if transpose else (cols, rows)
@@ -184,8 +181,15 @@ def _operands(a: torch.Tensor, b: torch.Tensor, sa: torch.Tensor, sb: torch.Tens
         raise ValueError("Expected contiguous SM90 FP8 rows, matching scales/offsets and 128-aligned frozen experts")
     a_desc = TensorDescriptor.from_tensor(a, [_BLOCK_M, _BLOCK_K])
     b_desc = TensorDescriptor.from_tensor(bank.view(-1, width), [_BLOCK_N, _BLOCK_K // 2 if w4 else _BLOCK_K])
-    meta = dict(E_PAD=max(128, triton.next_power_of_2(e)), K=k, N=n, BM=_BLOCK_M, BN=_BLOCK_N, BK=_BLOCK_K,
-                GROUP=_MX_GROUP if w4 else 0)
+    meta = {
+        "E_PAD": max(128, triton.next_power_of_2(e)),
+        "K": k,
+        "N": n,
+        "BM": _BLOCK_M,
+        "BN": _BLOCK_N,
+        "BK": _BLOCK_K,
+        "GROUP": _MX_GROUP if w4 else 0,
+    }
     return a_desc, b_desc, meta
 
 
@@ -219,37 +223,37 @@ def _grouped_glu_kernel(a, b, sa, sb, offs, dst, scales, d1, d1_sf, scratch, exp
                         FLOOR: tl.constexpr, FMAX: tl.constexpr):
     # One persistent CTA owns complete output rows. The exact FP32 GLU values span more than an SM's
     # register file at I=1152. Reuse a bounded stripe per CTA rather than spilling a full projection.
-    I: tl.constexpr = N // 2
+    half_n: tl.constexpr = N // 2
     pid = tl.program_id(0)
     lane = tl.arange(0, BM)
-    stripe = scratch + (pid * BM + lane[:, None]) * I + tl.arange(0, BN)[None, :]
+    stripe = scratch + (pid * BM + lane[:, None]) * half_n + tl.arange(0, BN)[None, :]
     ends, total = _tile_ends(offs, experts, E_PAD, BM)
     for tile in tl.range(pid, total, tl.num_programs(0), num_stages=1):
         expert, row, end = _tile_bounds(offs, ends, tile, BM)
         m = row + lane
         sx = tl.load(sa + m, mask=m < end, other=0.0)
         peak = tl.full((BM,), FLOOR, tl.float32)
-        for j in tl.range(I // BN, num_stages=1):
+        for j in tl.range(half_n // BN, num_stages=1):
             col = j * BN
             n = col + tl.arange(0, BN)
             g, u = _dot_tile(a, b, sb, expert, row, col, 0, K, N, BM, BN, BK, GROUP, False, FAST, True)
             g *= tl.load(sb + expert * N + n)[None, :]
-            u *= tl.load(sb + expert * N + I + n)[None, :]
+            u *= tl.load(sb + expert * N + half_n + n)[None, :]
             gate = (g * sx[:, None]).to(tl.bfloat16).to(tl.float32)
             up = (u * sx[:, None]).to(tl.bfloat16).to(tl.float32)
             if SAVE:
                 _save_projection(gate, d1, d1_sf, m, end, col, N, BN, COMPACT, FLOOR, FMAX)
-                _save_projection(up, d1, d1_sf, m, end, col + I, N, BN, COMPACT, FLOOR, FMAX)
+                _save_projection(up, d1, d1_sf, m, end, col + half_n, N, BN, COMPACT, FLOOR, FMAX)
             y = (gate_cap * fast_tanh(gate * inv_gate)) * tl.sigmoid(gate) * (up_cap * fast_tanh(up * inv_up))
             peak = tl.maximum(peak, tl.max(tl.abs(y), axis=1))
             tl.store(stripe + col, y)
         tl.debug_barrier()
         tl.store(scales + m, peak / FMAX, mask=m < end)
-        for j in tl.range(I // BN, num_stages=1):
+        for j in tl.range(half_n // BN, num_stages=1):
             y = tl.load(stripe + j * BN)
             q = tl.clamp(y * (FMAX / peak)[:, None], -FMAX, FMAX)
             n = j * BN + tl.arange(0, BN)
-            tl.store(dst + m[:, None] * I + n[None, :], q, mask=(m < end)[:, None])
+            tl.store(dst + m[:, None] * half_n + n[None, :], q, mask=(m < end)[:, None])
         tl.debug_barrier()
 
 
