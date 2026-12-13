@@ -10,6 +10,7 @@ import contextlib
 import functools
 import threading
 import weakref
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -47,6 +48,19 @@ _fp8_linear_weight_cache: dict[
         tuple[torch.Tensor, torch.Tensor],
     ],
 ] = {}
+
+
+@dataclass(slots=True)
+class _AttentionPack:
+    key: tuple[tuple[int, int], ...]
+    refs: tuple[weakref.ref[torch.Tensor], ...]
+    weight: torch.Tensor
+    scale: torch.Tensor | None
+    backward: tuple[torch.Tensor, torch.Tensor] | None
+
+
+# Index by the shared prefix; check the requested (identity, version) tuple on every hit.
+_attention_packs: dict[tuple[int, int, bool], _AttentionPack] = {}
 
 
 @contextlib.contextmanager
@@ -194,7 +208,7 @@ def quant_rowwise_fp8_2d(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     if 2048 < k <= 4096:
         blk_hi = max(64, triton.next_power_of_2(k - 2048))
         _rowwise_fp8_quant_split_kernel[(m,)](x_c, out, sc, k, BLOCK_LO=2048, BLOCK_HI=blk_hi, num_warps=4)
-    elif k <= 2048:
+    elif k <= 8192:
         blk_c = max(64, triton.next_power_of_2(k))
         _rowwise_fp8_quant_kernel[(m,)](x_c, out, sc, m, k, BLOCK_C=blk_c, num_warps=4 if blk_c >= 1024 else 2)
     else:
@@ -205,42 +219,61 @@ def quant_rowwise_fp8_2d(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
 
 
 def sm90_fp8_attn_linear_enabled() -> bool:
-    """Whether Hopper SM90 rowwise-FP8 frozen-base attention projections (``M >= 4096``) are enabled."""
+    """Whether Hopper SM90 rowwise-FP8 frozen-base attention projections are enabled."""
     return env_flag("HALO_SM90_FP8_ATTN_LINEAR", True)
 
 
+def fused_attn_qkv_ogate_enabled() -> bool:
+    return env_flag("HALO_FUSED_ATTN_QKV_OGATE", True)
+
+
+def _supports_sm90_weight(w: torch.Tensor) -> bool:
+    return (
+        w.is_cuda
+        and w.dtype == torch.bfloat16
+        and not w.requires_grad
+        and min(w.shape) >= 1024
+        and w.shape[0] % 16 == w.shape[1] % 16 == 0
+        and torch.cuda.get_device_capability(w.device)[0] == 9
+    )
+
+
 def supports_sm90_fp8_frozen_linear(x_2d: torch.Tensor, base_w: torch.Tensor) -> bool:
-    """True on Hopper SM90 for large frozen-base BF16 attention projections (``Q/K/V/O/OGate``, ``M >= 4096``)."""
-    if (
-        not sm90_fp8_attn_linear_enabled()
-        or not (x_2d.is_cuda and base_w.is_cuda)
-        or x_2d.dtype != torch.bfloat16
-        or base_w.dtype != torch.bfloat16
-        or base_w.requires_grad
-    ):
-        return False
-    m, k = x_2d.shape
-    n = base_w.shape[0]
-    min_m = env_int("HALO_SM90_FP8_ATTN_MIN_M", 2048)
-    if m < min_m or k < 1024 or n < 1024:
-        return False
-    if (m % 16) != 0 or (k % 16) != 0 or (n % 16) != 0:
-        return False
-    major, _ = torch.cuda.get_device_capability(x_2d.device)
-    return major == 9
+    """True on Hopper SM90 for large frozen-base BF16 attention projections."""
+    return (
+        sm90_fp8_attn_linear_enabled()
+        and x_2d.is_cuda
+        and x_2d.dtype == torch.bfloat16
+        and x_2d.shape[0] >= env_int("HALO_SM90_FP8_ATTN_MIN_M", 2048)
+        and x_2d.shape[0] % 16 == 0
+        and x_2d.shape[1] == base_w.shape[1]
+        and _supports_sm90_weight(base_w)
+    )
+
+
+def _quantize_fp8_weight(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    rows = w.contiguous().float()
+    scale = rows.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 448.0
+    quantized = (rows / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return quantized.t(), scale.t().contiguous()
 
 
 def _quantize_fp8_linear_pair(
     base_w: torch.Tensor,
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     with torch.no_grad():
-        wf_f = base_w.float()
-        sf = wf_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 448.0
-        wf = (wf_f / sf).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
-        wt_f = base_w.t().contiguous().float()
-        sb = wt_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 448.0
-        wb = (wt_f / sb).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
-        return (wf.t(), sf.t().contiguous()), (wb.t(), sb.t().contiguous())
+        return _quantize_fp8_weight(base_w), _quantize_fp8_weight(base_w.t())
+
+
+def _cache_fp8_weight(w, fwd_pair, bwd_pair):
+    key = id(w)
+
+    def release(ref, cache=_fp8_linear_weight_cache):
+        entry = cache.get(key)
+        if entry is not None and entry[0] is ref:
+            cache.pop(key)
+
+    _fp8_linear_weight_cache[key] = (weakref.ref(w, release), w._version, fwd_pair, bwd_pair)
 
 
 def _get_fp8_frozen_linear_weights(
@@ -254,11 +287,54 @@ def _get_fp8_frozen_linear_weights(
         if ref() is base_w and cached_ver == ver and fwd_pair[0].device == base_w.device:
             return fwd_pair, bwd_pair
     fwd_pair, bwd_pair = _quantize_fp8_linear_pair(base_w)
-    if not torch.cuda.is_current_stream_capturing():
-        if len(_fp8_linear_weight_cache) >= 512:
-            _fp8_linear_weight_cache.clear()
-        _fp8_linear_weight_cache[key] = (weakref.ref(base_w), ver, fwd_pair, bwd_pair)
+    if not base_w.is_cuda or not torch.cuda.is_current_stream_capturing():
+        _cache_fp8_weight(base_w, fwd_pair, bwd_pair)
     return fwd_pair, bwd_pair
+
+
+def _get_attention_pack(weights: tuple[torch.Tensor, ...], fp8: bool) -> _AttentionPack:
+    """Cache frozen [Q, gate, K, V] rows. The first two also serve the message-conditioned passes."""
+    index = (id(weights[0]), id(weights[1]), fp8)
+    key = tuple((id(w), w._version) for w in weights)
+    fused_bwd = fp8 and env_flag("HALO_SM90_FUSED_QKV_BWD_FP8", False)
+    hit = _attention_packs.get(index)
+    if (
+        hit is not None
+        and hit.key[: len(weights)] == key
+        and all(ref() is w for ref, w in zip(hit.refs, weights, strict=False))
+        and hit.weight.device == weights[0].device
+        and (hit.backward is not None) == fused_bwd
+    ):
+        return hit
+    if weights[0].is_cuda and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "Cold fused attention weights: warm up the same projection shapes before CUDA graph capture"
+        )
+
+    def release(ref, cache=_attention_packs):
+        entry = cache.get(index)
+        if entry is not None and any(r is ref for r in entry.refs):
+            cache.pop(index)
+
+    refs = tuple(weakref.ref(w, release) for w in weights)
+    scale = backward = None
+    if fp8:
+        pairs = [_get_fp8_frozen_linear_weights(w) for w in weights]
+        packed = torch.cat([fwd[0].t() for fwd, _ in pairs]).t()
+        scale = torch.cat([fwd[1] for fwd, _ in pairs], dim=1)
+        # Standalone K/V and fallback calls must alias the pack, not retain four more forward matrices.
+        start = 0
+        for w, (_, bwd) in zip(weights, pairs, strict=True):
+            end = start + w.shape[0]
+            _cache_fp8_weight(w, (packed[:, start:end], scale[:, start:end]), bwd)
+            start = end
+        if fused_bwd:
+            backward = _quantize_fp8_weight(torch.cat(weights).t())
+    else:
+        packed = torch.cat(weights)
+    pack = _AttentionPack(key, refs, packed, scale, backward)
+    _attention_packs[index] = pack
+    return pack
 
 
 def prepare_sm90_fp8_frozen_attn_weights(text_model: nn.Module) -> int:
@@ -274,23 +350,22 @@ def prepare_sm90_fp8_frozen_attn_weights(text_model: nn.Module) -> int:
         if attn is None:
             continue
         for mod in attn.modules():
-            if (
-                type(mod) is nn.Linear
-                and mod.weight.is_cuda
-                and mod.weight.dtype == torch.bfloat16
-                and not mod.weight.requires_grad
-                and mod.weight.shape[0] >= 1024
-                and mod.weight.shape[1] >= 1024
-                and (mod.weight.shape[0] % 16) == 0
-                and (mod.weight.shape[1] % 16) == 0
-                and torch.cuda.get_device_capability(mod.weight.device)[0] == 9
-            ):
+            if type(mod) is nn.Linear and _supports_sm90_weight(mod.weight):
                 key = id(mod.weight)
                 ver = mod.weight._version
                 hit = _fp8_linear_weight_cache.get(key)
                 if hit is None or hit[0]() is not mod.weight or hit[1] != ver:
                     _get_fp8_frozen_linear_weights(mod.weight)
                     prepared += 1
+        if fused_attn_qkv_ogate_enabled() and fast_lora_enabled():
+            gate = getattr(getattr(attn, "o_proj", None), "gate_proj", None)
+            if type(gate) is nn.Linear and _supports_sm90_weight(gate.weight):
+                projections = (attn.q_proj.linear, gate, attn.k_proj.linear, attn.v_proj.linear)
+                weights = tuple(p.weight for p in projections)
+                if all(_supports_sm90_weight(w) for w in weights) and len({w.shape[1] for w in weights}) == 1:
+                    _get_attention_pack(weights, fp8=True)
+                elif _supports_sm90_weight(weights[0]) and weights[0].shape[1] == gate.weight.shape[1]:
+                    _get_attention_pack(weights[:2], fp8=True)
     return prepared
 
 
@@ -301,7 +376,10 @@ def warm_sm90_fp8_attn_kernels(device: torch.device, hidden: int = 2304, attn_di
     if torch.cuda.get_device_capability(device)[0] != 9:
         return
     with torch.inference_mode(False), torch.no_grad():
-        for k in (1024, hidden, attn_dim):
+        widths = [1024, hidden, attn_dim]
+        if env_flag("HALO_SM90_FUSED_QKV_BWD_FP8", False):
+            widths.extend((2 * attn_dim, 2 * attn_dim + 2 * 1024))
+        for k in widths:
             if k >= 1024 and (k % 16) == 0:
                 x = torch.zeros((16, k), device=device, dtype=torch.bfloat16)
                 quant_rowwise_fp8_2d(x)
@@ -676,6 +754,159 @@ def _can_use_fast_lora(module, x: torch.Tensor, adapter_names: Any, variant_kwar
     ):
         return False, None
     return True, active
+
+
+def _attention_dx(douts, weights, pack: _AttentionPack):
+    if pack.scale is not None and pack.backward is None:
+        # Preserve each projection's own activation and weight scales by default.
+        dx = _sm90_fp8_linear_bwd_dx(douts[0], weights[0])
+        for dout, w in zip(douts[1:], weights[1:], strict=True):
+            dx.add_(_sm90_fp8_linear_bwd_dx(dout, w))
+        return dx
+    dout = torch.cat(douts, dim=1)
+    if pack.backward is None:
+        return torch.mm(dout, pack.weight[: dout.shape[1]])
+    wb, sb = pack.backward
+    d_fp8, d_scale = quant_rowwise_fp8_2d(dout)
+    return torch._scaled_mm(
+        d_fp8, wb[: dout.shape[1]], scale_a=d_scale, scale_b=sb, out_dtype=torch.bfloat16, use_fast_accum=True
+    )
+
+
+class _FusedAttentionLoRAFunction(torch.autograd.Function):
+    """Project [Q, gate, K, V] or its [Q, gate] prefix, with one shared LoRA-A GEMM."""
+
+    @staticmethod
+    def forward(ctx, x, weights, biases, pack, scaling, *adapters):
+        x_2d = x.reshape(-1, x.shape[-1])
+        widths = [w.shape[0] for w in weights]
+        width = sum(widths)
+        if pack.scale is None:
+            out = F.linear(x_2d, pack.weight[:width])
+        else:
+            x_fp8, x_scale = quant_rowwise_fp8_2d(x_2d)
+            out = torch._scaled_mm(
+                x_fp8,
+                pack.weight[:, :width],
+                scale_a=x_scale,
+                scale_b=pack.scale[:, :width],
+                out_dtype=torch.bfloat16,
+                use_fast_accum=True,
+            )
+            del x_fp8, x_scale
+        parts = out.split(widths, dim=1)
+        for part, bias in zip(parts, biases, strict=True):
+            if bias is not None:
+                part.add_(bias)
+
+        cast = tuple(_get_cast_lora_weight(w, x.dtype) for w in adapters)
+        a, b = cast[::2], cast[1::2]
+        h = F.linear(x_2d, torch.cat(a) if len(a) > 1 else a[0])
+        if scaling != 0.0:
+            for y, hi, bi in zip((parts[0], *parts[2:]), h.chunk(len(b), dim=1), b, strict=True):
+                y.addmm_(hi, bi.t(), alpha=scaling)
+        if ctx is not None:
+            # Save the shared casts, not another packed A per layer call.
+            ctx.save_for_backward(x_2d, h, *cast, *weights)
+            ctx.shape = x.shape
+            ctx.pack = pack
+            ctx.scaling = scaling
+            ctx.dtypes = tuple(w.dtype for w in adapters)
+        # Norms, short convolutions and the sigmoid gate all consume contiguous rows.
+        return torch.split_with_sizes_copy(out.view(*x.shape[:-1], width), widths, dim=-1)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grad_outputs):
+        x, h, *saved = ctx.saved_tensors
+        n = len(ctx.dtypes)
+        a, b, weights = saved[:n:2], saved[1:n:2], saved[n:]
+        douts = [g.reshape(-1, g.shape[-1]) for g in grad_outputs]
+        need_dx = ctx.needs_input_grad[0]
+        need_da = ctx.needs_input_grad[5::2]
+        need_db = ctx.needs_input_grad[6::2]
+        grads = [None] * n
+        dh = torch.empty_like(h) if need_dx or any(need_da) else None
+        for i, (dy, hi, bi) in enumerate(zip((douts[0], *douts[2:]), h.chunk(len(b), dim=1), b, strict=True)):
+            if need_db[i]:
+                dtype = ctx.dtypes[2 * i + 1]
+                if _use_short_seq_fp32_lora(x.shape[0], x.device, dtype):
+                    db = torch.mm(dy.float().t(), hi.float()).mul_(ctx.scaling)
+                else:
+                    db = torch.empty_like(bi).addmm_(dy.t(), hi, beta=0, alpha=ctx.scaling)
+                grads[2 * i + 1] = db.to(dtype)
+            if dh is not None:
+                dh.narrow(1, i * hi.shape[1], hi.shape[1]).addmm_(dy, bi, beta=0, alpha=ctx.scaling)
+
+        if any(need_da):
+            if _use_short_seq_fp32_lora(x.shape[0], x.device, ctx.dtypes[0]):
+                da = torch.mm(dh.float().t(), x.float())
+            else:
+                da = torch.mm(dh.t(), x)
+            for i, dai in enumerate(da.chunk(len(a))):
+                if need_da[i]:
+                    grads[2 * i] = dai.to(ctx.dtypes[2 * i])
+        dx = None
+        if need_dx:
+            dx = _attention_dx(douts, weights, ctx.pack)
+            dx.addmm_(dh, torch.cat(a) if len(a) > 1 else a[0])
+            dx = dx.view(ctx.shape)
+        return dx, None, None, None, None, *grads
+
+
+def _fused_attention_lora(x: torch.Tensor, gate: nn.Module, projections: tuple[nn.Module, ...]):
+    if (
+        torch.compiler.is_compiling()
+        or not fused_attn_qkv_ogate_enabled()
+        or not x.is_cuda
+        or type(gate) is not nn.Linear
+        or _has_hooks(gate)
+        or gate.weight.requires_grad
+        or gate.weight.dtype != x.dtype
+        or (gate.bias is not None and gate.bias.requires_grad)
+    ):
+        return None
+    from peft.tuners.lora.layer import Linear as LoraLinear  # noqa: PLC0415
+
+    adapters = []
+    scaling = None
+    for module in projections:
+        if type(module) is not LoraLinear or _has_hooks(module) or module.fan_in_fan_out:
+            return None
+        ok, active = _can_use_fast_lora(module, x, None, {})
+        if not ok or active is None or _has_hooks(module.lora_dropout[active]):
+            return None
+        a = module.lora_A[active].weight
+        b = module.lora_B[active].weight
+        scale = float(module.scaling[active])
+        if adapters and (a.shape != adapters[0].shape or a.dtype != adapters[0].dtype or scaling != scale):
+            return None
+        adapters.extend((a, b))
+        scaling = scale
+    bases = (projections[0].base_layer, gate, *(p.base_layer for p in projections[1:]))
+    weights = tuple(base.weight for base in bases)
+    if any(w.shape[1] != x.shape[-1] for w in weights) or any(
+        type(w) not in (nn.Parameter, torch.Tensor) or w.device != x.device for w in (*weights, *adapters)
+    ):
+        return None
+    x_2d = x.reshape(-1, x.shape[-1])
+    fp8 = [supports_sm90_fp8_frozen_linear(x_2d, w) for w in weights]
+    if any(fp8) and not all(fp8):
+        return None
+    pack = _get_attention_pack(weights, fp8[0])
+    return run_kernel_function(
+        _FusedAttentionLoRAFunction, x, weights, tuple(p.bias for p in bases), pack, scaling, *adapters
+    )
+
+
+def fused_qkv_ogate_lora(x: torch.Tensor, q: nn.Module, k: nn.Module, v: nn.Module, gate: nn.Module):
+    """Return (Q, gate logits, K, V) or None if the shared-input projections cannot be fused."""
+    return _fused_attention_lora(x, gate, (q, k, v))
+
+
+def fused_q_ogate_lora(x: torch.Tensor, q: nn.Module, gate: nn.Module):
+    """Return (Q, gate logits) or None if the query and gate cannot be fused."""
+    return _fused_attention_lora(x, gate, (q,))
 
 
 def apply_fast_lora_patch(patch_fn: Any = None) -> None:

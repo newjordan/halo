@@ -28,6 +28,9 @@ from halo.kernels.dynamic_conv import fused_decomposed_dynamic_short_conv
 from halo.kernels.fast_lora import (
     apply_fast_lora_patch,
     fast_lora_enabled,
+    fused_attn_qkv_ogate_enabled,
+    fused_q_ogate_lora,
+    fused_qkv_ogate_lora,
     prepare_sm90_fp8_frozen_attn_weights,
     try_fused_gated_output_lora,
     try_sm90_fp8_frozen_linear,
@@ -1704,21 +1707,133 @@ def _short_convolution_forward(upstream):
 def _gated_output_projection_forward(upstream):
     """Fuse the fp32 sigmoid gate multiply on CUDA while keeping ``gate_proj`` and ``linear`` module hooks intact."""
 
-    def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        if env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True) and not torch.compiler.is_compiling():
+    def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor, *, gate_logits=None) -> torch.Tensor:
+        fused = env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True) and not torch.compiler.is_compiling()
+        if gate_logits is None:
+            if not fused:
+                return upstream(self, attn_output, hidden_states)
             gate_logits = try_sm90_fp8_frozen_linear(self.gate_proj, hidden_states)
             if gate_logits is None:
                 gate_logits = self.gate_proj(hidden_states)
-            if supports_fused_sigmoid_gate_mul(attn_output, gate_logits):
-                fused_out = try_fused_gated_output_lora(self.linear, attn_output, gate_logits)
-                if fused_out is not None:
-                    return fused_out
-                return self.linear(fused_sigmoid_gate_mul(attn_output, gate_logits))
-            attn_output = (attn_output.float() * torch.sigmoid(gate_logits.float())).to(attn_output.dtype)
-            return self.linear(attn_output)
-        return upstream(self, attn_output, hidden_states)
+        if fused and supports_fused_sigmoid_gate_mul(attn_output, gate_logits):
+            fused_out = try_fused_gated_output_lora(self.linear, attn_output, gate_logits)
+            if fused_out is not None:
+                return fused_out
+            return self.linear(fused_sigmoid_gate_mul(attn_output, gate_logits))
+        return self.linear((attn_output.float() * torch.sigmoid(gate_logits.float())).to(attn_output.dtype))
 
     return forward
+
+
+def _loop_input_projections(attn, hidden_states, key_hidden_states, value_hidden_states):
+    q, k, v, o = attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj
+    if (
+        not hidden_states.is_cuda
+        or not fused_attn_qkv_ogate_enabled()
+        or type(q) is not inkling2_loop_modeling.Inkling2LoopQueryProjection
+        or type(k) is not inkling2_loop_modeling.Inkling2LoopKeyValueProjection
+        or type(v) is not inkling2_loop_modeling.Inkling2LoopKeyValueProjection
+        or type(o) is not inkling2_loop_modeling.Inkling2LoopGatedOutputProjection
+        or any(_has_hooks(m) for m in (attn, q, k, v, o))
+    ):
+        return None
+    if key_hidden_states is hidden_states and value_hidden_states is hidden_states:
+        return fused_qkv_ogate_lora(hidden_states, q.linear, k.linear, v.linear, o.gate_proj)
+    return fused_q_ogate_lora(hidden_states, q.linear, o.gate_proj)
+
+
+def _loop_attention_forward(upstream, *, sliding: bool):
+    """Uncached Mini attention. Sliding and full attention take different positional arguments."""
+
+    def forward(
+        self,
+        hidden_states,
+        key_hidden_states,
+        value_hidden_states,
+        attention_mask,
+        relative_distance,
+        conv_mask=None,
+        cache=None,
+        cache_offset=0,
+        **kwargs,
+    ):
+        projected = None
+        if cache is None and not torch.compiler.is_compiling():
+            projected = _loop_input_projections(self, hidden_states, key_hidden_states, value_hidden_states)
+        if projected is None:
+            return upstream(
+                self,
+                hidden_states,
+                key_hidden_states=key_hidden_states,
+                value_hidden_states=value_hidden_states,
+                attention_mask=attention_mask,
+                relative_distance=relative_distance,
+                conv_mask=conv_mask,
+                cache=cache,
+                cache_offset=cache_offset,
+                **kwargs,
+            )
+        position_ids = kwargs["position_ids"]
+        q, gate_logits, *kv = projected
+        q = q.view(*q.shape[:-1], -1, self.q_proj.head_dim)
+        query = self.q_proj.norm(q, position_ids).transpose(1, 2)
+
+        def key_or_value(proj, inputs, index):
+            if not kv:
+                return proj(inputs, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+            states = proj.sconv(
+                kv[index], inputs, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+            )
+            states = states.view(*states.shape[:-1], -1, proj.head_dim)
+            return proj.norm(states).transpose(1, 2)
+
+        key = key_or_value(self.k_proj, key_hidden_states, 0)
+        value = key_or_value(self.v_proj, value_hidden_states, 1)
+        attention = inkling2_loop_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, inkling2_loop_modeling.eager_attention_forward
+        )
+        output, weights = attention(
+            self,
+            query,
+            key,
+            value,
+            attention_mask,
+            dropout=self.attention_dropout if self.training else 0.0,
+            scaling=self.scaling,
+            sliding_window=self.sliding_window,
+            position_bias=self.relative_position_bias(hidden_states, relative_distance, position_ids),
+            sinks=self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1),
+            **kwargs,
+        )
+        output = output.reshape(*hidden_states.shape[:-1], -1).contiguous()
+        return self.o_proj(output, hidden_states, gate_logits=gate_logits), weights
+
+    def sliding_forward(
+        self,
+        hidden_states,
+        attention_mask,
+        relative_distance,
+        conv_mask=None,
+        cache=None,
+        key_hidden_states=None,
+        value_hidden_states=None,
+        cache_offset=0,
+        **kwargs,
+    ):
+        return forward(
+            self,
+            hidden_states,
+            hidden_states if key_hidden_states is None else key_hidden_states,
+            hidden_states if value_hidden_states is None else value_hidden_states,
+            attention_mask,
+            relative_distance,
+            conv_mask,
+            cache,
+            cache_offset,
+            **kwargs,
+        )
+
+    return takes_legacy_cache_names(functools.wraps(upstream)(sliding_forward if sliding else forward))
 
 
 def _scaled_l2_clip_forward(upstream):
@@ -2139,6 +2254,50 @@ def apply_inkling2_patches() -> None:
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
     if message_residual.forward is not _message_attention_residual_forward:
+        sliding = inkling2_loop_modeling.Inkling2LoopSlidingAttention
+        full = inkling2_loop_modeling.Inkling2LoopFullAttention
+        verify_upstream_parameters(
+            inkling2_loop_modeling.Inkling2LoopQueryProjection.forward,
+            ("self", "hidden_states", "position_ids"),
+            "_loop_attention_forward",
+        )
+        verify_upstream_parameters(
+            inkling2_loop_modeling.Inkling2LoopKeyValueProjection.forward,
+            ("self", "hidden_states", "cache", "conv_mask", "cache_offset", "kwargs"),
+            "_loop_attention_forward",
+        )
+        verify_upstream_parameters(
+            sliding.forward,
+            (
+                "self",
+                "hidden_states",
+                "attention_mask",
+                "relative_distance",
+                "conv_mask",
+                "cache",
+                "key_hidden_states",
+                "value_hidden_states",
+                "cache_offset",
+                "kwargs",
+            ),
+            "_loop_attention_forward",
+        )
+        verify_upstream_parameters(
+            full.forward,
+            (
+                "self",
+                "hidden_states",
+                "key_hidden_states",
+                "value_hidden_states",
+                "attention_mask",
+                "relative_distance",
+                "conv_mask",
+                "cache",
+                "cache_offset",
+                "kwargs",
+            ),
+            "_loop_attention_forward",
+        )
         verify_upstream_parameters(
             message_residual.forward,
             ("self", "block_states", "partial_block_states", "loop_layer_idx"),
@@ -2151,6 +2310,8 @@ def apply_inkling2_patches() -> None:
         ("SlidingDecoderLayer", "FullDecoderLayer", "SlidingLoopDecoderLayer", "FullLoopDecoderLayer"),
     )
     if message_residual.forward is not _message_attention_residual_forward:
+        patch_layer_forward(sliding, _loop_attention_forward(sliding.forward, sliding=True))
+        patch_layer_forward(full, _loop_attention_forward(full.forward, sliding=False))
         patch_layer_forward(message_residual, _message_attention_residual_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
     loop_text_model = inkling2_loop_modeling.Inkling2LoopTextModel
