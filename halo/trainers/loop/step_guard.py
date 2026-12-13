@@ -17,7 +17,7 @@ from halo.log import KEY_PREVIEW_COUNT
 from halo.optimizers.step_skip import DeviceStepSkipMixin
 from halo.runtime.consensus import reject_across_ranks
 from halo.runtime.dtensor import materialize_dtensor, to_local
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -27,13 +27,26 @@ def _stepped_optimizer(optimizer):
     return getattr(optimizer, "optimizer", optimizer)
 
 
+def _can_flag_adamw(optimizer, norm: torch.Tensor) -> bool:
+    """Only stock fused AdamW consumes found_inf in every group. Leave AMP's attributes to its scaler."""
+    return (
+        type(optimizer) is torch.optim.AdamW
+        and norm.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and not is_multi_rank_run()
+        and not hasattr(optimizer, "found_inf")
+        and not hasattr(optimizer, "grad_scale")
+        and all(group.get("fused") for group in optimizer.param_groups)
+    )
+
+
 class NonFiniteStepGuardMixin:
     _max_consecutive_nonfinite_steps = DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
     # The verdict on the step about to be taken: a host skip, or (step, device flag) for a toolkit optimizer.
     _skip_next_optimizer_step = False
     _device_skip: tuple[int, torch.Tensor] | None = None
     # (step, optimizer) of the step an optimizer took under a device flag the host has not read yet.
-    _unread_verdict: tuple[int, DeviceStepSkipMixin] | None = None
+    _unread_verdict: tuple[int, DeviceStepSkipMixin | torch.optim.AdamW] | None = None
+    _lazy_adam_state: list[tuple[torch.Tensor, bool]] | None = None
     # That step's norm in host memory (pinned on CUDA), and the event its copy completes at.
     _verdict_norm: torch.Tensor | None = None
     _verdict_copied: torch.cuda.Event | None = None
@@ -56,15 +69,27 @@ class NonFiniteStepGuardMixin:
         current = optimizer.step
         trainer_ref = weakref.ref(self)
 
-        def skips(opt) -> bool:
+        def guarded_step(opt, call, *args, **kwargs):
             trainer = trainer_ref()
-            return trainer is not None and trainer._hand_over_verdict(opt)
+            if trainer is None:
+                return call(*args, **kwargs)
+            pending = trainer._device_skip
+            if trainer._hand_over_verdict(opt):
+                # The scheduler's wrapper, bypassed here, marks the step taken; unmarked, its next step warns.
+                opt._opt_called = True
+                return None
+            if pending is None or trainer._device_skip is not None or trainer._lazy_adam_state is None:
+                return call(*args, **kwargs)
+            try:
+                return call(*args, **kwargs)
+            finally:
+                del opt.found_inf
 
         if isinstance(current, types.MethodType):
             stock_step = current.__func__
 
             def step(opt, *args, **kwargs):
-                return None if skips(opt) else stock_step(opt, *args, **kwargs)
+                return guarded_step(opt, stock_step, opt, *args, **kwargs)
 
             optimizer.step = types.MethodType(step, optimizer)
         else:
@@ -72,12 +97,7 @@ class NonFiniteStepGuardMixin:
 
             @functools.wraps(current)
             def step(*args, **kwargs):
-                opt = optimizer_ref()
-                if not skips(opt):
-                    return current(*args, **kwargs)
-                # The scheduler's wrapper, bypassed here, marks the step taken; unmarked, its next step warns.
-                opt._opt_called = True
-                return None
+                return guarded_step(optimizer_ref(), current, *args, **kwargs)
 
             optimizer.step = step
         optimizer._nonfinite_step_skip_installed = True
@@ -90,8 +110,17 @@ class NonFiniteStepGuardMixin:
             return False
         if self._device_skip is not None:
             (step, flag), self._device_skip = self._device_skip, None
-            optimizer.skip_next_step_if(flag)
             torch.where(flag, self._tr_loss_before_step, self._tr_loss, out=self._tr_loss)
+            if isinstance(optimizer, DeviceStepSkipMixin):
+                optimizer.skip_next_step_if(flag)
+            else:
+                # Fused AdamW undoes its step increments and skips the writes, but initializes state before
+                # checking found_inf. Only lazy slots need restoring, including a late first gradient.
+                state = optimizer.state
+                self._lazy_adam_state = [
+                    (p, p in state) for group in optimizer.param_groups for p in group["params"] if not state.get(p)
+                ]
+                optimizer.found_inf = flag.float()
             self._unread_verdict = (step, optimizer)
             return False
         if not self._skip_next_optimizer_step:
@@ -109,7 +138,10 @@ class NonFiniteStepGuardMixin:
         if isinstance(self.optimizer, AcceleratedOptimizer) and self.optimizer.scaler is not None:
             return grad_norm
         step = self.state.global_step + 1
-        if isinstance(grad_norm, torch.Tensor) and isinstance(_stepped_optimizer(self.optimizer), DeviceStepSkipMixin):
+        optimizer = _stepped_optimizer(self.optimizer)
+        if isinstance(grad_norm, torch.Tensor) and (
+            isinstance(optimizer, DeviceStepSkipMixin) or (grad_norm.is_cuda and _can_flag_adamw(optimizer, grad_norm))
+        ):
             self._device_skip = (step, self._copy_norm_to_host(grad_norm))
         else:
             norm = float(materialize_dtensor(grad_norm)) if isinstance(grad_norm, torch.Tensor) else float(grad_norm)
@@ -130,7 +162,7 @@ class NonFiniteStepGuardMixin:
             self._verdict_copied.record(torch.cuda.current_stream(norm.device))
         return torch.isfinite(norm).logical_not_()
 
-    def _settle_device_verdict(self) -> None:
+    def _settle_device_verdict(self) -> float | None:
         """COLLECTIVE on a non-finite norm. The optimizer rolls back its bookkeeping where the flag skipped the step,
         then the guard counts, warns or raises."""
         if self._unread_verdict is None:
@@ -139,8 +171,19 @@ class NonFiniteStepGuardMixin:
         if self._verdict_copied is not None:
             self._verdict_copied.synchronize()
         norm = float(self._verdict_norm)
-        optimizer.settle_step(skipped=not math.isfinite(norm))
+        skipped = not math.isfinite(norm)
+        if isinstance(optimizer, DeviceStepSkipMixin):
+            optimizer.settle_step(skipped=skipped)
+        else:
+            lazy, self._lazy_adam_state = self._lazy_adam_state, None
+            if skipped:
+                for param, existed in lazy:
+                    if existed:
+                        optimizer.state[param].clear()
+                    else:
+                        optimizer.state.pop(param, None)
         self._record_verdict(step, norm)
+        return norm
 
     def _record_verdict(self, step: int, norm: float) -> bool:
         """COLLECTIVE on a non-finite ``norm``. Whether ``step`` may be applied; counts, warns or raises on one that
@@ -202,16 +245,19 @@ class NonFiniteStepGuardMixin:
         self._tr_loss_before_step = self._tr_loss.clone()
         return super().get_batch_samples(self.time_batch_fetches(epoch_iterator), *args, **kwargs)
 
-    def _maybe_log_save_evaluate(self, tr_loss, *args, **kwargs):
+    def _maybe_log_save_evaluate(self, tr_loss, grad_norm=None, *args, **kwargs):
         """Settle the unread verdict first, so a log reports it and a checkpoint's optimizer state counts applied steps
         only. A window's loss is over its applied steps, NaN at none."""
         control = self.control
         if control.should_log or control.should_evaluate or control.should_save:
-            self._settle_device_verdict()
+            norm = self._settle_device_verdict()
+            # HF would issue another device read for the same norm after the optimizer step.
+            if norm is not None and isinstance(grad_norm, torch.Tensor) and grad_norm.dtype != torch.float64:
+                grad_norm = norm
         window = self.state.global_step - self._globalstep_last_logged
         applied = window - self._window_steps_skipped
         self._window_loss_scale = window / applied if applied else math.nan
-        super()._maybe_log_save_evaluate(tr_loss, *args, **kwargs)
+        super()._maybe_log_save_evaluate(tr_loss, grad_norm, *args, **kwargs)
         self._window_loss_scale = 1.0
         if self._globalstep_last_logged == self.state.global_step:
             self._window_steps_skipped = 0

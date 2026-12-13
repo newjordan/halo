@@ -99,6 +99,16 @@ def _column(values: Sequence[Count], device: torch.device) -> torch.Tensor:
     )
 
 
+def _local_values(values: Sequence[Count]) -> list[float]:
+    """One read per device. Host numbers never need to travel to a collective device on a single rank."""
+    tensors = defaultdict(list)
+    for value in values:
+        if isinstance(value, torch.Tensor):
+            tensors[value.device].append(value)
+    reads = {device: iter(_column(group, device).tolist()) for device, group in tensors.items()}
+    return [next(reads[value.device]) if isinstance(value, torch.Tensor) else float(value) for value in values]
+
+
 def _compensated_sum(rows: torch.Tensor) -> torch.Tensor:
     """Each column summed with Neumaier's compensation, bit for bit what Python's float ``sum`` returns: its
     compensation is added only when nonzero and finite."""
@@ -296,8 +306,17 @@ def _world_states(
     """COLLECTIVE over ``group``. While every rank's keys fit ``layout``, one SUM and one MAX all-reduce carry
     everything, so no width or host work grows with the world. A key outside it, a mismatch or a percentile takes one
     object gather."""
-    rank_fold, schema = _RankFold(records), _schema(records)
-    if is_multi_rank_run() and not any(_pooled(kind) for _, kind in layout):
+    schema = _schema(records)
+    if not is_multi_rank_run():
+        # Fold in record order on the host, including mixed tensor/number columns and pooled values.
+        values = iter(_local_values([v for key, _ in schema for row in records[key][1] for v in row]))
+        world = {}
+        for key, kind in schema:
+            rows = [tuple(next(values) for _ in row) for row in records[key][1]]
+            world[key] = (kind, _fold(kind, rows))
+        return world, schema
+    rank_fold = _RankFold(records)
+    if not any(_pooled(kind) for _, kind in layout):
         world = _reduce_over_layout(rank_fold, schema, layout, group, key_mismatch_error)
         if world is not None:
             return world, layout
@@ -308,10 +327,10 @@ def _world_states(
 def world_sums(values: Sequence[Count]) -> list[float]:
     """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report. For a
     counter kept across steps, read where TRL's ``log`` would report one rank's."""
-    local = _column(values, _home_device(values) or collective_device())
-    if is_multi_rank_run():
-        local = local.to(collective_device())
-        dist.all_reduce(local)
+    if not is_multi_rank_run():
+        return _local_values(values)
+    local = _column(values, _home_device(values) or collective_device()).to(collective_device())
+    dist.all_reduce(local)
     return local.tolist()
 
 

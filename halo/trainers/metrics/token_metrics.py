@@ -142,10 +142,12 @@ class TokenMetricsMixin:
         if input_ids is None:
             return None
         attention_mask = inputs.get("attention_mask")
-        valid = attention_mask.bool() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.bool)
         position_ids = inputs.get("position_ids")
         if position_ids is None or position_ids.shape != input_ids.shape:
-            return valid.sum(dim=1)
+            if attention_mask is None:
+                return torch.full((input_ids.size(0),), input_ids.size(1), dtype=torch.long, device=input_ids.device)
+            return attention_mask.bool().sum(dim=1)
+        valid = attention_mask.bool() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.bool)
         # A document starts where the positions reset and at every row's first valid token, so rows
         # never merge; a running count of starts over the flattened batch numbers the documents.
         starts = ((position_ids == 0) | (valid.cumsum(dim=1) == 1)) & valid
@@ -175,13 +177,26 @@ class TokenMetricsMixin:
                     self._attention_layout = bind(self)
         if self._attention_layout is None:
             return
-        nodes = self._tree_node_lengths(inputs)
-        lengths, own_tokens = nodes if nodes is not None else (self._extract_document_lengths(inputs), None)
-        if lengths is None:
-            return
-        lengths = lengths.detach()
-        flops = self._attention_layout.flops_for_documents(lengths, own_tokens)
-        step = torch.stack((flops, (lengths > 0).sum().to(flops)))
+        # Only unmasked, unpacked rows have shape-only work. Cache one shape on its original device, so
+        # mixed windows still add in order and an explicit mask (including an all-ones mask) is always read.
+        ids = inputs.get("input_ids") if isinstance(inputs, Mapping) else None
+        key = None
+        if ids is not None and all(
+            inputs.get(name) is None
+            for name in ("attention_mask", "position_ids", "cu_seq_lens_q", TREE_ATTENTION_KEY)
+        ):
+            key = (self._attention_layout, ids.shape, ids.device)
+        cached_key, step = getattr(self, "_dense_attention_work", (None, None))
+        if key is None or key != cached_key:
+            nodes = self._tree_node_lengths(inputs)
+            lengths, own_tokens = nodes if nodes is not None else (self._extract_document_lengths(inputs), None)
+            if lengths is None:
+                return
+            lengths = lengths.detach()
+            flops = self._attention_layout.flops_for_documents(lengths, own_tokens)
+            step = torch.stack((flops, (lengths > 0).sum().to(flops)))
+            if key is not None:
+                self._dense_attention_work = key, step
         prev = getattr(self, "_local_attention_work_accum", None)
         self._local_attention_work_accum = step if prev is None else prev + step
 
@@ -189,12 +204,19 @@ class TokenMetricsMixin:
         """COLLECTIVE in HF's ``"all"`` mode, once per optimizer step: ``(attention FLOPs, documents, data-wait
         seconds)``. The first two are rank-local, as each pipeline stage costs documents through its own layer slice;
         the wait is the mean over ranks."""
+        accum = getattr(self, "_local_attention_work_accum", None)
+        if accum is not None and self.args.include_num_input_tokens_seen == "all" and get_global_world_size() == 1:
+            tokens, flops, documents = world_sums([self._unsummed_input_tokens, *accum])
+            self.state.num_input_tokens_seen += int(tokens)
+            self._unsummed_input_tokens = 0
+            self._local_attention_work_accum = None
+            wait, self._data_wait_seconds = self._data_wait_seconds, 0.0
+            return flops, int(documents), wait
         wait_sum = self._sum_input_tokens(self._data_wait_seconds)
         self._data_wait_seconds = 0.0
         data_wait = (
             wait_sum / get_global_world_size() if self.args.include_num_input_tokens_seen == "all" else wait_sum
         )
-        accum = getattr(self, "_local_attention_work_accum", None)
         if accum is None:
             return 0.0, 0, data_wait
         self._local_attention_work_accum = None

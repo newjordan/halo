@@ -9,6 +9,8 @@ from collections.abc import Callable
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from accelerate import Accelerator
+from accelerate.utils import DistributedType
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
@@ -83,6 +85,41 @@ def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
 
 
 class GradientClippingMixin:
+    @torch.no_grad()
+    def _clip_grad_norm(self, model):
+        """Cache the model-order trainable parameters only for an unwrapped, unscaled local clip."""
+        accelerator = self.accelerator
+        if (
+            accelerator.distributed_type != DistributedType.NO
+            or getattr(accelerator.clip_grad_norm_, "__func__", None) is not Accelerator.clip_grad_norm_
+            or accelerator.num_processes != 1
+            or accelerator.scaler is not None
+        ):
+            return super()._clip_grad_norm(model)
+
+        # Adapter trainability is set before the optimizer is built. Rebuild on a new model, optimizer or
+        # added group, keeping model traversal order (optimizer decay groups reorder the reduction).
+        optimizer = self.optimizer
+        sizes = tuple(len(group["params"]) for group in optimizer.param_groups)
+        cached = getattr(self, "_local_clip_params", None)
+        if cached is None or cached[0] is not model or cached[1] is not optimizer or cached[2] != sizes:
+            params = trainable_clip_params(model)
+            self._local_clip_params = (model, optimizer, sizes, params)
+        else:
+            params = cached[3]
+
+        grads = [g for p in params if (g := p.grad) is not None]
+        max_norm = float(self.args.max_grad_norm)
+        if not grads:
+            return torch.tensor(0.0)
+        device, dtype = grads[0].device, grads[0].dtype
+        if any(type(g) is not torch.Tensor or g.dtype != dtype or g.device != device for g in grads):
+            return torch.nn.utils.clip_grad_norm_(params, max_norm)
+        # Torch's local clip keeps the gradient dtype and propagates NaNs, unlike the distributed coefficient.
+        norm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(grads, 2.0)), 2.0)
+        torch._foreach_mul_(grads, torch.clamp(max_norm / (norm + 1e-6), max=1.0))
+        return norm
+
     def _install_ep_clip(self) -> None:
         """A model without EP layers here skipped EP patching and its experts would drift apart silently, so it raises
         at install, as does a missing EP config."""

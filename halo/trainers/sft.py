@@ -20,7 +20,7 @@ from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
 from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV, MTP_SCORED_POSITIONS, MTP_TOP1
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -71,7 +71,14 @@ def _replace_chunked_nll_loss_type(training_args) -> None:
 
 @torch.no_grad()
 def _record_loss_metrics(
-    metrics: WorldMetrics, outputs, inputs, labels, cp_shard: tuple[int, int] | None, *, training: bool
+    metrics: WorldMetrics,
+    outputs,
+    inputs,
+    labels,
+    cp_shard: tuple[int, int] | None,
+    *,
+    training: bool,
+    shifted_count=None,
 ) -> None:
     """No collective and no host read. ``cp_shard`` is ``(cp_rank, cp_size)`` when the forward covers its chunk alone;
     a non-final rank's last position then predicts the next chunk's first token, as in the loss."""
@@ -83,18 +90,18 @@ def _record_loss_metrics(
             # Prompt-learning adapters prepend virtual-token logits the labels do not cover.
             shift_logits, shift_labels = logits[:, logits.size(1) - labels.size(1) : -1], labels[:, 1:]
         mask = shift_labels != LABEL_IGNORE_INDEX
-        tokens = mask.sum()
+        tokens = mask.sum() if shifted_count is None else shifted_count
         metrics.fraction("mean_token_accuracy", ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum(), tokens)
         metrics.fraction("entropy", (entropy_from_logits(shift_logits) * mask).sum(), tokens)
     elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
         targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
-        tokens = (targets != LABEL_IGNORE_INDEX).sum()
+        tokens = (targets != LABEL_IGNORE_INDEX).sum() if shifted_count is None else shifted_count
         metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
     # The whole batch on every rank, padding-free rows by their length: the flush divides the world sum by the ranks
     # sharing a batch. Only train advances the run's counter; eval contributes a structural zero.
     attention_mask = inputs.get("attention_mask")
     attended = attention_mask.sum() if attention_mask is not None else inputs["input_ids"].numel()
-    metrics.sum("attended_tokens", attended * int(training))
+    metrics.sum("attended_tokens", attended if training else attended * 0)
 
     aux_loss = getattr(outputs, "aux_loss", None)
     if aux_loss is not None:
@@ -173,8 +180,30 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 )
             loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
         training = self.model.training
+        # HF counts labels[..., 1:] over the entire accumulation window. Only a single local causal batch
+        # has that same denominator here. HF divides its count in float32, so require exact integer range.
+        shifted_count = None
+        if (
+            training
+            and cp_shard is None
+            and isinstance(num_items_in_batch, torch.Tensor)
+            and num_items_in_batch.ndim == 0
+            and getattr(self, "current_gradient_accumulation_steps", None) == 1
+            and self._loss_shifts_labels
+            and "shift_labels" not in inputs
+            and labels is not None
+            and labels.numel() <= 2**24
+            and not is_multi_rank_run()
+        ):
+            shifted_count = num_items_in_batch.long()
         _record_loss_metrics(
-            self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
+            self._loss_metrics["train" if training else "eval"],
+            outputs,
+            inputs,
+            labels,
+            cp_shard,
+            training=training,
+            shifted_count=shifted_count,
         )
         return (loss, outputs) if return_outputs else loss
 
@@ -247,7 +276,20 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if self._pp_runner is not None or not self.RECORDS_LOSS_METRICS:
             return
         mode = "train" if self.model.training else "eval"
-        world = self._loss_metrics[mode].flush()
+        metrics = self._loss_metrics[mode]
+        # On one rank the pending log counters can ride this read. The spine still advances and resets
+        # them in its normal log order, but world_sums then sees only host numbers.
+        output = getattr(self, "_local_unmasked_token_accum", None)
+        if metrics and not is_multi_rank_run() and getattr(getattr(self, "state", None), "global_step", 0):
+            if isinstance(output, torch.Tensor):
+                metrics.sum("_output_tokens", output)
+            if isinstance(self._unsummed_input_tokens, torch.Tensor):
+                metrics.sum("_input_tokens", self._unsummed_input_tokens)
+        world = metrics.flush()
+        if "_output_tokens" in world:
+            self._local_unmasked_token_accum = int(world.pop("_output_tokens"))
+        if "_input_tokens" in world:
+            self._unsummed_input_tokens = int(world.pop("_input_tokens"))
         if not world:
             return
         # Every rank records its whole batch, which the ranks of a TP/ETP/CP group share.
