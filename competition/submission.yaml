@@ -4,26 +4,16 @@ schema: 1
 track: "opt-inkling"
 partner_tracks:
   - "nebius"
-title: "Wave 7.5 Zero-Spill Inkling-2-Mini Hopper/Blackwell Stack: SM90 Ragged scaled_fp8 Frozen MoE, WGMMA 128x128/w4 Relative-Bias FlashAttention, 3-Tier remat_w2 Selective GC & Fused Gated-Output LoRA (3.71x H200 / 5.35x B300 / 5.12x B200)"
+title: "Inkling-2-Mini LoRA SFT: 5.6484× throughput on one H200 with fused FP8 experts, QKV/FLCE, and relative attention"
 description: >-
-  End-to-end single-GPU training optimization for thinkingmachines/Inkling-2-Mini in Halo across
-  NVIDIA H200 (SM90), B300 (SM103), and B200 (SM100) passing all 7/7 official reference checks on
-  every repeat (kit_modified: false; on H200 Wave 7.5 median step1_loss within 0.68% and median
-  loss_mean within 0.16%). Key components: (1) SM90 zero-sync ragged (ALIGN=1, zero PSUM padding)
-  scaled_fp8 frozen-expert MoE engine via torch._scaled_grouped_mm with 1D rowwise FP8 activation
-  scales, 2D col-major FP8 weight scales, BF16 storage release freeing ~23 GiB HBM, and 4-warp
-  fused gather/softcapped-SwiGLU rowwise FP8 Triton kernels alongside SM100/SM103 DeepGEMM FP8
-  PSUM frozen-expert MoE (halo/kernels/sm100_frozen_moe.py); (2) Hopper SM90 WGMMA-tuned
-  Relative-Bias FlashAttention (128x128 8-warp 2-stage forward and 1-warpgroup 64x64 4-warp
-  lock-free backward) plus SM100/SM103 factorized FA4, 64x smaller CompactRelativeBias saved
-  tensors, and pre-step-1 kernel warmups (halo/models/attention/inkling2_fa4_sm100.py); (3) Wave
-  5-7 zero-spill fused Triton kernels for block attention residuals (Q=1/3/4), 3-way QKV message
-  gates with packed up-projection caching, dynamic/static short convolutions, linear BSHD
-  sink-scale, split-tail align64 softcap FLCE with precomputed valid targets, FusedGatedOutputLoRA
-  (-13.5 GiB saved activations at 48k tokens with bit-exact gate recomputation), and
-  version-cached fast_lora epilogue scaling; (4) budget-aware 3-tier selective gradient
-  checkpointing with remat_w2 1-byte FP8 intermediate saving; and (5) HBM-aware full-backbone
-  CUDA graph capture up to 8,192 tokens on H200, 12,288 on B200, and 16,384 on B300.
+  We reduce memory traffic, launch overhead, and activation footprint in single-GPU Inkling-2-Mini
+  LoRA training. Frozen experts pack ragged routes, cast tokens to FP8 once per unweighted route,
+  fuse pre/post SwiGLU operations, and reuse activation gradients for router weights. Attention
+  fuses Q+OGate+K+V / Q+OGate projections with LoRA-A and FP8 backward, handles the relative-bias
+  band in Triton with zero-pb_rev backward and fused rank-16 gradients, merges disjoint far-past
+  keys via FlashAttention-3, and fuses K=4 sliding conv + K/V head norm at >=16k tokens. A
+  zero-extra-pass analytic FP8 lm_head backward, deferred AdamW norm reads, block-residual fusions,
+  compact selective checkpointing, and CUDA graphs complete the stack with unmodified reference kit.
 base_commit: "2ffbfc15639dc288163214618e17a2e76d63c1fa"
 
 # 2. How we run it
@@ -40,52 +30,52 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 2438.4
-  value: 9037.2
+  baseline: 2428.5
+  value: 13717.1
   conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 3.7062 (+270.62%):
+    warm-up launch per side, 3 interleaved repeats per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 5.6484 (+464.84%):
     the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 32k, batch 1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed
     on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
-    seq 1k, batch 1 53.6/58.2; seq 1k, largest batch that fits (16) 119.2/130.5; seq 2k, batch 1 58.0/66.7; seq 2k, largest
-    batch that fits (8) 119.2/130.5; seq 4k, batch 1 66.7/83.8; seq 4k, largest batch that fits (5) 136.6/131.0; seq 8k, batch
-    1 84.2/118.0; seq 8k, largest batch that fits (2) 119.2/130.5; seq 16k, batch 1 119.2/130.5; seq 16k, largest batch that
-    fits (1) 119.2/130.5; seq 32k, batch 1 -/134.9; seq 32k, largest batch that fits (1) -/134.9. Median seconds from launch
-    to the end of step 1, base/head: seq 1k, batch 1 44.9/42.8; seq 1k, largest batch that fits (16) 50.6/43.0; seq 2k, batch
-    1 45.1/43.3; seq 2k, largest batch that fits (8) 49.9/43.2; seq 4k, batch 1 46.1/44.0; seq 4k, largest batch that fits
-    (5) 51.6/43.3; seq 8k, batch 1 47.1/45.4; seq 8k, largest batch that fits (2) 50.0/43.0; seq 16k, batch 1 50.5/43.2; seq
-    16k, largest batch that fits (1) 50.5/43.2; seq 32k, batch 1 -/44.8; seq 32k, largest batch that fits (1) -/44.8.'
+    seq 1k, batch 1 53.6/58.5; seq 1k, largest batch that fits (16) 119.2/128.4; seq 2k, batch 1 58.0/64.2; seq 2k, largest
+    batch that fits (8) 119.2/128.4; seq 4k, batch 1 66.7/77.3; seq 4k, largest batch that fits (5) 136.6/133.7; seq 8k, batch
+    1 84.2/103.3; seq 8k, largest batch that fits (2) 119.2/128.4; seq 16k, batch 1 119.2/128.4; seq 16k, largest batch that
+    fits (1) 119.2/128.4; seq 32k, batch 1 -/129.4; seq 32k, largest batch that fits (1) -/129.4. Median seconds from launch
+    to the end of step 1, base/head: seq 1k, batch 1 45.6/43.7; seq 1k, largest batch that fits (16) 50.9/47.3; seq 2k, batch
+    1 45.3/43.7; seq 2k, largest batch that fits (8) 50.9/47.3; seq 4k, batch 1 46.1/43.9; seq 4k, largest batch that fits
+    (5) 52.2/43.7; seq 8k, batch 1 47.9/45.4; seq 8k, largest batch that fits (2) 50.7/47.1; seq 16k, batch 1 51.3/47.5; seq
+    16k, largest batch that fits (1) 51.3/47.5; seq 32k, batch 1 -/44.8; seq 32k, largest batch that fits (1) -/44.8.'
   points:
   - label: seq 1k, batch 1
-    baseline: 1144.2
-    value: 6409.0
+    baseline: 1145.7
+    value: 7617.5
   - label: seq 1k, largest batch that fits (16)
-    baseline: 2700.7
-    value: 10081.5
+    baseline: 2691.1
+    value: 17443.3
   - label: seq 2k, batch 1
-    baseline: 2217.9
-    value: 8539.0
+    baseline: 2188.8
+    value: 11055.2
   - label: seq 2k, largest batch that fits (8)
-    baseline: 2867.7
-    value: 9579.5
+    baseline: 2851.4
+    value: 16666.8
   - label: seq 4k, batch 1
-    baseline: 2669.9
-    value: 9138.5
+    baseline: 2662.0
+    value: 12762.9
   - label: seq 4k, largest batch that fits (5)
-    baseline: 2896.6
-    value: 9495.5
+    baseline: 2886.7
+    value: 15760.5
   - label: seq 8k, batch 1
-    baseline: 2736.4
-    value: 10267.3
+    baseline: 2729.8
+    value: 14616.4
   - label: seq 8k, largest batch that fits (2)
-    baseline: 2810.5
-    value: 9396.8
+    baseline: 2799.1
+    value: 15750.3
   - label: seq 16k, batch 1
-    baseline: 2607.5
-    value: 9087.4
+    baseline: 2600.0
+    value: 15165.7
   - label: seq 16k, largest batch that fits (1)
-    baseline: 2607.5
-    value: 9087.4
+    baseline: 2600.0
+    value: 15165.7
 
 # 4. Optimization tracks
 optimization:
@@ -93,7 +83,7 @@ optimization:
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
   dataset_reason: "Exact canonical dataset defined by official reference row inkling2-mini-sft-lora-1gpu (trains on the chat SFT data of the recipe it derives from, which FineWeb raw text cannot replace)."
-  post: ""
+  post: "https://x.com/FrostForger/status/2132211126167290181"
 
 # 5. Post-training tracks (unused on opt-inkling)
 finetune:
@@ -109,12 +99,12 @@ finetune:
 
 # 6. Best-use tracks
 partner:
-  used: "Nebius AI Cloud Spot GPUs (1x NVIDIA B300 SXM6 AC in uk-south1, 1x NVIDIA B200 and 1x NVIDIA H200 in us-central1) for cross-architecture Wave 5.5/6 paired compare.py sweeps, SM100/SM103 red-team verification, and Track 2 dogfooding; Hugging Face Jobs (1x NVIDIA H200, public.ecr.aws/whitecircle/halo:hopper-1.3.0) for Wave 7.5 SM90 Hopper kernel tuning and the official 3-repeat H200 compare.py sweep."
+  used: "Nebius AI Cloud Spot GPUs (1x NVIDIA B300 SXM6 AC in uk-south1, 1x NVIDIA B200 and 1x NVIDIA H200 in us-central1) for cross-architecture Wave 5.5/6 paired compare.py sweeps, SM100/SM103 red-team verification, and Track 2 dogfooding; Hugging Face Jobs (1x NVIDIA H200, public.ecr.aws/whitecircle/halo:hopper-1.3.0) for SM90 Hopper kernel tuning and the Wave 14 three-repeat H200 comparison."
   url: "https://huggingface.co/spaces/Frosty40/halo-opt-inkling-wave55"
   video: ""
 
 # 7. Which submission is judged, and the rest
-final_review: false
+final_review: true
 trajectories: []
 builds_on: []
 writeup: "https://huggingface.co/spaces/Frosty40/halo-opt-inkling-wave55"
@@ -126,25 +116,21 @@ agents:
   - name: "Antigravity"
     model: "Gemini 4 Carbon"
   - name: "Antigravity"
+    model: "Gemini 4 Neon"
+  - name: "Antigravity"
     model: "Gemini 3.1 Pro"
   - name: "Codex CLI"
     model: "GPT-5.4"
+  - name: "Angel"
+    model: "GPT-6.3-Astra"
 notes: >-
-  Headline H200 official 3-repeat compare.py sweep measured on Wave 7.5 head commit
-  a99a3c3d2269b51ddd955695173ce4af84b70e41 inside public.ecr.aws/whitecircle/halo:hopper-1.3.0
-  with kit_modified=false and 7/7 reference checks passing on every repeat (2,438.4 -> 9,037.2
-  tok/s/GPU, 3.7062x / +270.62% across all 9 shared points, peak 10,267.3 tok/s/GPU at 8k x 1
-  and 10,081.5 tok/s/GPU at 1k x 16, -5.6 GiB lower peak HBM than base at 4k x 5 [136.6 -> 131.0
-  GiB], faster median time-to-first-step on every point than base, plus 32k x 1 fitting cleanly
-  on head at 9,256.5 tok/s/GPU in 134.9 GiB where base OOMs, upgrading Wave 5.5 H200 from
-  2.6818x / 6,579.3 tok/s/GPU). Clean-checkout batch_digests_sha256 at 4096x5 matches bit-for-bit
-  between base 2ffbfc15639dc288163214618e17a2e76d63c1fa and head
-  a99a3c3d2269b51ddd955695173ce4af84b70e41
-  (03c219341a957a6c527b0460b4bf0c78ed574f8b9691764d83fe9efd2f884a53). Prior Wave 5.5 cross-GPU
-  sweeps on head 3b808689479c01b8405ed99ce3c6c66097dad486 also verified 5.3479x (+434.79%,
-  3,257.2 -> 17,419.1 tok/s/GPU across all 11 unique / 12 row points, peak 22,623.1 tok/s/GPU)
-  on NVIDIA B300 SXM6 AC (SM103, 275 GiB) and 5.1235x (+412.35%, 3,276.9 -> 16,789.0 tok/s/GPU,
-  peak 21,642.4 tok/s/GPU, plus 32k x 1 at 14,262.9 tok/s/GPU) on NVIDIA B200 (SM100, 183 GiB).
+  The H200 measurement uses cb33c58615c286fe70f13679c7af4d31ad09d0f4 and the 1.3.0 Hopper image.
+  The reported command measures one point; the full sweep covers all 12 row labels.
+  At 32768x1 the optimized checkout ran at 12,842.8 tokens/s/GPU; the base
+  did not fit and this point does not contribute to the speedup. All seven checks passed on
+  the nine shared shapes. The clean 4096x5 launches used matching batch digests.
+  The B200 and B300 files are historical runs on 3b808689479c01b8405ed99ce3c6c66097dad486,
+  not measurements of this revision.
 limitations: >-
   SM90 ragged scaled_fp8 frozen-expert MoE and SM100/SM103 DeepGEMM FP8 PSUM MoE accelerate
   frozen-expert LoRA post-training; full-parameter MoE expert fine-tuning automatically uses Halo's
