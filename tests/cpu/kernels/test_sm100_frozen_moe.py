@@ -25,7 +25,9 @@ from halo.kernels.sm100_frozen_moe import (
     _build_psum_meta_kernel,
     _fp8_transpose_3d_kernel,
     _fused_softcapped_glu_bwd_cast_fp8_psum,
+    _fused_softcapped_glu_bwd_cast_rowwise_fp8,
     _fused_softcapped_glu_cast_fp8_psum,
+    _fused_softcapped_glu_cast_rowwise_fp8,
     _gather_cast_fp8_psum_fwd_kernel,
     _gather_cast_rowwise_fp8,
     _gather_cast_rowwise_fp8_kernel,
@@ -584,6 +586,7 @@ def test_sm90_rowwise_fp8_triton_kernels_compile_to_cubin():
                 "FMAX": E4M3_MAX,
                 "BLOCK_LO": 1024,
                 "BLOCK_HI": 128,
+                "DENSE_FULL": True,
                 "SAVE_D1_FP8": True,
             },
         ),
@@ -646,6 +649,7 @@ def test_sm90_rowwise_fp8_triton_kernels_compile_to_cubin():
                 "FMAX": E4M3_MAX,
                 "BLOCK_LO": 1024,
                 "BLOCK_HI": 128,
+                "DENSE_FULL": True,
                 "D1_IS_FP8": True,
                 "HAS_W_SCALE": True,
                 "MUL_ROUTER_W": True,
@@ -810,6 +814,40 @@ def test_ragged_cast_fanout_matches_gather(width, top_k, floor):
     actual, fanout_scales = _gather_cast_rowwise_fp8(x, src_tok, width, packed_inv=packed_inv, floor=floor)
     assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
     assert torch.equal(fanout_scales, scales)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9, reason="SM90+ required")
+@pytest.mark.parametrize("inter", [1152, 1168])
+@pytest.mark.parametrize("save", [False, True])
+def test_sm90_dense_glu_matches_masked(inter: int, save: bool):
+    """Direct routes may omit guards only for a full high tile. Include FP8 saves and out-of-order router gradients."""
+    torch.manual_seed(453)
+    rows = 79
+    src = torch.arange(rows, device="cuda", dtype=torch.int32) // 3
+    slots = torch.randperm(rows, device="cuda", dtype=torch.int32)
+    d1 = torch.randn((rows, 2 * inter), device="cuda", dtype=torch.bfloat16)
+    d1[0].zero_()
+    grad = torch.randn((rows, inter), device="cuda", dtype=d1.dtype)
+    weights = torch.rand(rows, device="cuda")
+    glu = GluCombine.softcapped_silu(10.0, 8.0)
+
+    def run(dense):
+        out, scale, saved, scales = _fused_softcapped_glu_cast_rowwise_fp8(
+            d1, src, glu, dense_routes=dense, save_d1_fp8=save
+        )
+        dw = torch.full_like(weights, float("nan"))
+        dx, dx_scale = _fused_softcapped_glu_bwd_cast_rowwise_fp8(
+            saved if save else d1, grad, src, glu, dense_routes=dense, d1_scale=scales,
+            weights_sorted=weights, src_slot=slots, d_weights=dw,
+        )
+        assert torch.isfinite(dw).all()
+        return out, scale, saved, scales, dx, dx_scale, dw
+
+    for expected, actual in zip(run(False), run(True), strict=True):
+        if expected is None:
+            assert actual is None
+        else:
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
 if __name__ == "__main__":

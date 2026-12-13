@@ -2236,16 +2236,17 @@ def _softcapped_glu_cast_rowwise_fp8_split_kernel(
     BLOCK_LO: tl.constexpr,
     BLOCK_HI: tl.constexpr,
     SAVE_D1_FP8: tl.constexpr,
+    DENSE_FULL: tl.constexpr = False,
 ):
     """Zero-waste split-vector softcapped SwiGLU + rowwise FP8 cast (exact ``1024 + 128`` for ``inter=1152``)."""
     r = tl.program_id(0).to(tl.int64)
-    if r >= m_cap:
+    if not DENSE_FULL and r >= m_cap:
         return
     row_2i = r * (2 * inter)
     c0 = tl.arange(0, BLOCK_LO)
     c1 = BLOCK_LO + tl.arange(0, BLOCK_HI)
-    in1 = c1 < inter
-    tok = tl.load(src_tok_ptr + r).to(tl.int64)
+    in1 = tl.full((BLOCK_HI,), True, tl.int1) if DENSE_FULL else c1 < inter
+    tok = 0 if DENSE_FULL else tl.load(src_tok_ptr + r)
     if tok < 0:
         z0 = tl.zeros([BLOCK_LO], dtype=tl.float32).to(tl.float8e4nv)
         z1 = tl.zeros([BLOCK_HI], dtype=tl.float32).to(tl.float8e4nv)
@@ -2487,16 +2488,17 @@ def _softcapped_glu_bwd_cast_rowwise_fp8_split_kernel(
     MUL_ROUTER_W: tl.constexpr = False,
     COMPUTE_DW: tl.constexpr = False,
     ROUND_DW_BF16: tl.constexpr = True,
+    DENSE_FULL: tl.constexpr = False,
 ):
     """Zero-waste split-vector SwiGLU backward + adjoint router-weight grad + rowwise FP8 cast (``1024 + 128``)."""
     r = tl.program_id(0).to(tl.int64)
-    if r >= m_cap:
+    if not DENSE_FULL and r >= m_cap:
         return
     row_2i = r * (2 * inter)
     c0 = tl.arange(0, BLOCK_LO)
     c1 = BLOCK_LO + tl.arange(0, BLOCK_HI)
-    in1 = c1 < inter
-    tok = tl.load(src_tok_ptr + r).to(tl.int64)
+    in1 = tl.full((BLOCK_HI,), True, tl.int1) if DENSE_FULL else c1 < inter
+    tok = 0 if DENSE_FULL else tl.load(src_tok_ptr + r)
     if tok < 0:
         z0 = tl.zeros([BLOCK_LO], dtype=tl.float32).to(tl.float8e4nv)
         z1 = tl.zeros([BLOCK_HI], dtype=tl.float32).to(tl.float8e4nv)
@@ -2541,7 +2543,7 @@ def _softcapped_glu_bwd_cast_rowwise_fp8_split_kernel(
         y1 = tl.where(in1, gs1 * u_cap1, 0.0)
         dw_val = tl.sum(u0 * y0, axis=0) + tl.sum(u1 * y1, axis=0)
         s_slot = tl.load(src_slot_ptr + r).to(tl.int64)
-        if s_slot >= 0:
+        if DENSE_FULL or s_slot >= 0:
             dw_out = (
                 dw_val.to(tl.bfloat16).to(d_weights_ptr.dtype.element_ty)
                 if ROUND_DW_BF16
@@ -2664,6 +2666,7 @@ def _fused_softcapped_glu_cast_rowwise_fp8(
     src_tok: torch.Tensor,
     glu_combine: GluCombine,
     *,
+    dense_routes: bool = False,
     save_d1_fp8: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     m_cap, two_inter = d1.shape
@@ -2695,6 +2698,7 @@ def _fused_softcapped_glu_cast_rowwise_fp8(
             FMAX=E4M3_MAX,
             BLOCK_LO=1024,
             BLOCK_HI=blk_hi,
+            DENSE_FULL=dense_routes and inter == 1024 + blk_hi,
             SAVE_D1_FP8=save_d1_fp8,
             num_warps=4,
         )
@@ -2729,6 +2733,7 @@ def _fused_softcapped_glu_bwd_cast_rowwise_fp8(
     src_tok: torch.Tensor,
     glu_combine: GluCombine,
     *,
+    dense_routes: bool = False,
     d1_scale: torch.Tensor | None = None,
     src_exp: torch.Tensor | None = None,
     w_scale: torch.Tensor | None = None,
@@ -2776,6 +2781,7 @@ def _fused_softcapped_glu_bwd_cast_rowwise_fp8(
             FMAX=E4M3_MAX,
             BLOCK_LO=1024,
             BLOCK_HI=blk_hi,
+            DENSE_FULL=dense_routes and inter == 1024 + blk_hi,
             D1_IS_FP8=d1_is_fp8,
             HAS_W_SCALE=has_ws,
             MUL_ROUTER_W=mul_rw,
@@ -2856,8 +2862,9 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
         use_d1_fp8 = bool(
             remat_w2 and (w1_bwd is None or remat_d1_fp8) and env_flag("HALO_SM90_REMAT_D1_FP8", True)
         )
+        # ALIGN=1 assigns every row and router slot exactly once, except the empty-input sentinel.
         a2_fp8, a2_scale, d1_fp8, d1_scale = _fused_softcapped_glu_cast_rowwise_fp8(
-            d1, src_tok, glu_combine, save_d1_fp8=use_d1_fp8
+            d1, src_tok, glu_combine, dense_routes=packed_inv.numel() > 0, save_d1_fp8=use_d1_fp8
         )
         if use_d1_fp8:
             saved_d1 = d1_fp8
@@ -2925,6 +2932,7 @@ class _ScaledGroupedMMDirectFrozenMoE(Function):
             u_glu,
             src_tok,
             ctx.glu_combine,
+            dense_routes=packed_inv.numel() > 0,
             d1_scale=saved_d1_scale,
             src_exp=src_exp if ctx.w1_bwd is None else None,
             w_scale=ctx.w1_fwd[1] if ctx.w1_bwd is None else None,
@@ -3037,7 +3045,9 @@ def sm100_frozen_moe_forward(
             a1_fp8, a1_scale = _gather_cast_rowwise_fp8(tokens_bf16, src_tok, hidden, packed_inv=packed_inv)
             d1 = _run_scaled_grouped_mm(a1_fp8, w1_fwd[0], a1_scale, w1_fwd[1], offs, fast_accum=fa_w1)
             del a1_fp8, a1_scale
-            a2_fp8, a2_scale, _, _ = _fused_softcapped_glu_cast_rowwise_fp8(d1, src_tok, glu_combine)
+            a2_fp8, a2_scale, _, _ = _fused_softcapped_glu_cast_rowwise_fp8(
+                d1, src_tok, glu_combine, dense_routes=packed_inv.numel() > 0
+            )
             del d1
             d2 = _run_scaled_grouped_mm(a2_fp8, w2_fwd[0], a2_scale, w2_fwd[1], offs, fast_accum=fa_w2)
             del a2_fp8, a2_scale

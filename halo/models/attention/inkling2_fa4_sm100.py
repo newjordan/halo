@@ -142,6 +142,16 @@ def _get_proj_rev(proj: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
+def _query_tile(ALIGNED_BAND: tl.constexpr):
+    # The last queries have the most keys. Run their heads together before the short causal prefix,
+    # keeping a batch element's tiles adjacent to preserve K/V locality on large batches.
+    if ALIGNED_BAND:
+        return tl.num_programs(1) - 1 - tl.program_id(1), tl.program_id(0), tl.program_id(2)
+    else:
+        return tl.num_programs(0) - 1 - tl.program_id(0), tl.program_id(1), tl.program_id(2)
+
+
+@triton.jit
 def _inkling2_rel_fa_fwd_kernel(
     Q_ptr,
     K_ptr,
@@ -182,9 +192,7 @@ def _inkling2_rel_fa_fwd_kernel(
     HAS_SINK: tl.constexpr = False,
 ):
     """Coalesced Blackwell SM100 relative-bias FlashAttention forward (128x128 tmem=512, skips far-past bias loads)."""
-    pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
-    h = tl.program_id(1)
-    b = tl.program_id(2)
+    pid_m, h, b = _query_tile(ALIGNED_BAND)
     h_kv = h // GQA_GROUP
 
     q_start = pid_m * BLOCK_M
@@ -613,7 +621,9 @@ def triton_rel_fa_fwd(
         bm, bn, nw, ns = 128, 128, 8, 2
     else:
         bm, bn, nw, ns = 64, 64, 4, 2
-    _inkling2_rel_fa_fwd_kernel[(triton.cdiv(seq_len, bm), num_heads, batch)](
+    tiles = triton.cdiv(seq_len, bm)
+    query_grid = (num_heads, tiles, batch) if aligned_band else (tiles, num_heads, batch)
+    _inkling2_rel_fa_fwd_kernel[query_grid](
         q_bshd,
         k_bshd,
         v_bshd,
@@ -831,9 +841,10 @@ def _rel_fa_bwd_dkdv_kernel(
     ALIGNED_BAND: tl.constexpr,
 ):
     """Lock-free KV-centric relative-bias FlashAttention dK/dV kernel (skips far-future bias loads, O(S*W) windowed)."""
-    pid_n = tl.program_id(0)
-    h_kv = tl.program_id(1)
-    b = tl.program_id(2)
+    if ALIGNED_BAND:
+        h_kv, b, pid_n = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    else:
+        pid_n, h_kv, b = tl.program_id(0), tl.program_id(1), tl.program_id(2)
 
     n0 = pid_n * BLOCK_N
     offs_n = n0 + tl.arange(0, BLOCK_N)
@@ -1125,9 +1136,7 @@ def _rel_fa_bwd_dq_dpb_kernel(
     ALIGNED_BAND: tl.constexpr,
 ):
     """Lock-free Q-centric relative-bias FlashAttention dQ + unit-stride coalesced dPB_rev kernel (0 atomics)."""
-    pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
-    h = tl.program_id(1)
-    b = tl.program_id(2)
+    pid_m, h, b = _query_tile(ALIGNED_BAND)
     h_kv = h // GQA_GROUP
 
     q_start = pid_m * BLOCK_M
@@ -1256,7 +1265,7 @@ def _triton_rel_fa_bwd_impl(
     major, _ = torch.cuda.get_device_capability(q_bshd.device)
     window = 0 if window_left is None else int(window_left) + 1
     if major == 9:
-        # Hopper SM90 tuned backward tiles: 32x64 ns=2 for sliding DKDV (+18%), 64x32 ns=3 for all DQ (+28% win, +13% full).
+        # Hopper uses narrower tiles for sliding dK/dV and for all dQ.
         bm_dkdv, bn_dkdv = (32, 64) if window > 0 else (64, 64)
         bm_dq, bn_dq = 64, 32
         nw_bwd = 4
@@ -1352,7 +1361,11 @@ def _triton_rel_fa_bwd_impl(
         dv.copy_(dv_part.view(batch, seq_len, num_kv_heads, gqa_group, head_dim).sum(dim=3, dtype=torch.float32))
         del dk_part, dv_part
     else:
-        _rel_fa_bwd_dkdv_kernel[(num_n_tiles, num_kv_heads, batch)](
+        # Later key tiles see fewer queries. Dispatch all heads of a tile together so long CTAs
+        # start first, and pipeline the unmasked Q/dO loads one stage further on complete bands.
+        wrap_band = aligned_band and (extent & (extent - 1)) == 0
+        grid = (num_kv_heads, batch, num_n_tiles) if wrap_band else (num_n_tiles, num_kv_heads, batch)
+        _rel_fa_bwd_dkdv_kernel[grid](
             q_bshd,
             k_bshd,
             v_bshd,
@@ -1395,13 +1408,15 @@ def _triton_rel_fa_bwd_impl(
             HEAD_DIM=head_dim,
             BLOCK_M=bm_dkdv,
             BLOCK_N=bn_dkdv,
-            ALIGNED_BAND=aligned_band and (extent & (extent - 1)) == 0,
+            ALIGNED_BAND=wrap_band,
             num_warps=nw_bwd,
-            num_stages=ns_dkdv,
+            num_stages=3 if wrap_band else ns_dkdv,
         )
 
     dpb_arg = dpb_rev if need_dpb and dpb_rev is not None else pb_rev
-    _rel_fa_bwd_dq_dpb_kernel[(triton.cdiv(seq_len, bm_dq), num_heads, batch)](
+    tiles = triton.cdiv(seq_len, bm_dq)
+    query_grid = (num_heads, tiles, batch) if aligned_band else (tiles, num_heads, batch)
+    _rel_fa_bwd_dq_dpb_kernel[query_grid](
         q_bshd,
         k_bshd,
         v_bshd,
