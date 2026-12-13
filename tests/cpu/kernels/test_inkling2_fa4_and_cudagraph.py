@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.nn as nn
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from halo.kernels.inkling2_cudagraph import StaticLayerGraphCache, cudagraph_enabled
 from halo.models.attention import inkling2_fa4_sm100 as fa
@@ -203,6 +204,119 @@ def test_rel_fa_private_bias_replay(monkeypatch, length, extent, window, wide_gr
         assert torch.equal(a, b)
 
 
+@pytest.mark.parametrize(
+    ("batch", "length", "window_left", "hybrid", "replay", "fuse"),
+    [
+        (1, 1024, 511, False, True, True),
+        (1, 1024, None, False, True, True),
+        (2, 512, 511, False, True, True),
+        (1, 1025, 511, False, False, False),
+        (16, 1024, 511, False, False, False),
+        (16, 1024, None, False, False, True),
+        (1, 2048, 511, False, False, False),
+        (8, 2048, None, False, False, True),
+        (5, 4096, None, False, False, True),
+        (5, 4096, 511, False, False, False),
+        (2, 8192, None, True, False, False),
+        (1, 16384, None, True, False, False),
+    ],
+)
+def test_sm90_relative_dispatch(monkeypatch, batch, length, window_left, hybrid, replay, fuse):
+    names = ("REPLAY", "FUSED_BIAS", "FUSED_DREL", "FUSED_BWD_BIAS")
+
+    def flags():
+        return fa._sm90_rel_fa_replay(batch, length), *fa._sm90_rel_fa_fusions(batch, length, window_left, hybrid)
+
+    for name in names:
+        monkeypatch.delenv(f"HALO_SM90_REL_FA_{name}", raising=False)
+    defaults = (replay, fuse, fuse, fuse)
+    assert flags() == defaults
+    for i, name in enumerate(names):
+        with monkeypatch.context() as mp:
+            mp.setenv(f"HALO_SM90_REL_FA_{name}", "0" if defaults[i] else "1")
+            assert flags() == (*defaults[:i], not defaults[i], *defaults[i + 1 :])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("window_left", [511, None])
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("wide,split", [(False, False), (False, True), (True, False), (True, True)])
+def test_sm90_zero_bias_backward(monkeypatch, window_left, replay, wide, split):
+    """Only P may allocate an extent-sized band. Compare all gradients to the materialized path."""
+    torch.manual_seed(545)
+    length, heads, extent = 1024, 24, 4096 if window_left is None else window_left + 1
+
+    def rand(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+    q, k, v, do = (rand(1, length, h, 128).detach() for h in (heads, 8, 8, heads))
+    rel = rand(1, length, heads, 16).transpose(1, 2).detach().requires_grad_()
+    original = rel.detach().clone()
+    sink = rand(1, heads, length)
+    proj = rand(16, extent).detach() * 0.1
+    for tensor in (q, k, v):
+        tensor.requires_grad_()
+    monkeypatch.setenv("HALO_SM90_SPLIT_GQA_DKDV", str(int(split)))
+    monkeypatch.setenv("HALO_SHORT_SEQ_FP32_DPB", "0")
+    monkeypatch.setenv("HALO_FUSED_SINK_SCALE", "1")
+    monkeypatch.setenv("HALO_SM90_REL_FA_FUSED_BM64", str(int(wide)))
+
+    def run(fused):
+        for flag in ("FUSED_BIAS", "FUSED_DREL", "FUSED_BWD_BIAS"):
+            monkeypatch.setenv(f"HALO_SM90_REL_FA_{flag}", str(int(fused)))
+        monkeypatch.setenv("HALO_SM90_REL_FA_REPLAY", str(int(fused and replay)))
+        out = fa._Inkling2FA4FactorizedSinkFunction.apply(q, k, v, rel, proj, sink, 128**-0.5, window_left)
+        # Both backwards need the same split-GQA reduction (BF16 partials before the FP32 sum).
+        monkeypatch.setattr(fa, "get_device_capability", lambda device: (9, 0))
+        return out.detach(), *torch.autograd.grad(out, (q, k, v, rel, sink), do)
+
+    bands = []
+
+    class RecordBands(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            # Include flattened mm results, not just 4-D empty() allocations.
+            if isinstance(result, torch.Tensor) and result.numel() >= heads * length * min(length, extent):
+                bands.append((func, result.shape, result.dtype))
+            return result
+
+    expected = run(False)
+    with RecordBands():
+        actual = run(True)
+    probability = (torch.ops.aten.new_empty.default, (1, heads, length, min(length, extent)), torch.float32)
+    assert bands == ([probability] if replay else [])
+    assert torch.equal(rel, original)
+    for name, got, want in zip(("out", "dq", "dk", "dv", "drel", "dsink"), actual, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=1e-2, atol=1.6e-2, msg=lambda m: name + m)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("replay", [False, True])
+def test_sm90_factorized_sink_gradcheck(monkeypatch, replay):
+    """Check five independent derivatives of a score with two causal keys and a sink."""
+    monkeypatch.setattr(fa, "get_device_capability", lambda device: (9, 0))
+    monkeypatch.setenv("HALO_SM90_REL_FA_REPLAY", str(int(replay)))
+    monkeypatch.setenv("HALO_SHORT_SEQ_FP32_DPB", "0")
+    q = torch.zeros((1, 128, 1, 128), device="cuda", dtype=torch.bfloat16)
+    k, v = torch.zeros_like(q), torch.zeros_like(q)
+    q[0, 1, 0, :8] = k[0, 0, 0, :8] = v[0, 0, 0, 0] = 1
+    rel = torch.zeros((1, 1, 128, 16), device="cuda", dtype=q.dtype)
+    proj = torch.zeros((16, 128), device="cuda", dtype=q.dtype)
+    rel[0, 0, 1, 0] = 1
+    proj[0, 1] = 0.5
+    sink = torch.ones((1, 1, 128), device="cuda", dtype=q.dtype)
+
+    def score(a, b, c, d, e):
+        out = fa._Inkling2FA4FactorizedSinkFunction.apply(
+            q * a, k * b, v * c, rel * d, proj, sink * e, 128**-0.5, None
+        )
+        return out[0, 1, 0, 0].double()
+
+    inputs = tuple(torch.ones((), device="cuda", dtype=torch.float64, requires_grad=True) for _ in range(5))
+    # Both perturbations must be representable after casting the inputs and output to BF16.
+    assert torch.autograd.gradcheck(score, inputs, eps=0.125, atol=1.6e-2, rtol=0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(("split", "compact", "replay"), [
     (False, False, True), (True, False, True), (False, True, False), (False, True, True), (True, True, True),
@@ -231,6 +345,7 @@ def test_replay_factorized_sink_graph(monkeypatch, split, compact, replay):
         fused = optimized and compact
         monkeypatch.setenv("HALO_SM90_REL_FA_FUSED_BIAS", str(int(fused)))
         monkeypatch.setenv("HALO_SM90_REL_FA_FUSED_DREL", str(int(fused)))
+        monkeypatch.setenv("HALO_SM90_REL_FA_FUSED_BWD_BIAS", str(int(fused)))
         if optimized and replay:
             monkeypatch.delenv("HALO_SM90_REL_FA_REPLAY", raising=False)
         else:
@@ -320,45 +435,89 @@ if __name__ == "__main__":
 
 def test_local_ab(monkeypatch):
     torch.manual_seed(14)
-    native=fa.get_device_capability
+    native = fa.get_device_capability
     for n in (2048,):
-        monkeypatch.setattr(fa, 'get_device_capability', native)
-        def rand(*dims): return torch.randn(*dims,device='cuda',dtype=torch.bfloat16)
-        q,k,v,do=(rand(1,n,h,128) for h in (24,8,8,24))
-        rel=rand(1,24,n,16); proj=rand(16,1024)*0.1
-        scale=128**-0.5
-        def fwd(): return fa.triton_rel_fa_fwd(q,k,v,rel@proj,scale,1023)
-        out,lse=fwd()
-        def measure(name,fn):
-            stream=torch.cuda.Stream(); stream.wait_stream(torch.cuda.current_stream())
+        monkeypatch.setattr(fa, "get_device_capability", native)
+
+        def rand(*dims):
+            return torch.randn(*dims, device="cuda", dtype=torch.bfloat16)
+
+        q, k, v, do = (rand(1, n, h, 128) for h in (24, 8, 8, 24))
+        rel = rand(1, 24, n, 16)
+        proj = rand(16, 1024) * 0.1
+        scale = 128**-0.5
+
+        def fwd():
+            return fa.triton_rel_fa_fwd(q, k, v, rel @ proj, scale, 1023)
+
+        out, lse = fwd()
+
+        def measure(name, fn):
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                for _ in range(3): fn()
+                for _ in range(3):
+                    fn()
             torch.cuda.current_stream().wait_stream(stream)
-            graph=torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph,stream=stream): result=fn()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                result = fn()
             graph.replay()
-            ms=[]
+            ms = []
             for _ in range(3):
-                start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                 start.record()
-                for _ in range(6): graph.replay()
-                end.record();end.synchronize();ms.append(round(start.elapsed_time(end)*1000/6,1))
-            print(n,name,ms,'us');return tuple(x.clone() for x in result)
-        measure('forward plus projection',fwd)
-        monkeypatch.setattr(fa, 'get_device_capability',lambda device: (9,0))
-        fused=measure('forward fused', lambda:fa.triton_rel_fa_fwd(q,k,v,rel,scale,1023,factor_proj=proj))
-        print('fwd error',float((out.float()-fused[0].float()).norm()/out.float().norm()))
-        for replay,fuse in [(False,False),(True,False),(True,True)]:
-            monkeypatch.setenv('HALO_SM90_REL_FA_REPLAY',str(int(replay)))
+                for _ in range(6):
+                    graph.replay()
+                end.record()
+                end.synchronize()
+                ms.append(round(start.elapsed_time(end) * 1000 / 6, 1))
+            print(n, name, ms, "us")
+            return tuple(x.clone() for x in result)
+
+        measure("forward plus projection", fwd)
+        monkeypatch.setattr(fa, "get_device_capability", lambda device: (9, 0))
+        fused = measure("forward fused", lambda: fa.triton_rel_fa_fwd(q, k, v, rel, scale, 1023, factor_proj=proj))
+        print("fwd error", float((out.float() - fused[0].float()).norm() / out.float().norm()))
+        for replay, fuse in [(False, False), (True, False), (True, True)]:
+            monkeypatch.setenv("HALO_SM90_REL_FA_REPLAY", str(int(replay)))
+
             def bwd():
-                dr=torch.empty_like(rel) if fuse else None
-                dq,dk,dv,ds,d=fa._triton_rel_fa_bwd_impl(q,k,v,rel@proj,out,do,lse,None,scale,1023,private_bias=True,rel_grad=(proj,dr) if fuse else None)
-                return dq,dk,dv,dr if fuse else ds@proj.T,d
-            results=measure(('bwd',replay,fuse),bwd)
-            if not replay: expected=results
+                dr = torch.empty_like(rel) if fuse else None
+                dq, dk, dv, ds, d = fa._triton_rel_fa_bwd_impl(
+                    q,
+                    k,
+                    v,
+                    rel @ proj,
+                    out,
+                    do,
+                    lse,
+                    None,
+                    scale,
+                    1023,
+                    private_bias=True,
+                    rel_grad=(proj, dr) if fuse else None,
+                )
+                return dq, dk, dv, dr if fuse else ds @ proj.T, d
+
+            results = measure(("bwd", replay, fuse), bwd)
+            if not replay:
+                expected = results
             else:
-                print('errors', [float((a.float()-b.float()).norm()/b.float().norm()) for a,b in zip(results,expected)])
-                if not fuse: assert all(torch.equal(a,b) for a,b in zip(results,expected))
-    for kernel in (fa._inkling2_rel_fa_fwd_kernel,fa._rel_fa_bwd_dq_dpb_kernel,fa._rel_fa_bwd_dkdv_kernel,fa._rel_fa_bwd_replay_kernel):
+                print(
+                    "errors",
+                    [
+                        float((a.float() - b.float()).norm() / b.float().norm())
+                        for a, b in zip(results, expected, strict=False)
+                    ],
+                )
+                if not fuse:
+                    assert all(torch.equal(a, b) for a, b in zip(results, expected, strict=False))
+    for kernel in (
+        fa._inkling2_rel_fa_fwd_kernel,
+        fa._rel_fa_bwd_dq_dpb_kernel,
+        fa._rel_fa_bwd_dkdv_kernel,
+        fa._rel_fa_bwd_replay_kernel,
+    ):
         for k in kernel.device_caches[0][0].values():
-            print(kernel.__name__, k.n_regs,k.n_spills,k.metadata.shared)
+            print(kernel.__name__, k.n_regs, k.n_spills, k.metadata.shared)
