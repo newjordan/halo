@@ -1,6 +1,6 @@
 """Fused Triton block attention residual for Inkling 2: unweighted per-block RMSNorm, query dot products, softmax over
-blocks and weighted accumulation without materializing fp32 ``[B, S, M, H]`` stacked or normed tensors. Every runtime
-dimension is unspecialized so one compiled binary covers all token counts, block counts and hidden widths."""
+blocks and weighted accumulation without materializing fp32 ``[B, S, M, H]`` stacked or normed tensors. Token and
+block counts are dynamic; single-query split tiles specialize on whether the high vector needs a tail mask."""
 
 from __future__ import annotations
 
@@ -824,14 +824,15 @@ def _block_residual_fwd_q1_split_kernel(
     M_PAD: tl.constexpr,
     BLOCK_LO: tl.constexpr,
     BLOCK_HI: tl.constexpr,
+    FULL_HI: tl.constexpr,
 ):
     """Zero-waste split-vector single-pass online-softmax forward for Q==1, 2048 < hidden <= 4096."""
     t = tl.program_id(0).to(tl.int64)
     n_total = n_blocks + 1
     c_lo = tl.arange(0, BLOCK_LO)
-    m_lo = c_lo < hidden
+    m_lo = tl.full((BLOCK_LO,), True, tl.int1)
     c_hi = BLOCK_LO + tl.arange(0, BLOCK_HI)
-    m_hi = c_hi < hidden
+    m_hi = tl.full((BLOCK_HI,), True, tl.int1) if FULL_HI else c_hi < hidden
     m_idx = tl.arange(0, M_PAD)
     m_mask = m_idx < n_total
 
@@ -1111,14 +1112,15 @@ def _block_residual_bwd_fused_q1_split_kernel(
     M_PAD: tl.constexpr,
     BLOCK_LO: tl.constexpr,
     BLOCK_HI: tl.constexpr,
+    FULL_HI: tl.constexpr,
 ):
     """Zero-waste split-vector single-kernel fused Q==1 frozen-query backward for 2048 < hidden <= 4096 (4 warps)."""
     t = tl.program_id(0).to(tl.int64)
     n_total = n_blocks + 1
     c_lo = tl.arange(0, BLOCK_LO)
-    m_lo = c_lo < hidden
+    m_lo = tl.full((BLOCK_LO,), True, tl.int1)
     c_hi = BLOCK_LO + tl.arange(0, BLOCK_HI)
-    m_hi = c_hi < hidden
+    m_hi = tl.full((BLOCK_HI,), True, tl.int1) if FULL_HI else c_hi < hidden
     m_idx = tl.arange(0, M_PAD)
     m_mask = m_idx < n_total
 
@@ -1155,10 +1157,12 @@ def _block_residual_bwd_fused_q1_split_kernel(
     rw_vec = r_vec * w_vec
 
     for m in range(first, stop):
-        is_m = m_idx == m
-        rw_m = tl.sum(tl.where(is_m, rw_vec, 0.0), axis=0)
-        u_m = tl.sum(tl.where(is_m, u_vec, 0.0), axis=0)
-        alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
+        # Each vector already holds one coefficient per block. Select its lane directly rather
+        # than masking every other lane and reducing a mostly-zero vector three times per block.
+        lane = tl.full((1,), m, tl.int32)
+        rw_m = tl.sum(tl.gather(rw_vec, lane, axis=0), axis=0)
+        u_m = tl.sum(tl.gather(u_vec, lane, axis=0), axis=0)
+        alpha_m = tl.sum(tl.gather(alpha_vec, lane, axis=0), axis=0)
         if m < n_blocks:
             b_base = block_states_ptr + t * block_row_stride + m * block_stride
             x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
@@ -2065,11 +2069,13 @@ class _BlockAttentionResidual(torch.autograd.Function):
                     num_warps=4 if hidden <= 1024 else 8,
                 )
             elif num_queries == 1 and hidden <= _FAST_MAX_H:
+                high = _split_hi_h(hidden)
                 _block_residual_fwd_q1_split_kernel[(n_tokens,)](
                     *fwd_args,
                     M_PAD=m_pad,
                     BLOCK_LO=_SPLIT_LO_H,
-                    BLOCK_HI=_split_hi_h(hidden),
+                    BLOCK_HI=high,
+                    FULL_HI=hidden == _SPLIT_LO_H + high,
                     num_warps=2,
                 )
             elif num_queries == 1:
@@ -2201,11 +2207,13 @@ class _BlockAttentionResidual(torch.autograd.Function):
                     None,
                 )
             if num_queries == 1 and hidden <= _FAST_MAX_H:
+                high = _split_hi_h(hidden)
                 _block_residual_bwd_fused_q1_split_kernel[(n_tokens,)](
                     *fused_args,
                     M_PAD=m_pad,
                     BLOCK_LO=_SPLIT_LO_H,
-                    BLOCK_HI=_split_hi_h(hidden),
+                    BLOCK_HI=high,
+                    FULL_HI=hidden == _SPLIT_LO_H + high,
                     num_warps=4,
                 )
                 return (

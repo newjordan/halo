@@ -1140,13 +1140,14 @@ def test_wave7_precomputed_supervised_targets_parity(mode: str):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_wave8_block_residual_q1_split_bwd_parity():
-    """Zero-waste split-vector Q=1 frozen-query backward (hidden=2304) matches fp32 eager reference."""
+@pytest.mark.parametrize("hidden,blocks", [(2304, 9), (2320, 5), (2304, 17)])
+def test_wave8_block_residual_q1_split_bwd_parity(hidden: int, blocks: int):
+    """Full and masked Q=1 splits with frozen queries match the fp32 eager reference."""
     from halo.kernels.block_residual import fused_block_attention_residual  # noqa: PLC0415
 
     dev = torch.device("cuda:0")
     torch.manual_seed(8101)
-    b, s, m, h = 2, 37, 9, 2304
+    b, s, m, h = 2, 37, blocks, hidden
     eps = 1e-6
     blocks_base = torch.randn((b, s, m, h), device=dev, dtype=torch.bfloat16) * 0.5
     partial_base = torch.randn((b, s, h), device=dev, dtype=torch.float32) * 0.5
