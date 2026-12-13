@@ -22,6 +22,34 @@ def fused_inkling2_router_enabled() -> bool:
     return env_flag("HALO_FUSED_INKLING2_ROUTER", True)
 
 
+@triton.jit
+def _router_topk(
+    acc, bias_ptr, weights_ptr, indices_ptr, sel_scores_ptr, rows, row_mask, route_scale,
+    BLOCK_M: tl.constexpr, E: tl.constexpr, TOP_K: tl.constexpr,
+):
+    # Keep the selected scores in registers until the denominator is known, not a store/load round trip.
+    e = tl.arange(0, E)
+    bias = tl.load(bias_ptr + e).to(tl.float32)
+    scores = tl.sigmoid(acc)
+    cur = scores + bias[None, :]
+    w_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    selected = ()
+
+    for k in tl.static_range(TOP_K):
+        idx = tl.argmax(cur, axis=1)
+        match = e[None, :] == idx[:, None]
+        val = tl.sum(tl.where(match, scores, 0.0), axis=1)
+        selected += (val,)
+        w_sum += val
+        tl.store(indices_ptr + rows * TOP_K + k, idx.to(tl.int64), mask=row_mask)
+        tl.store(sel_scores_ptr + rows * TOP_K + k, val, mask=row_mask)
+        cur = tl.where(match, -1e38, cur)
+
+    inv = route_scale / (w_sum + 1e-20)
+    for k in tl.static_range(TOP_K):
+        tl.store(weights_ptr + rows * TOP_K + k, selected[k] * inv, mask=row_mask)
+
+
 @triton.jit(do_not_specialize=["n_rows", "route_scale"])
 def _fused_router_fwd_kernel(
     x_ptr,
@@ -55,25 +83,7 @@ def _fused_router_fwd_kernel(
         w_tile = tl.load(w_ptr + e[None, :] * H + ks[:, None], mask=k_mask[:, None], other=0.0).to(tl.float32)
         acc += tl.dot(x_tile, w_tile, input_precision="tf32")
 
-    bias = tl.load(bias_ptr + e).to(tl.float32)
-    scores = tl.sigmoid(acc)
-    cur = scores + bias[None, :]
-    w_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    neg_inf = -1e38
-
-    for k in tl.static_range(TOP_K):
-        idx = tl.argmax(cur, axis=1)
-        match = e[None, :] == idx[:, None]
-        val = tl.sum(tl.where(match, scores, 0.0), axis=1)
-        w_sum += val
-        tl.store(indices_ptr + rows * TOP_K + k, idx.to(tl.int64), mask=row_mask)
-        tl.store(sel_scores_ptr + rows * TOP_K + k, val, mask=row_mask)
-        cur = tl.where(match, neg_inf, cur)
-
-    inv = route_scale / (w_sum + 1e-20)
-    for k in tl.static_range(TOP_K):
-        s_k = tl.load(sel_scores_ptr + rows * TOP_K + k, mask=row_mask, other=0.0)
-        tl.store(weights_ptr + rows * TOP_K + k, s_k * inv, mask=row_mask)
+    _router_topk(acc, bias_ptr, weights_ptr, indices_ptr, sel_scores_ptr, rows, row_mask, route_scale, BLOCK_M, E, TOP_K)
 
 
 @triton.jit(do_not_specialize=["n_rows", "route_scale"])
@@ -145,25 +155,7 @@ def _fused_router_fwd_native_kernel(
         w_tile = tl.load(w_ptr + e[None, :] * H + ks[:, None], mask=k_mask[:, None], other=0.0)
         acc = tl.dot(x_tile, w_tile, acc)
 
-    bias = tl.load(bias_ptr + e).to(tl.float32)
-    scores = tl.sigmoid(acc)
-    cur = scores + bias[None, :]
-    w_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    neg_inf = -1e38
-
-    for k in tl.static_range(TOP_K):
-        idx = tl.argmax(cur, axis=1)
-        match = e[None, :] == idx[:, None]
-        val = tl.sum(tl.where(match, scores, 0.0), axis=1)
-        w_sum += val
-        tl.store(indices_ptr + rows * TOP_K + k, idx.to(tl.int64), mask=row_mask)
-        tl.store(sel_scores_ptr + rows * TOP_K + k, val, mask=row_mask)
-        cur = tl.where(match, neg_inf, cur)
-
-    inv = route_scale / (w_sum + 1e-20)
-    for k in tl.static_range(TOP_K):
-        s_k = tl.load(sel_scores_ptr + rows * TOP_K + k, mask=row_mask, other=0.0)
-        tl.store(weights_ptr + rows * TOP_K + k, s_k * inv, mask=row_mask)
+    _router_topk(acc, bias_ptr, weights_ptr, indices_ptr, sel_scores_ptr, rows, row_mask, route_scale, BLOCK_M, E, TOP_K)
 
 
 @triton.jit(do_not_specialize=["n_rows", "route_scale"])

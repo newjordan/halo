@@ -16,6 +16,12 @@ from halo.kernels.fused_glu import GluCombine
 from halo.kernels.lowp.deepgemm_cast_triton import GRADIENT_AMAX_FLOOR, REFERENCE_AMAX_FLOOR, TILE, cast_rows_to_fp8
 from halo.kernels.lowp.quantization import E4M3_MAX
 from halo.kernels.moe_route_sort import sort_routing_by_expert
+from halo.kernels.sm90_grouped_fp8_gemm import (
+    _grouped_glu_kernel,
+    _grouped_kernel,
+    pack_mxfp4_bank,
+    restore_mxfp4_bank,
+)
 from halo.kernels.sm100_frozen_moe import (
     _DIRECT_K_BITS,
     _PSUM_ALIGN,
@@ -493,7 +499,7 @@ def test_sm90_rowwise_fp8_triton_kernels_compile_to_cubin():
         ASTSource(
             fn=_fp8_transpose_3d_kernel,
             signature={"src_ptr": "*u8", "dst_ptr": "*u8", "R": "i32", "C": "i32"},
-            constexprs={"BLOCK_R": 128, "BLOCK_C": 64},
+            constexprs={"BLOCK_R": 128, "BLOCK_C": 64, "FULL": True},
         ),
         ASTSource(
             fn=_gather_cast_rowwise_fp8_kernel,
@@ -539,6 +545,7 @@ def test_sm90_rowwise_fp8_triton_kernels_compile_to_cubin():
                 "HAS_W_SCALE": True,
                 "FANOUT": 0,
                 "K_BITS": _DIRECT_K_BITS,
+                "DENSE_FULL": True,
             },
         ),
         ASTSource(
@@ -621,6 +628,7 @@ def test_sm90_rowwise_fp8_triton_kernels_compile_to_cubin():
                 "MUL_ROUTER_W": True,
                 "COMPUTE_DW": True,
                 "ROUND_DW_BF16": True,
+                "D1_BLOCK": 0,
             },
         ),
         ASTSource(
@@ -655,6 +663,7 @@ def test_sm90_rowwise_fp8_triton_kernels_compile_to_cubin():
                 "MUL_ROUTER_W": True,
                 "COMPUTE_DW": True,
                 "ROUND_DW_BF16": True,
+                "D1_BLOCK": 0,
             },
         ),
     ]
@@ -848,6 +857,59 @@ def test_sm90_dense_glu_matches_masked(inter: int, save: bool):
             assert actual is None
         else:
             assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize("w4, transpose, fast, save", [
+    (False, False, True, None), (False, True, False, None), (True, True, True, None), (True, False, False, None),
+    (False, False, True, "compact"), (False, False, False, "bf16"), (False, False, True, "none"),
+])
+def test_sm90_persistent_cubin(w4, transpose, fast, save):
+    """Require actual Hopper TMA loads and FP8 warp-group MMA instructions, not just a successful lowering."""
+    types = ["tensordesc<fp8e4nv[64,128]>", "tensordesc<u8[128,64]>" if w4 else "tensordesc<fp8e4nv[128,128]>",
+             "*fp32", "*u8" if w4 else "*fp32", "*i32"]
+    meta = dict(E_PAD=128, K=2304, N=2304, BM=64, BN=128, BK=128, GROUP=32 if w4 else 0, FAST=fast)
+    if save is None:
+        fn = _grouped_kernel
+        types += ["*bf16", "i32"]
+        meta.update(TRANSPOSE=transpose)
+    else:
+        fn = _grouped_glu_kernel
+        types += ["*fp8e4nv", "*fp32", "*fp8e4nv" if save == "compact" else "*bf16", "*fp32", "*fp32", "i32"]
+        types += ["fp32"] * 4
+        meta.update(SAVE=save != "none", COMPACT=save == "compact", FLOOR=REFERENCE_AMAX_FLOOR, FMAX=E4M3_MAX)
+    src = ASTSource(fn, dict(zip(fn.arg_names[:len(types)], types, strict=True)), meta)
+    compiled = triton_compile(src, target=GPUTarget("cuda", 90, 32), options=dict(num_warps=4, num_stages=3))
+    ptx = compiled.asm["ptx"]
+    assert compiled.asm["cubin"] and compiled.metadata.shared <= 227 * 1024
+    assert "cp.async.bulk.tensor" in ptx and "wgmma.mma_async" in ptx and "e4m3.e4m3" in ptx
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_mxfp4_bank_restore_and_graph():
+    torch.manual_seed(17)
+    weight = torch.randn(5, 1152, 128, device="cuda", dtype=torch.bfloat16)
+    weight[0].zero_()
+    data, sf = pack_mxfp4_bank(weight)
+    assert data.shape == (5, 128, 576) and sf.shape == (5, 128 * 36 + 1)
+    assert data.dtype == sf.dtype == torch.uint8
+    actual = restore_mxfp4_bank(data, sf, weight.dtype)
+    levels = weight.new_tensor([0, .5, 1, 1.5, 2, 3, 4, 6])
+    code = torch.stack([data & 15, data >> 4], dim=-1).flatten(-2)
+    scale = torch.exp2(sf[:, 1:].float().view(5, 128, 36) - 127)
+    ref = levels[(code & 7).long()] * torch.where(code < 8, 1, -1) * scale.repeat_interleave(32, dim=-1)
+    assert torch.equal(actual, ref.transpose(1, 2))
+    assert (actual.float() - weight.float()).norm() < 0.2 * weight.float().norm()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay = restore_mxfp4_bank(data, sf, weight.dtype)
+    graph.replay()
+    assert torch.equal(actual, replay)
+    with pytest.raises(ValueError, match="frozen"):
+        pack_mxfp4_bank(weight.requires_grad_())
+    weight = weight.detach()
+    weight[2, 0, 0] = torch.nan
+    with pytest.raises(ValueError, match="Nonfinite"):
+        pack_mxfp4_bank(weight)
 
 
 if __name__ == "__main__":

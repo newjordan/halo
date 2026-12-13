@@ -133,6 +133,11 @@ def _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP
 
 
 @triton.jit
+def fast_tanh(x):
+    return tl.inline_asm_elementwise("tanh.approx.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1)
+
+
+@triton.jit
 def _softcapped_glu_terms(gate, up, gate_softcap, up_softcap):
     """Softcapped gate/up and their ``tanh`` values for the derivative; sigmoid sees the raw ``gate``."""
     tanh_gate = tanh(gate / gate_softcap)
