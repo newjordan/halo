@@ -1141,7 +1141,8 @@ def test_wave7_precomputed_supervised_targets_parity(mode: str):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("hidden,blocks", [(2304, 9), (2320, 5), (2304, 17)])
-def test_wave8_block_residual_q1_split_bwd_parity(hidden: int, blocks: int):
+@pytest.mark.parametrize("partial_dtype", [torch.float32, torch.bfloat16])
+def test_wave8_block_residual_q1_split_bwd_parity(hidden: int, blocks: int, partial_dtype: torch.dtype):
     """Full and masked Q=1 splits with frozen queries match the fp32 eager reference."""
     from halo.kernels.block_residual import fused_block_attention_residual  # noqa: PLC0415
 
@@ -1150,7 +1151,7 @@ def test_wave8_block_residual_q1_split_bwd_parity(hidden: int, blocks: int):
     b, s, m, h = 2, 37, blocks, hidden
     eps = 1e-6
     blocks_base = torch.randn((b, s, m, h), device=dev, dtype=torch.bfloat16) * 0.5
-    partial_base = torch.randn((b, s, h), device=dev, dtype=torch.float32) * 0.5
+    partial_base = torch.randn((b, s, h), device=dev, dtype=partial_dtype) * 0.5
     queries = torch.randn((1, h), device=dev, dtype=torch.bfloat16, requires_grad=False) * 0.3
     grad_out = torch.randn((b, s, 1, h), device=dev, dtype=torch.float32) * 0.2
 
@@ -1169,7 +1170,7 @@ def test_wave8_block_residual_q1_split_bwd_parity(hidden: int, blocks: int):
 
     torch.testing.assert_close(y_opt, y_ref, atol=2e-3, rtol=2e-3)
     torch.testing.assert_close(b_opt.grad.float(), b_ref.grad, atol=1.5e-2, rtol=1.5e-2)
-    torch.testing.assert_close(p_opt.grad, p_ref.grad, atol=3e-3, rtol=3e-3)
+    torch.testing.assert_close(p_opt.grad, p_ref.grad.to(partial_dtype), atol=3e-3, rtol=3e-3)
 
 
 @pytest.mark.skipif(

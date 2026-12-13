@@ -1112,15 +1112,15 @@ def _block_residual_bwd_fused_q1_split_kernel(
     M_PAD: tl.constexpr,
     BLOCK_LO: tl.constexpr,
     BLOCK_HI: tl.constexpr,
-    FULL_HI: tl.constexpr,
+    FULL_BF16: tl.constexpr,
 ):
     """Zero-waste split-vector single-kernel fused Q==1 frozen-query backward for 2048 < hidden <= 4096 (4 warps)."""
     t = tl.program_id(0).to(tl.int64)
     n_total = n_blocks + 1
     c_lo = tl.arange(0, BLOCK_LO)
-    m_lo = tl.full((BLOCK_LO,), True, tl.int1)
+    m_lo = tl.full((BLOCK_LO,), True, tl.int1) if FULL_BF16 else c_lo < hidden
     c_hi = BLOCK_LO + tl.arange(0, BLOCK_HI)
-    m_hi = tl.full((BLOCK_HI,), True, tl.int1) if FULL_HI else c_hi < hidden
+    m_hi = tl.full((BLOCK_HI,), True, tl.int1) if FULL_BF16 else c_hi < hidden
     m_idx = tl.arange(0, M_PAD)
     m_mask = m_idx < n_total
 
@@ -1157,12 +1157,18 @@ def _block_residual_bwd_fused_q1_split_kernel(
     rw_vec = r_vec * w_vec
 
     for m in range(first, stop):
-        # Each vector already holds one coefficient per block. Select its lane directly rather
-        # than masking every other lane and reducing a mostly-zero vector three times per block.
-        lane = tl.full((1,), m, tl.int32)
-        rw_m = tl.sum(tl.gather(rw_vec, lane, axis=0), axis=0)
-        u_m = tl.sum(tl.gather(u_vec, lane, axis=0), axis=0)
-        alpha_m = tl.sum(tl.gather(alpha_vec, lane, axis=0), axis=0)
+        if FULL_BF16:
+            # Each vector already holds one coefficient per block. Select its lane directly rather
+            # than masking every other lane and reducing a mostly-zero vector three times per block.
+            lane = tl.full((1,), m, tl.int32)
+            rw_m = tl.sum(tl.gather(rw_vec, lane, axis=0), axis=0)
+            u_m = tl.sum(tl.gather(u_vec, lane, axis=0), axis=0)
+            alpha_m = tl.sum(tl.gather(alpha_vec, lane, axis=0), axis=0)
+        else:
+            is_m = m_idx == m
+            rw_m = tl.sum(tl.where(is_m, rw_vec, 0.0), axis=0)
+            u_m = tl.sum(tl.where(is_m, u_vec, 0.0), axis=0)
+            alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
         if m < n_blocks:
             b_base = block_states_ptr + t * block_row_stride + m * block_stride
             x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
@@ -2208,12 +2214,19 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 )
             if num_queries == 1 and hidden <= _FAST_MAX_H:
                 high = _split_hi_h(hidden)
+                # Mask elision changes rounding in the mixed FP32 partial gradient on Hopper.
+                # Keep its original load masks and reductions even for exact-width vectors.
+                full_bf16 = (
+                    hidden == _SPLIT_LO_H + high
+                    and block_flat.dtype == partial_flat.dtype == queries_contig.dtype == torch.bfloat16
+                    and m_pad <= 32
+                )
                 _block_residual_bwd_fused_q1_split_kernel[(n_tokens,)](
                     *fused_args,
                     M_PAD=m_pad,
                     BLOCK_LO=_SPLIT_LO_H,
                     BLOCK_HI=high,
-                    FULL_HI=hidden == _SPLIT_LO_H + high,
+                    FULL_BF16=full_bf16,
                     num_warps=4,
                 )
                 return (
