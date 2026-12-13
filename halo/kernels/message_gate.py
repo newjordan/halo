@@ -15,6 +15,7 @@ from halo.env import env_flag
 from halo.kernels.gradient_mode import run_kernel_function
 
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_GRAD_TILE = 256
 _BLEND_BLOCK = 1024
 _MAX_PACKED_UP_CACHE = 256
 _RANK64_V2_RANK = 64
@@ -39,15 +40,13 @@ _packed_mg_v2_cache: dict[
     tuple[int, torch.dtype, torch.device],
     tuple[weakref.ref[torch.Tensor], int, tuple[torch.Tensor, torch.Tensor]],
 ] = {}
-# Cache of stacked 3-way (q/k/v) message-gate weights for shared-hidden SlidingLoopDecoderLayer fusion.
+# Cache of stacked 3-way (q/k/v) message-gate weights for sliding and full loop layers.
 _packed_qkv_mg_cache: dict[
     tuple[int, int, int, int, int, int, int, int, int, torch.device],
     tuple[
         tuple[weakref.ref[torch.Tensor], ...],
         tuple[int, ...],
         tuple[
-            torch.Tensor,
-            torch.Tensor,
             torch.Tensor,
             torch.Tensor,
             torch.Tensor,
@@ -155,7 +154,7 @@ def _get_packed_qkv_mg_weights(
     mg_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     mg_biases: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None],
 ):
-    """Return version-checked stacked bf16 weights/biases for the 3-way shared-hidden q/k/v message gate."""
+    """Return version-checked stacked bf16 weights/biases for the 3-way q/k/v message gate."""
     device = down_weights[0].device
     key = (
         id(down_weights[0]),
@@ -182,11 +181,9 @@ def _get_packed_qkv_mg_weights(
     width = down_weights[0].shape[1] // 2
     rank = down_weights[0].shape[0]
     dw_bf = tuple(w if w.dtype == torch.bfloat16 else w.to(torch.bfloat16) for w in down_weights)
-    wh0_t = dw_bf[0][:, :width].T.contiguous()
-    wh1_t = dw_bf[1][:, :width].T.contiguous()
-    wh2_t = dw_bf[2][:, :width].T.contiguous()
-    wm_t_stack = torch.stack([w[:, width:].T.contiguous() for w in dw_bf], dim=0).contiguous()
-    dw_stack = torch.stack([w.contiguous() for w in dw_bf], dim=0).contiguous()
+    wh_stack = torch.stack([w[:, :width].T for w in dw_bf])
+    wm_t_stack = torch.stack([w[:, width:].T for w in dw_bf])
+    dw_stack = torch.stack(dw_bf)
 
     if all(b is None for b in down_biases):
         db_stack = None
@@ -213,7 +210,7 @@ def _get_packed_qkv_mg_weights(
     up_w_t_stack = up_w_stack.transpose(1, 2).contiguous()  # [3, R, 2*H]
     up_b_stack = torch.stack(up_b_list, dim=0).contiguous() if has_up_b else None
 
-    packed = (wh0_t, wh1_t, wh2_t, wm_t_stack, dw_stack, db_stack, up_w_stack, up_w_t_stack, up_b_stack)
+    packed = (wh_stack, wm_t_stack, dw_stack, db_stack, up_w_stack, up_w_t_stack, up_b_stack)
     if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
         if len(_packed_qkv_mg_cache) >= _MAX_PACKED_UP_CACHE:
             _packed_qkv_mg_cache.clear()
@@ -675,8 +672,8 @@ def _blend_rms_cast_backward(
 
 @triton.jit(do_not_specialize=["n_rows", "hs", "ms", "width"])
 def _mg_dual_rms_down_kernel(
-    h_ptr,
-    m_ptr,
+    inputs,
+    messages,
     down_wh_t_ptr,
     down_wm_t_ptr,
     down_b_ptr,
@@ -698,6 +695,23 @@ def _mg_dual_rms_down_kernel(
 ):
     """Fused unweighted Dual-RMSNorm + rank-64 down-projection using RMSNorm linearity (eliminates 264MB gate_input)."""
     pid_m = tl.program_id(0).to(tl.int64)
+    if len(inputs) == 1:
+        h_ptr = inputs[0]
+        m_ptr = messages[0]
+    else:
+        gate = tl.program_id(1).to(tl.int64)
+        h_ptr = inputs[0] if gate == 0 else (inputs[1] if gate == 1 else inputs[2])
+        m_ptr = messages[0] if gate == 0 else (messages[1] if gate == 1 else messages[2])
+        down_wh_t_ptr += gate * width * R
+        down_wm_t_ptr += gate * width * R
+        if HAS_DOWN_B:
+            down_b_ptr += gate * R
+        offset = gate * n_rows
+        inv_h_ptr += offset
+        inv_m_ptr += offset
+        uh_ptr += offset * R
+        um_ptr += offset * R
+        gh_ptr += offset * R
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     r_mask = rows < n_rows
     r_idx = tl.arange(0, R)
@@ -903,7 +917,18 @@ def _mg_bwd_corr_kernel(
     tl.store(corr_m_ptr + rows, tl.sum(dgh * um, axis=1) / width, mask=r_mask)
 
 
-@triton.jit(do_not_specialize=["n", "hs", "ms", "width"])
+@triton.jit
+def _gate_grad_tile(width: tl.constexpr, BLOCK: tl.constexpr):
+    # Keep each program inside one row: broadcast its RMS statistics and vectorize the strided loads.
+    pid = tl.program_id(0)
+    tiles: tl.constexpr = tl.cdiv(width, BLOCK)
+    row = (pid // tiles).to(tl.int64)
+    col = (pid % tiles) * BLOCK + tl.arange(0, BLOCK)
+    mask = tl.full((BLOCK,), True, tl.int1) if width % BLOCK == 0 else col < width
+    return row, col, row * width + col, mask
+
+
+@triton.jit
 def _mg_bwd_final_1d_kernel(
     h_ptr,
     m_ptr,
@@ -919,17 +944,13 @@ def _mg_bwd_final_1d_kernel(
     corr_m_ptr,
     dh_ptr,
     dm_ptr,
-    n,
     hs,
     ms,
-    width,
+    width: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Single-write 1D zero-spill final ``dh``/``dm`` kernel (no reductions, no ``dh``/``dm`` double-touch)."""
-    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = i < n
-    row = i // width
-    col = i % width
+    row, col, i, mask = _gate_grad_tile(width, BLOCK)
     pair_base = row * (2 * width)
 
     h = tl.load(h_ptr + row * hs + col, mask=mask, other=0.0).to(tl.float32)
@@ -938,8 +959,8 @@ def _mg_bwd_final_1d_kernel(
     mg_v = tl.load(fg_mg_ptr + pair_base + width + col, mask=mask, other=0.0).to(tl.float32)
     dy = tl.load(dy_ptr + i, mask=mask, other=0.0).to(tl.float32)
     nw = tl.load(nw_ptr + col, mask=mask, other=0.0).to(tl.float32)
-    rstd = tl.load(rstd_ptr + row, mask=mask, other=0.0)
-    c = tl.load(c_ptr + row, mask=mask, other=0.0)
+    rstd = tl.load(rstd_ptr + row)
+    c = tl.load(c_ptr + row)
 
     ft = _fast_tanh(fg)
     mt = _fast_tanh(mg_v)
@@ -947,13 +968,13 @@ def _mg_bwd_final_1d_kernel(
     z = omf * h + mt * m
     dz = (dy * nw - z * c) * rstd
 
-    inv_h = tl.load(inv_h_ptr + row, mask=mask, other=0.0)
-    ch = tl.load(corr_h_ptr + row, mask=mask, other=0.0)
+    inv_h = tl.load(inv_h_ptr + row)
+    ch = tl.load(corr_h_ptr + row)
     dgi_h = tl.load(dgi_ptr + pair_base + col, mask=mask, other=0.0).to(tl.float32)
     tl.store(dh_ptr + i, (dz * omf + inv_h * (dgi_h - h * (inv_h * ch))).to(dh_ptr.dtype.element_ty), mask=mask)
 
-    inv_m = tl.load(inv_m_ptr + row, mask=mask, other=0.0)
-    cm = tl.load(corr_m_ptr + row, mask=mask, other=0.0)
+    inv_m = tl.load(inv_m_ptr + row)
+    cm = tl.load(corr_m_ptr + row)
     dgi_m = tl.load(dgi_ptr + pair_base + width + col, mask=mask, other=0.0).to(tl.float32)
     tl.store(dm_ptr + i, (dz * mt + inv_m * (dgi_m - m * (inv_m * cm))).to(dm_ptr.dtype.element_ty), mask=mask)
 
@@ -1010,8 +1031,8 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
                 fwd_bm = 32 if (hidden.dtype == torch.bfloat16 and message.dtype == torch.bfloat16) else 64
                 fwd_nw = 8
             _mg_dual_rms_down_kernel[(triton.cdiv(rows, fwd_bm),)](
-                hidden,
-                message,
+                (hidden,),
+                (message,),
                 down_wh_t,
                 down_wm_t,
                 down_b_c if down_b_c is not None else down_wh_t,
@@ -1242,8 +1263,7 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
             del d_gate_hidden
             dh = torch.empty_like(hidden, memory_format=torch.contiguous_format)
             dm = torch.empty_like(message, memory_format=torch.contiguous_format)
-            n_elems = hidden.numel()
-            _mg_bwd_final_1d_kernel[(triton.cdiv(n_elems, _BLEND_BLOCK),)](
+            _mg_bwd_final_1d_kernel[(rows * triton.cdiv(width, _GRAD_TILE),)](
                 hidden,
                 message,
                 fg_mg_logits,
@@ -1258,13 +1278,12 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
                 corr_m,
                 dh,
                 dm,
-                n_elems,
                 hs,
                 ms,
                 width,
-                BLOCK=_BLEND_BLOCK,
+                BLOCK=_GRAD_TILE,
                 enable_fp_fusion=False,
-                num_warps=4,
+                num_warps=1,
             )
             del fg_mg_logits, d_gate_input
             return dh, dm, None, None, None, None, None, None, None, None, None, None
@@ -1449,13 +1468,13 @@ def _mg_3m_rms_down_kernel(
 
 @triton.jit(do_not_specialize=["n_rows", "hs", "ms0", "ms1", "ms2", "width"])
 def _blend_rms_cast_qkv_split_fwd_kernel(
-    h_ptr,
+    h_ptrs,
     m0_ptr,
     m1_ptr,
     m2_ptr,
     fg_mg_ptr,
     up_b_ptr,
-    nw_ptr,
+    nw_ptrs,
     out0_ptr,
     out1_ptr,
     out2_ptr,
@@ -1472,20 +1491,19 @@ def _blend_rms_cast_qkv_split_fwd_kernel(
     BLOCK_LO: tl.constexpr,
     BLOCK_HI: tl.constexpr,
 ):
-    """Single-read shared-hidden 3-way (q/k/v) blend + RMSNorm + cast with zero-waste split vector (STACK:0)."""
+    """Three-way (q/k/v) blend + RMSNorm + cast with zero-waste split vector (STACK:0)."""
     row = tl.program_id(0).to(tl.int64)
     c_lo = tl.arange(0, BLOCK_LO)
     m_lo = c_lo < width
     c_hi = BLOCK_LO + tl.arange(0, BLOCK_HI)
     m_hi = c_hi < width
 
-    h_lo = tl.load(h_ptr + row * hs + c_lo, mask=m_lo, other=0.0).to(tl.float32)
-    h_hi = tl.load(h_ptr + row * hs + c_hi, mask=m_hi, other=0.0).to(tl.float32)
-    nw_lo = tl.load(nw_ptr + c_lo, mask=m_lo, other=0.0).to(tl.float32)
-    nw_hi = tl.load(nw_ptr + c_hi, mask=m_hi, other=0.0).to(tl.float32)
-
     fg_stride_g = n_rows.to(tl.int64) * (2 * width)
     for g in tl.static_range(3):
+        h_lo = tl.load(h_ptrs[g % len(h_ptrs)] + row * hs + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+        h_hi = tl.load(h_ptrs[g % len(h_ptrs)] + row * hs + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        nw_lo = tl.load(nw_ptrs[g % len(nw_ptrs)] + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+        nw_hi = tl.load(nw_ptrs[g % len(nw_ptrs)] + c_hi, mask=m_hi, other=0.0).to(tl.float32)
         mp = m0_ptr if g == 0 else (m1_ptr if g == 1 else m2_ptr)
         ms = ms0 if g == 0 else (ms1 if g == 1 else ms2)
         op = out0_ptr if g == 0 else (out1_ptr if g == 1 else out2_ptr)
@@ -1518,13 +1536,13 @@ def _blend_rms_cast_qkv_split_fwd_kernel(
 
 @triton.jit(do_not_specialize=["n_rows", "hs", "ms0", "ms1", "ms2", "width"])
 def _blend_rms_qkv_split_bwd_dfg_c_kernel(
-    h_ptr,
+    h_ptrs,
     m0_ptr,
     m1_ptr,
     m2_ptr,
     fg_mg_ptr,
     up_b_ptr,
-    nw_ptr,
+    nw_ptrs,
     rstd_ptr,
     dy0_ptr,
     dy1_ptr,
@@ -1541,20 +1559,19 @@ def _blend_rms_qkv_split_bwd_dfg_c_kernel(
     BLOCK_LO: tl.constexpr,
     BLOCK_HI: tl.constexpr,
 ):
-    """Single-read shared-hidden 3-way (q/k/v) blend + RMSNorm bwd writing ``dfg_dmg`` and scalar ``c`` (STACK:0)."""
+    """Three-way (q/k/v) blend + RMSNorm bwd writing ``dfg_dmg`` and scalar ``c`` (STACK:0)."""
     row = tl.program_id(0).to(tl.int64)
     c_lo = tl.arange(0, BLOCK_LO)
     m_lo = c_lo < width
     c_hi = BLOCK_LO + tl.arange(0, BLOCK_HI)
     m_hi = c_hi < width
 
-    h_lo = tl.load(h_ptr + row * hs + c_lo, mask=m_lo, other=0.0).to(tl.float32)
-    h_hi = tl.load(h_ptr + row * hs + c_hi, mask=m_hi, other=0.0).to(tl.float32)
-    nw_lo = tl.load(nw_ptr + c_lo, mask=m_lo, other=0.0).to(tl.float32)
-    nw_hi = tl.load(nw_ptr + c_hi, mask=m_hi, other=0.0).to(tl.float32)
-
     fg_stride_g = n_rows.to(tl.int64) * (2 * width)
     for g in tl.static_range(3):
+        h_lo = tl.load(h_ptrs[g % len(h_ptrs)] + row * hs + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+        h_hi = tl.load(h_ptrs[g % len(h_ptrs)] + row * hs + c_hi, mask=m_hi, other=0.0).to(tl.float32)
+        nw_lo = tl.load(nw_ptrs[g % len(nw_ptrs)] + c_lo, mask=m_lo, other=0.0).to(tl.float32)
+        nw_hi = tl.load(nw_ptrs[g % len(nw_ptrs)] + c_hi, mask=m_hi, other=0.0).to(tl.float32)
         mp = m0_ptr if g == 0 else (m1_ptr if g == 1 else m2_ptr)
         ms = ms0 if g == 0 else (ms1 if g == 1 else ms2)
         dyp = dy0_ptr if g == 0 else (dy1_ptr if g == 1 else dy2_ptr)
@@ -1597,9 +1614,9 @@ def _blend_rms_qkv_split_bwd_dfg_c_kernel(
         tl.store(dfg_dmg_ptr + fg_base + width + c_hi, dz_hi * mhi * (1.0 - mt_hi * mt_hi), mask=m_hi)
 
 
-@triton.jit(do_not_specialize=["n", "n_rows", "hs", "ms0", "ms1", "ms2", "width"])
+@triton.jit(do_not_specialize=["n_rows"])
 def _mg_qkv_bwd_final_1d_kernel(
-    h_ptr,
+    h_ptrs,
     m0_ptr,
     m1_ptr,
     m2_ptr,
@@ -1608,7 +1625,7 @@ def _mg_qkv_bwd_final_1d_kernel(
     dy0_ptr,
     dy1_ptr,
     dy2_ptr,
-    nw_ptr,
+    nw_ptrs,
     dgi_ptr,
     inv_h_ptr,
     inv_m_ptr,
@@ -1616,33 +1633,29 @@ def _mg_qkv_bwd_final_1d_kernel(
     c_ptr,
     corr_h_ptr,
     corr_m_ptr,
-    dh_ptr,
+    dh_ptrs,
     dm0_ptr,
     dm1_ptr,
     dm2_ptr,
-    n,
     n_rows,
     hs,
     ms0,
     ms1,
     ms2,
-    width,
+    width: tl.constexpr,
     HAS_UP_B: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Single-write 1D 3-way bwd accumulating ``dh = dh_q + dh_k + dh_v`` in registers (eliminates 2 autograd adds)."""
-    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = i < n
-    row = i // width
-    col = i % width
-    h = tl.load(h_ptr + row * hs + col, mask=mask, other=0.0).to(tl.float32)
-    nw = tl.load(nw_ptr + col, mask=mask, other=0.0).to(tl.float32)
-    inv_h = tl.load(inv_h_ptr + row, mask=mask, other=0.0)
+    """Sum shared-hidden gradients in registers or store three independent gradients."""
+    row, col, i, mask = _gate_grad_tile(width, BLOCK)
     dh_acc = tl.zeros((BLOCK,), dtype=tl.float32)
     n_rows_64 = n_rows.to(tl.int64)
     pair_stride_g = n_rows_64 * (2 * width)
 
     for g in tl.static_range(3):
+        h = tl.load(h_ptrs[g % len(h_ptrs)] + row * hs + col, mask=mask, other=0.0).to(tl.float32)
+        nw = tl.load(nw_ptrs[g % len(nw_ptrs)] + col, mask=mask, other=0.0).to(tl.float32)
+        inv_h = tl.load(inv_h_ptr + (g % len(h_ptrs)) * n_rows_64 + row)
         mp = m0_ptr if g == 0 else (m1_ptr if g == 1 else m2_ptr)
         ms = ms0 if g == 0 else (ms1 if g == 1 else ms2)
         dyp = dy0_ptr if g == 0 else (dy1_ptr if g == 1 else dy2_ptr)
@@ -1658,28 +1671,33 @@ def _mg_qkv_bwd_final_1d_kernel(
             mg_v += tl.load(up_b_ptr + b_base + width + col, mask=mask, other=0.0).to(tl.float32)
         dy = tl.load(dyp + i, mask=mask, other=0.0).to(tl.float32)
         g_row = g * n_rows_64 + row
-        rstd = tl.load(rstd_ptr + g_row, mask=mask, other=0.0)
-        c = tl.load(c_ptr + g_row, mask=mask, other=0.0)
+        rstd = tl.load(rstd_ptr + g_row)
+        c = tl.load(c_ptr + g_row)
         ft = _fast_tanh(fg)
         mt = _fast_tanh(mg_v)
         omf = 1.0 - ft
         z = omf * h + mt * m
         dz = (dy * nw - z * c) * rstd
 
-        ch = tl.load(corr_h_ptr + g_row, mask=mask, other=0.0)
+        ch = tl.load(corr_h_ptr + g_row)
         dgi_h = tl.load(dgi_ptr + p_base + col, mask=mask, other=0.0).to(tl.float32)
-        dh_acc += dz * omf + inv_h * (dgi_h - h * (inv_h * ch))
+        dh = dz * omf + inv_h * (dgi_h - h * (inv_h * ch))
+        if len(dh_ptrs) == 1:
+            dh_acc += dh
+        else:
+            tl.store(dh_ptrs[g] + i, dh, mask=mask)
 
-        inv_m = tl.load(inv_m_ptr + g_row, mask=mask, other=0.0)
-        cm = tl.load(corr_m_ptr + g_row, mask=mask, other=0.0)
+        inv_m = tl.load(inv_m_ptr + g_row)
+        cm = tl.load(corr_m_ptr + g_row)
         dgi_m = tl.load(dgi_ptr + p_base + width + col, mask=mask, other=0.0).to(tl.float32)
         tl.store(dmp + i, (dz * mt + inv_m * (dgi_m - m * (inv_m * cm))).to(dmp.dtype.element_ty), mask=mask)
 
-    tl.store(dh_ptr + i, dh_acc.to(dh_ptr.dtype.element_ty), mask=mask)
+    if len(dh_ptrs) == 1:
+        tl.store(dh_ptrs[0] + i, dh_acc, mask=mask)
 
 
 class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
-    """3-way shared-``hidden`` fused (q/k/v) message gate + shared RMSNorm + cast for ``SlidingLoopDecoderLayer``."""
+    """Batched QKV message gates with either one shared input and norm or three independent pairs."""
 
     @staticmethod
     def forward(
@@ -1710,15 +1728,21 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
         norm_weight: torch.Tensor,
         norm_eps: float,
         out_dtype: torch.dtype,
+        k_hidden: torch.Tensor | None,
+        v_hidden: torch.Tensor | None,
+        k_norm: torch.Tensor | None,
+        v_norm: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         width = hidden.shape[-1]
         rows = hidden.numel() // width
         hs = _row_stride(hidden)
         ms0, ms1, ms2 = _row_stride(q_msg), _row_stride(k_msg), _row_stride(v_msg)
-        nw_c = norm_weight.contiguous()
+        states = (hidden,) if k_hidden is None else (hidden, k_hidden, v_hidden)
+        norms = (norm_weight,) if k_norm is None else (norm_weight, k_norm, v_norm)
+        norms = tuple(w.contiguous() for w in norms)
         save_bwd = ctx is not None
 
-        wh0_t, wh1_t, wh2_t, wm_t_stack, dw_stack, db_stack, up_w_stack, up_w_t_stack, up_b_stack = (
+        wh_stack, wm_t_stack, dw_stack, db_stack, up_w_stack, up_w_t_stack, up_b_stack = (
             _get_packed_qkv_mg_weights(
                 (q_down_w, k_down_w, v_down_w),
                 (q_down_b, k_down_b, v_down_b),
@@ -1732,7 +1756,7 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
         uh = torch.empty((3, rows, _RANK64_V2_RANK), device=hidden.device, dtype=torch.float32)
         gh = torch.empty((3, rows, _RANK64_V2_RANK), device=hidden.device, dtype=torch.bfloat16)
         if save_bwd:
-            inv_h = torch.empty(rows, device=hidden.device, dtype=torch.float32)
+            inv_h = torch.empty((len(states), rows), device=hidden.device, dtype=torch.float32)
             inv_m = torch.empty((3, rows), device=hidden.device, dtype=torch.float32)
             um = torch.empty((3, rows, _RANK64_V2_RANK), device=hidden.device, dtype=torch.float32)
             rstd = torch.empty((3, rows), device=hidden.device, dtype=torch.float32)
@@ -1744,65 +1768,71 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
         else:
             fwd_bm_h = 32 if hidden.dtype == torch.bfloat16 else 64
             fwd_nw_h = 8
-        _mg_shared_h_rms_down_kernel[(triton.cdiv(rows, fwd_bm_h),)](
-            hidden,
-            wh0_t,
-            wh1_t,
-            wh2_t,
-            inv_h,
-            uh,
-            rows,
-            hs,
-            width,
-            eps,
-            R=_RANK64_V2_RANK,
-            SAVE_INV=save_bwd,
-            BLOCK_M=fwd_bm_h,
-            BLOCK_K=64,
-            num_warps=fwd_nw_h,
-            num_stages=2,
-        )
-        if rows <= 2048:
-            fwd_bm_m, fwd_nw_m = 16, 2
+        if k_hidden is None:
+            _mg_shared_h_rms_down_kernel[(triton.cdiv(rows, fwd_bm_h),)](
+                hidden,
+                *wh_stack.unbind(0),
+                inv_h,
+                uh,
+                rows,
+                hs,
+                width,
+                eps,
+                R=_RANK64_V2_RANK,
+                SAVE_INV=save_bwd,
+                BLOCK_M=fwd_bm_h,
+                BLOCK_K=64,
+                num_warps=fwd_nw_h,
+                num_stages=2,
+            )
+            if rows <= 2048:
+                fwd_bm_m, fwd_nw_m = 16, 2
+            else:
+                fwd_bm_m = 32 if q_msg.dtype == torch.bfloat16 else 64
+                fwd_nw_m = 8
+            _mg_3m_rms_down_kernel[(triton.cdiv(rows, fwd_bm_m), 3)](
+                q_msg,
+                k_msg,
+                v_msg,
+                wm_t_stack,
+                db_stack if db_stack is not None else wm_t_stack,
+                uh,
+                inv_m,
+                um,
+                gh,
+                rows,
+                ms0,
+                ms1,
+                ms2,
+                width,
+                eps,
+                R=_RANK64_V2_RANK,
+                HAS_DB=db_stack is not None,
+                SAVE_BWD=save_bwd,
+                BLOCK_M=fwd_bm_m,
+                BLOCK_K=64,
+                num_warps=fwd_nw_m,
+                num_stages=2,
+            )
         else:
-            fwd_bm_m = 32 if q_msg.dtype == torch.bfloat16 else 64
-            fwd_nw_m = 8
-        _mg_3m_rms_down_kernel[(triton.cdiv(rows, fwd_bm_m), 3)](
-            q_msg,
-            k_msg,
-            v_msg,
-            wm_t_stack,
-            db_stack if db_stack is not None else wm_t_stack,
-            uh,
-            inv_m,
-            um,
-            gh,
-            rows,
-            ms0,
-            ms1,
-            ms2,
-            width,
-            eps,
-            R=_RANK64_V2_RANK,
-            HAS_DB=db_stack is not None,
-            SAVE_BWD=save_bwd,
-            BLOCK_M=fwd_bm_m,
-            BLOCK_K=64,
-            num_warps=fwd_nw_m,
-            num_stages=2,
-        )
+            _mg_dual_rms_down_kernel[(triton.cdiv(rows, fwd_bm_h), 3)](
+                states, (q_msg, k_msg, v_msg), wh_stack, wm_t_stack, db_stack, inv_h, inv_m, uh, um,
+                gh, rows, hs, ms0, width, eps, R=_RANK64_V2_RANK, HAS_DOWN_B=db_stack is not None,
+                SAVE_BWD=save_bwd, BLOCK_M=fwd_bm_h, BLOCK_K=64, num_warps=2 if rows <= 2048 else 8, num_stages=2,
+            )
+            up_w_t_stack = up_w_stack.transpose(1, 2)
         fg_mg = torch.bmm(gh, up_w_t_stack)
         out0 = torch.empty(hidden.shape, device=hidden.device, dtype=out_dtype, memory_format=torch.contiguous_format)
         out1 = torch.empty(hidden.shape, device=hidden.device, dtype=out_dtype, memory_format=torch.contiguous_format)
         out2 = torch.empty(hidden.shape, device=hidden.device, dtype=out_dtype, memory_format=torch.contiguous_format)
         _blend_rms_cast_qkv_split_fwd_kernel[(rows,)](
-            hidden,
+            states,
             q_msg,
             k_msg,
             v_msg,
             fg_mg,
             up_b_stack if up_b_stack is not None else fg_mg,
-            nw_c,
+            norms,
             out0,
             out1,
             out2,
@@ -1824,7 +1854,7 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
         del fg_mg
         if save_bwd:
             ctx.save_for_backward(
-                hidden,
+                *states,
                 q_msg,
                 k_msg,
                 v_msg,
@@ -1834,39 +1864,30 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
                 gh,
                 uh,
                 um,
-                nw_c,
+                *norms,
                 dw_stack,
                 up_w_stack,
                 up_w_t_stack,
                 up_b_stack,
             )
             ctx.out_dtype = out_dtype
+            ctx.shared = k_hidden is None
         return out0, out1, out2
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
         if grad_q is None and grad_k is None and grad_v is None:
-            return (None,) * 26
-        (
-            hidden,
-            q_msg,
-            k_msg,
-            v_msg,
-            inv_h,
-            inv_m,
-            rstd,
-            gh,
-            uh,
-            um,
-            nw_c,
-            dw_stack,
-            up_w_stack,
-            up_w_t_stack,
-            up_b_stack,
-        ) = ctx.saved_tensors
+            return (None,) * len(ctx.needs_input_grad)
+        count = 1 if ctx.shared else 3
+        saved = ctx.saved_tensors
+        states = saved[:count]
+        hidden = states[0]
+        q_msg, k_msg, v_msg, inv_h, inv_m, rstd, gh, uh, um = saved[count : count + 9]
+        norms = saved[count + 9 : -4]
+        dw_stack, up_w_stack, up_w_t_stack, up_b_stack = saved[-4:]
         width = hidden.shape[-1]
-        rows = inv_h.numel()
+        rows = inv_h.shape[-1]
         hs = _row_stride(hidden)
         ms0, ms1, ms2 = _row_stride(q_msg), _row_stride(k_msg), _row_stride(v_msg)
         out_dtype = ctx.out_dtype
@@ -1881,13 +1902,13 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
         dfg_dmg = torch.empty_like(fg_mg)
         c_buf = torch.empty((3, rows), device=hidden.device, dtype=torch.float32)
         _blend_rms_qkv_split_bwd_dfg_c_kernel[(rows,)](
-            hidden,
+            states,
             q_msg,
             k_msg,
             v_msg,
             fg_mg,
             up_b_stack if up_b_stack is not None else fg_mg,
-            nw_c,
+            norms,
             rstd,
             dy0,
             dy1,
@@ -1906,7 +1927,12 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
             enable_fp_fusion=False,
             num_warps=4,
         )
-        dgh = torch.bmm(dfg_dmg, up_w_stack)
+        if ctx.shared:
+            dgh = torch.bmm(dfg_dmg, up_w_stack)
+        else:
+            dgh = torch.empty_like(gh)
+            for i in range(3):
+                torch.mm(dfg_dmg[i], up_w_stack[i], out=dgh[i])
         del dfg_dmg
         corr_h = torch.empty((3, rows), device=hidden.device, dtype=torch.float32)
         corr_m = torch.empty((3, rows), device=hidden.device, dtype=torch.float32)
@@ -1924,13 +1950,12 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
         )
         dgi = torch.bmm(dgh, dw_stack)
         del dgh
-        dh = torch.empty_like(hidden, memory_format=torch.contiguous_format)
+        dh = tuple(torch.empty_like(x, memory_format=torch.contiguous_format) for x in states)
         dm0 = torch.empty_like(q_msg, memory_format=torch.contiguous_format)
         dm1 = torch.empty_like(k_msg, memory_format=torch.contiguous_format)
         dm2 = torch.empty_like(v_msg, memory_format=torch.contiguous_format)
-        n_elems = hidden.numel()
-        _mg_qkv_bwd_final_1d_kernel[(triton.cdiv(n_elems, 512),)](
-            hidden,
+        _mg_qkv_bwd_final_1d_kernel[(rows * triton.cdiv(width, _GRAD_TILE),)](
+            states,
             q_msg,
             k_msg,
             v_msg,
@@ -1939,7 +1964,7 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
             dy0,
             dy1,
             dy2,
-            nw_c,
+            norms,
             dgi,
             inv_h,
             inv_m,
@@ -1951,7 +1976,6 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
             dm0,
             dm1,
             dm2,
-            n_elems,
             rows,
             hs,
             ms0,
@@ -1959,17 +1983,21 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
             ms2,
             width,
             HAS_UP_B=up_b_stack is not None,
-            BLOCK=512,
+            BLOCK=_GRAD_TILE,
             enable_fp_fusion=False,
-            num_warps=4,
+            num_warps=1,
         )
         del fg_mg, dgi
         return (
-            dh if ctx.needs_input_grad[0] else None,
+            dh[0] if ctx.needs_input_grad[0] else None,
             dm0 if ctx.needs_input_grad[1] else None,
             dm1 if ctx.needs_input_grad[2] else None,
             dm2 if ctx.needs_input_grad[3] else None,
             *((None,) * 22),
+            dh[1] if ctx.needs_input_grad[26] else None,
+            dh[2] if ctx.needs_input_grad[27] else None,
+            None,
+            None,
         )
 
 
@@ -2007,8 +2035,13 @@ def fused_rank64_qkv_message_gate_rms_norm_cast(
     norm_weight: torch.Tensor,
     norm_eps: float,
     out_dtype: torch.dtype,
+    *,
+    kv_states: tuple[torch.Tensor, torch.Tensor] | None = None,
+    kv_norms: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fused 3-way shared-``hidden`` rank-64 q/k/v message gate + shared RMSNorm + cast."""
+    """Fused QKV gates; full layers supply independent K/V states and norm weights."""
+    if (kv_states is None) != (kv_norms is None):
+        raise ValueError("Independent QKV gates require both kv_states and kv_norms")
     resolved_eps = torch.finfo(torch.float32).eps if eps is None else eps
     return run_kernel_function(
         _FusedRank64QkvMessageGateRmsNormCast,
@@ -2023,6 +2056,8 @@ def fused_rank64_qkv_message_gate_rms_norm_cast(
         norm_weight,
         float(norm_eps),
         out_dtype,
+        *(kv_states or (None, None)),
+        *(kv_norms or (None, None)),
     )
 
 
@@ -2121,6 +2156,11 @@ def warm_message_gate_kernels(
                             hidden, message, message, message, eps, w_pack, w_pack, w_pack, norm_w, 1e-6, dtype
                         )
                         torch.autograd.grad((q_o + k_o + v_o).sum(), (hidden, message))
+                        full = fused_rank64_qkv_message_gate_rms_norm_cast(
+                            hidden, message, message, message, eps, w_pack, w_pack, w_pack, norm_w, 1e-6, dtype,
+                            kv_states=(hidden, hidden), kv_norms=(norm_w, norm_w),
+                        )
+                        torch.autograd.grad(sum(full).sum(), (hidden, message))
                         down_b = torch.zeros(64, device=device, dtype=weight_dtype)
                         fg_b = torch.zeros(width, device=device, dtype=weight_dtype)
                         mg_b = torch.zeros(width, device=device, dtype=weight_dtype)

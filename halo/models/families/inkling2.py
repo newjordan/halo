@@ -8,7 +8,7 @@ import functools
 import math
 import threading
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn as nn
@@ -18,7 +18,12 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.env import env_flag, env_float, env_int
-from halo.kernels.block_residual import fused_block_attention_residual, warm_block_residual_kernels
+from halo.kernels.block_residual import (
+    BlockResidualRms,
+    fused_block_attention_residual,
+    try_block_residual_with_skip,
+    warm_block_residual_kernels,
+)
 from halo.kernels.dynamic_conv import fused_decomposed_dynamic_short_conv
 from halo.kernels.fast_lora import (
     apply_fast_lora_patch,
@@ -132,6 +137,7 @@ class _SelectiveGCState:
     remat_w2_calls: frozenset[int] = frozenset()
     remat_d1_fp8: bool = False
     call_index: int = 0
+    block_rms: BlockResidualRms = field(default_factory=BlockResidualRms)
 
 
 _selective_gc_local = threading.local()
@@ -1176,9 +1182,13 @@ def _apply_qkv_message_gate_rms_norm_cast(
     k_message: torch.Tensor,
     v_message: torch.Tensor,
     out_dtype: torch.dtype,
+    *,
+    kv_inputs: tuple[torch.Tensor, torch.Tensor, nn.Module, nn.Module] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fuse all 3 shared-``hidden_states`` (q/k/v) message gates + shared ``input_layernorm`` in one pass."""
+    """Fuse shared sliding gates or full-attention gates with independent K/V inputs and norms."""
     gates = (q_gate, k_gate, v_gate)
+    k_h, v_h, k_norm, v_norm = kv_inputs or (hidden_states, hidden_states, norm, norm)
+    norm_eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
     if (
         env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
         and not torch.compiler.is_compiling()
@@ -1186,9 +1196,21 @@ def _apply_qkv_message_gate_rms_norm_cast(
         and hasattr(norm, "weight")
         and isinstance(norm.weight, torch.Tensor)
         and supports_fused_rms_norm_cast(hidden_states, norm.weight, out_dtype)
+        and (kv_inputs is None or (
+            all(g.forget_gate_proj.bias is None and g.message_gate_proj.bias is None for g in gates)
+            and all(
+                not _has_hooks(n)
+                and isinstance(getattr(n, "weight", None), torch.Tensor)
+                and n.weight.dtype == norm.weight.dtype
+                and getattr(n, "variance_epsilon", getattr(n, "eps", 1e-6)) == norm_eps
+                and h.dtype == hidden_states.dtype and h.stride() == hidden_states.stride()
+                and supports_fused_rms_norm_cast(h, n.weight, out_dtype)
+                and supports_fused_message_gate(h, m, torch.bfloat16)
+                for h, n, m in ((k_h, k_norm, k_message), (v_h, v_norm, v_message))
+            )
+        ))
         and all(not _has_hooks(g) for g in gates)
     ):
-        norm_eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
         norm_infos = tuple(_unweighted_rms_norm_eps(g.norm) for g in gates)
         if (
             isinstance(norm_eps, (int, float))
@@ -1232,10 +1254,12 @@ def _apply_qkv_message_gate_rms_norm_cast(
                 norm.weight,
                 float(norm_eps),
                 out_dtype,
+                kv_states=(k_h, v_h) if kv_inputs is not None else None,
+                kv_norms=(k_norm.weight, v_norm.weight) if kv_inputs is not None else None,
             )
     q_in = _apply_message_gate_rms_norm_cast(q_gate, norm, hidden_states, q_message, out_dtype)
-    k_in = _apply_message_gate_rms_norm_cast(k_gate, norm, hidden_states, k_message, out_dtype)
-    v_in = _apply_message_gate_rms_norm_cast(v_gate, norm, hidden_states, v_message, out_dtype)
+    k_in = _apply_message_gate_rms_norm_cast(k_gate, k_norm, k_h, k_message, out_dtype)
+    v_in = _apply_message_gate_rms_norm_cast(v_gate, v_norm, v_h, v_message, out_dtype)
     return q_in, k_in, v_in
 
 
@@ -1283,6 +1307,27 @@ def _apply_post_sublayer_conv_add(
     return fused_mixed_add(add_residual, conv_out, out_dtype)
 
 
+def _loop_block_input(module, blocks, partial, last=None):
+    if last is not None and not blocks.shape[-2] and blocks.dtype == last.dtype and not blocks.requires_grad:
+        blocks, last = last.unsqueeze(-2), None
+    if (
+        type(module) is inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual
+        and getattr(module.forward, "__func__", None) is _block_attention_residual_forward
+        and not _has_hooks(module)
+    ):
+        use_fused, eps = _fused_block_residual_eps(module.norm, blocks, partial, module.query)
+        if use_fused:
+            state = _active_selective_gc()
+            pair = try_block_residual_with_skip(
+                blocks, partial, module.query, eps, last, state.block_rms if state is not None else None
+            )
+            if pair is not None:
+                return pair
+    if last is not None:
+        blocks = torch.cat([blocks, last.unsqueeze(-2)], dim=-2)
+    return module(blocks, partial)[0], partial
+
+
 def _decoder_layer_forward(upstream):
     """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
     short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
@@ -1325,7 +1370,7 @@ def _decoder_layer_forward(upstream):
                 messages = args[2] if len(args) >= 3 else kwargs.get("messages")
                 dtype = hidden_states.dtype
                 block_residual = hidden_states
-                hidden_states = self.attention_input(block_states, hidden_states)[0]
+                hidden_states, block_residual = _loop_block_input(self.attention_input, block_states, hidden_states)
                 if messages is None:
                     qkv_in = _apply_weighted_rms_norm_cast(self.input_layernorm, hidden_states, dtype)
                     q_in = k_in = v_in = qkv_in
@@ -1359,10 +1404,9 @@ def _decoder_layer_forward(upstream):
                     cache_offset=kwargs.get("cache_offset", 0),
                     position_ids=kwargs.get("position_ids"),
                 )
-                residual = hidden_states
-                if self.is_block_boundary:
-                    block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
-                hidden_states = self.mlp_input(block_states, hidden_states)[0]
+                hidden_states, residual = _loop_block_input(
+                    self.mlp_input, block_states, hidden_states, block_residual if self.is_block_boundary else None
+                )
                 if messages is not None:
                     mlp_in = _apply_message_gate_rms_norm_cast(
                         self.mlp_message_gate, self.post_attention_layernorm, hidden_states, mlp_message, dtype
@@ -1393,7 +1437,7 @@ def _decoder_layer_forward(upstream):
                 dtype = hidden_states.dtype
                 block_residual = hidden_states
                 if self.attention_input is not None:
-                    hidden_states = self.attention_input(block_states, hidden_states)[0]
+                    hidden_states, block_residual = _loop_block_input(self.attention_input, block_states, hidden_states)
                 hidden_states, _ = self.self_attn(
                     hidden_states=_apply_weighted_rms_norm_cast(self.input_layernorm, hidden_states, dtype),
                     **kwargs,
@@ -1407,10 +1451,9 @@ def _decoder_layer_forward(upstream):
                     conv_mask=kwargs.get("conv_mask"),
                     position_ids=kwargs.get("position_ids"),
                 )
-                residual = hidden_states
-                if self.is_block_boundary:
-                    block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
-                hidden_states = self.mlp_input(block_states, hidden_states)[0]
+                hidden_states, residual = _loop_block_input(
+                    self.mlp_input, block_states, hidden_states, block_residual if self.is_block_boundary else None
+                )
                 hidden_states = self.mlp(
                     _apply_weighted_rms_norm_cast(self.post_attention_layernorm, hidden_states, dtype)
                 )
@@ -1439,14 +1482,10 @@ def _decoder_layer_forward(upstream):
                 q_h, k_h, v_h = self.attention_input(block_states, hidden_states)
                 if messages is not None:
                     query_message, key_message, value_message, mlp_message = messages.unbind(-2)
-                    q_in = _apply_message_gate_rms_norm_cast(
-                        self.q_message_gate, self.q_input_layernorm, q_h, query_message, dtype
-                    )
-                    k_in = _apply_message_gate_rms_norm_cast(
-                        self.k_message_gate, self.k_input_layernorm, k_h, key_message, dtype
-                    )
-                    v_in = _apply_message_gate_rms_norm_cast(
-                        self.v_message_gate, self.v_input_layernorm, v_h, value_message, dtype
+                    q_in, k_in, v_in = _apply_qkv_message_gate_rms_norm_cast(
+                        self.q_message_gate, self.k_message_gate, self.v_message_gate,
+                        self.q_input_layernorm, q_h, query_message, key_message, value_message, dtype,
+                        kv_inputs=(k_h, v_h, self.k_input_layernorm, self.v_input_layernorm),
                     )
                 else:
                     q_in = _apply_weighted_rms_norm_cast(self.q_input_layernorm, q_h, dtype)
@@ -1469,10 +1508,9 @@ def _decoder_layer_forward(upstream):
                     cache_offset=kwargs.get("cache_offset", 0),
                     position_ids=kwargs.get("position_ids"),
                 )
-                residual = hidden_states
-                if self.is_block_boundary:
-                    block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
-                hidden_states = self.mlp_input(block_states, hidden_states)[0]
+                hidden_states, residual = _loop_block_input(
+                    self.mlp_input, block_states, hidden_states, block_residual if self.is_block_boundary else None
+                )
                 if messages is not None:
                     mlp_in = _apply_message_gate_rms_norm_cast(
                         self.mlp_message_gate, self.post_attention_layernorm, hidden_states, mlp_message, dtype
@@ -1521,10 +1559,9 @@ def _decoder_layer_forward(upstream):
                     conv_mask=kwargs.get("conv_mask"),
                     position_ids=kwargs.get("position_ids"),
                 )
-                residual = hidden_states
-                if self.is_block_boundary:
-                    block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
-                hidden_states = self.mlp_input(block_states, hidden_states)[0]
+                hidden_states, residual = _loop_block_input(
+                    self.mlp_input, block_states, hidden_states, block_residual if self.is_block_boundary else None
+                )
                 hidden_states = self.mlp(
                     _apply_weighted_rms_norm_cast(self.post_attention_layernorm, hidden_states, dtype)
                 )

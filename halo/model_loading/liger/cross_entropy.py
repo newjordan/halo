@@ -232,7 +232,9 @@ def _precompute_supervised_targets(
     flat_targets = shifted_targets.reshape(-1).to(device=shifted_targets.device, dtype=torch.long)
     valid = flat_targets != LABEL_IGNORE_INDEX
     valid_count = valid.sum()
-    valid_idx = torch.nonzero(valid, as_tuple=True)[0] if flat_targets.numel() > 0 else None
+    # A graph cannot capture a data-dependent allocation. The CE kernel masks ignored rows itself.
+    compact = flat_targets.numel() > 0 and not torch.cuda.is_current_stream_capturing()
+    valid_idx = torch.nonzero(valid, as_tuple=True)[0] if compact else None
     return shifted_targets.shape, flat_targets, valid, valid_count, valid_idx
 
 
@@ -283,7 +285,7 @@ def _fused_transformed_causal_lm_loss(
         predicted = flat_targets.new_empty((0,))
         score_targets = flat_targets
         score_valid = valid
-    elif flat_hidden.is_cuda and not torch.compiler.is_compiling():
+    elif flat_hidden.is_cuda and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
         valid_idx = pre_valid_idx if pre_valid_idx is not None else torch.nonzero(valid, as_tuple=True)[0]
         if valid_idx.numel() == 0:
             loss_sum = head(flat_hidden[:0]).sum().float() * 0.0

@@ -142,27 +142,24 @@ def _get_cast_lora_weight(w: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return cast_w
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit
 def _rowwise_fp8_quant_split_kernel(
     x_ptr,
     out_ptr,
     scale_ptr,
-    n_rows,
-    cols,
+    cols: tl.constexpr,
     BLOCK_LO: tl.constexpr,
     BLOCK_HI: tl.constexpr,
 ):
     """Zero-waste split-vector rowwise FP8 quantize (``2048 + 256`` for ``2304``, ``2048 + 1024`` for ``3072``)."""
     r = tl.program_id(0).to(tl.int64)
-    if r >= n_rows:
-        return
     c0 = tl.arange(0, BLOCK_LO)
     c1 = BLOCK_LO + tl.arange(0, BLOCK_HI)
     in1 = c1 < cols
     base = r * cols
     x0 = tl.load(x_ptr + base + c0).to(tl.float32)
     x1 = tl.load(x_ptr + base + c1, mask=in1, other=0.0).to(tl.float32)
-    amax = tl.maximum(tl.maximum(tl.max(tl.abs(x0), axis=0), tl.max(tl.where(in1, tl.abs(x1), 0.0), axis=0)), 1e-12)
+    amax = tl.maximum(tl.maximum(tl.max(tl.abs(x0), axis=0), tl.max(tl.abs(x1), axis=0)), 1e-12)
     scale = amax / 448.0
     inv = 448.0 / amax
     tl.store(out_ptr + base + c0, tl.clamp(x0 * inv, -448.0, 448.0).to(tl.float8e4nv))
@@ -196,7 +193,7 @@ def quant_rowwise_fp8_2d(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
         return out, sc
     if 2048 < k <= 4096:
         blk_hi = max(64, triton.next_power_of_2(k - 2048))
-        _rowwise_fp8_quant_split_kernel[(m,)](x_c, out, sc, m, k, BLOCK_LO=2048, BLOCK_HI=blk_hi, num_warps=4)
+        _rowwise_fp8_quant_split_kernel[(m,)](x_c, out, sc, k, BLOCK_LO=2048, BLOCK_HI=blk_hi, num_warps=4)
     elif k <= 2048:
         blk_c = max(64, triton.next_power_of_2(k))
         _rowwise_fp8_quant_kernel[(m,)](x_c, out, sc, m, k, BLOCK_C=blk_c, num_warps=4 if blk_c >= 1024 else 2)

@@ -821,6 +821,8 @@ def _block_residual_fwd_q1_split_kernel(
     block_stride,
     eps,
     scale,
+    last_ptr,
+    cached_rms_ptr,
     M_PAD: tl.constexpr,
     BLOCK_LO: tl.constexpr,
     BLOCK_HI: tl.constexpr,
@@ -849,13 +851,18 @@ def _block_residual_fwd_q1_split_kernel(
     for m in range(0, n_blocks + 1):
         if m < n_blocks:
             b_base = block_states_ptr + t * block_row_stride + m * block_stride
+            if last_ptr is not None:
+                b_base = tl.where(m == n_blocks - 1, last_ptr + t * hidden, b_base)
             x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
             x_hi = tl.load(b_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
         else:
             p_base = partial_ptr + t * hidden
             x_lo = tl.load(p_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
             x_hi = tl.load(p_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
-        inv_rms = tl.rsqrt((tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0)) / hidden + eps)
+        if cached_rms_ptr is not None and m < n_blocks:
+            inv_rms = tl.load(cached_rms_ptr + t * n_total + m)
+        else:
+            inv_rms = tl.rsqrt((tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0)) / hidden + eps)
         score = (tl.sum(q_lo * x_lo, axis=0) + tl.sum(q_hi * x_hi, axis=0)) * (inv_rms * scale)
         is_m = m_idx == m
         inv_rms_vec = tl.where(is_m, inv_rms, inv_rms_vec)
@@ -1109,6 +1116,9 @@ def _block_residual_bwd_fused_q1_split_kernel(
     scale,
     first,
     stop,
+    last_ptr,
+    d_last_ptr,
+    d_skip_ptr,
     M_PAD: tl.constexpr,
     BLOCK_LO: tl.constexpr,
     BLOCK_HI: tl.constexpr,
@@ -1139,6 +1149,8 @@ def _block_residual_bwd_fused_q1_split_kernel(
     for m in range(0, n_blocks + 1):
         if m < n_blocks:
             b_base = block_states_ptr + t * block_row_stride + m * block_stride
+            if last_ptr is not None:
+                b_base = tl.where(m == n_blocks - 1, last_ptr + t * hidden, b_base)
             x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0, eviction_policy="evict_last").to(tl.float32)
             x_hi = tl.load(b_base + c_hi, mask=m_hi, other=0.0, eviction_policy="evict_last").to(tl.float32)
         else:
@@ -1157,7 +1169,7 @@ def _block_residual_bwd_fused_q1_split_kernel(
     rw_vec = r_vec * w_vec
 
     for m in range(first, stop):
-        if FULL_BF16:
+        if M_PAD <= 32:
             # Each vector already holds one coefficient per block. Select its lane directly rather
             # than masking every other lane and reducing a mostly-zero vector three times per block.
             lane = tl.full((1,), m, tl.int32)
@@ -1171,13 +1183,18 @@ def _block_residual_bwd_fused_q1_split_kernel(
             alpha_m = tl.sum(tl.where(is_m, alpha_vec, 0.0), axis=0)
         if m < n_blocks:
             b_base = block_states_ptr + t * block_row_stride + m * block_stride
+            if last_ptr is not None:
+                b_base = tl.where(m == n_blocks - 1, last_ptr + t * hidden, b_base)
             x_lo = tl.load(b_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
             x_hi = tl.load(b_base + c_hi, mask=m_hi, other=0.0).to(tl.float32)
             dx_lo = rw_m * g_lo + u_m * q_lo - alpha_m * x_lo
             dx_hi = rw_m * g_hi + u_m * q_hi - alpha_m * x_hi
-            ob = (t * n_blocks + m) * hidden
-            tl.store(d_block_states_ptr + ob + c_lo, dx_lo.to(d_block_states_ptr.dtype.element_ty), mask=m_lo)
-            tl.store(d_block_states_ptr + ob + c_hi, dx_hi.to(d_block_states_ptr.dtype.element_ty), mask=m_hi)
+            if d_last_ptr is not None:
+                dst = tl.where(m == n_blocks - 1, d_last_ptr + t * hidden, d_block_states_ptr + (t * (n_blocks - 1) + m) * hidden)
+            else:
+                dst = d_block_states_ptr + (t * n_blocks + m) * hidden
+            tl.store(dst + c_lo, dx_lo.to(d_block_states_ptr.dtype.element_ty), mask=m_lo)
+            tl.store(dst + c_hi, dx_hi.to(d_block_states_ptr.dtype.element_ty), mask=m_hi)
         else:
             p_base = partial_ptr + t * hidden
             x_lo = tl.load(p_base + c_lo, mask=m_lo, other=0.0).to(tl.float32)
@@ -1185,6 +1202,12 @@ def _block_residual_bwd_fused_q1_split_kernel(
             dx_lo = rw_m * g_lo + u_m * q_lo - alpha_m * x_lo
             dx_hi = rw_m * g_hi + u_m * q_hi - alpha_m * x_hi
             ob = t * hidden
+            if d_skip_ptr is not None:
+                # Match the cast before autograd's residual add, including BF16 rounding.
+                grad_lo = tl.load(d_skip_ptr + ob + c_lo, mask=m_lo, other=0.0)
+                grad_hi = tl.load(d_skip_ptr + ob + c_hi, mask=m_hi, other=0.0)
+                dx_lo = dx_lo.to(d_partial_ptr.dtype.element_ty).to(tl.float32) + grad_lo.to(tl.float32)
+                dx_hi = dx_hi.to(d_partial_ptr.dtype.element_ty).to(tl.float32) + grad_hi.to(tl.float32)
             tl.store(d_partial_ptr + ob + c_lo, dx_lo.to(d_partial_ptr.dtype.element_ty), mask=m_lo)
             tl.store(d_partial_ptr + ob + c_hi, dx_hi.to(d_partial_ptr.dtype.element_ty), mask=m_hi)
 
@@ -2034,6 +2057,24 @@ def _block_residual_bwd_fused_q4_split_kernel(
             tl.store(d_partial_ptr + ob + c_hi, dx_hi.to(d_partial_ptr.dtype.element_ty), mask=m_hi)
 
 
+class BlockResidualRms:
+    """One finished-stack RMS entry, scoped to one decoder forward (including a single capture)."""
+
+    def __init__(self):
+        self.blocks = None
+        self.key = None
+        self.inv = None
+
+    def lookup(self, blocks: torch.Tensor, eps: float, inv: torch.Tensor) -> torch.Tensor | None:
+        if blocks.is_inference() or not blocks.shape[-2]:
+            return None
+        key = (blocks._version, eps, torch.cuda.is_current_stream_capturing(), torch.cuda.current_stream(blocks.device))
+        if self.blocks is blocks and self.key == key:
+            return self.inv
+        self.blocks, self.key, self.inv = blocks, key, inv
+        return None
+
+
 class _BlockAttentionResidual(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -2042,8 +2083,13 @@ class _BlockAttentionResidual(torch.autograd.Function):
         partial_block_states: torch.Tensor,
         queries: torch.Tensor,
         eps: float,
-    ) -> torch.Tensor:
+        last: torch.Tensor | None = None,
+        rms: BlockResidualRms | None = None,
+        with_skip: bool = False,
+    ):
         lead, n_tokens, n_blocks, num_queries, hidden = _validate_inputs(block_states, partial_block_states, queries)
+        if last is not None:
+            n_blocks += 1
         block_flat = _flatten_block_states(block_states)
         partial_flat = partial_block_states.contiguous().view(n_tokens, hidden)
         queries_contig = queries.contiguous()
@@ -2076,8 +2122,11 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 )
             elif num_queries == 1 and hidden <= _FAST_MAX_H:
                 high = _split_hi_h(hidden)
+                cached = rms.lookup(block_states, eps, inv_rms) if rms is not None and last is None else None
                 _block_residual_fwd_q1_split_kernel[(n_tokens,)](
                     *fwd_args,
+                    last,
+                    cached,
                     M_PAD=m_pad,
                     BLOCK_LO=_SPLIT_LO_H,
                     BLOCK_HI=high,
@@ -2143,18 +2192,27 @@ class _BlockAttentionResidual(torch.autograd.Function):
                     num_warps=8,
                 )
         if ctx is not None:
-            ctx.save_for_backward(block_flat, partial_flat, queries_contig, weights, inv_rms)
+            ctx.save_for_backward(block_flat, partial_flat, queries_contig, weights, inv_rms, last)
             ctx.lead = lead
+            ctx.with_skip = with_skip
+            if with_skip:
+                ctx.set_materialize_grads(False)
+        if with_skip:
+            return out.view(*lead, hidden), partial_block_states
         return out.view(*lead, num_queries, hidden)
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        block_flat, partial_flat, queries_contig, weights, inv_rms = ctx.saved_tensors
+    def backward(ctx, grad_out: torch.Tensor | None, grad_skip: torch.Tensor | None = None):
+        if grad_out is None:
+            return None, grad_skip, None, None, None, None, None
+        block_flat, partial_flat, queries_contig, weights, inv_rms, last = ctx.saved_tensors
         lead = ctx.lead
         n_tokens, n_blocks, hidden = block_flat.shape
         num_queries = queries_contig.shape[0]
         needs_dblocks, needs_dpartial, needs_dqueries = ctx.needs_input_grad[:3]
+        if last is not None:
+            n_blocks += 1
         write_dblocks = bool(needs_dblocks and n_blocks > 0)
         write_dpartial = bool(needs_dpartial)
         compute_dq = bool(needs_dqueries)
@@ -2221,14 +2279,22 @@ class _BlockAttentionResidual(torch.autograd.Function):
                     and block_flat.dtype == partial_flat.dtype == queries_contig.dtype == torch.bfloat16
                     and m_pad <= 32
                 )
+                d_last = torch.empty_like(last) if last is not None and write_dblocks else None
                 _block_residual_bwd_fused_q1_split_kernel[(n_tokens,)](
                     *fused_args,
+                    last,
+                    d_last,
+                    grad_skip.contiguous() if grad_skip is not None else None,
                     M_PAD=m_pad,
                     BLOCK_LO=_SPLIT_LO_H,
                     BLOCK_HI=high,
                     FULL_BF16=full_bf16,
                     num_warps=4,
                 )
+                if ctx.with_skip:
+                    db = d_blocks.view(*lead, block_flat.shape[1], hidden) if d_blocks is not None else None
+                    dp = d_partial.view(*lead, hidden) if d_partial is not None else None
+                    return db, dp, None, None, d_last, None, None
                 return (
                     None if d_blocks is None else d_blocks.view(*lead, n_blocks, hidden),
                     None if d_partial is None else d_partial.view(*lead, hidden),
@@ -2412,6 +2478,36 @@ class _BlockAttentionResidual(torch.autograd.Function):
         )
 
 
+def try_block_residual_with_skip(
+    blocks: torch.Tensor,
+    partial: torch.Tensor,
+    query: torch.Tensor,
+    eps: float | None,
+    last: torch.Tensor | None = None,
+    rms: BlockResidualRms | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return the single-query residual and its skip connection, reading a boundary block without concatenation."""
+    hidden = partial.shape[-1]
+    if (
+        query.requires_grad
+        or query.numel() != hidden
+        or not _SPLIT_LO_H < hidden <= _FAST_MAX_H
+        or not partial.numel()
+        or not partial.requires_grad
+        or not torch.is_grad_enabled()
+    ):
+        return None
+    if last is not None and (
+        last.dtype != blocks.dtype
+        or last.requires_grad != blocks.requires_grad
+        or last.shape != partial.shape
+        or not last.is_contiguous()
+        or last.device != blocks.device
+    ):
+        return None
+    return _BlockAttentionResidual.apply(blocks, partial, query.view(1, hidden), _resolve_eps(eps), last, rms, True)
+
+
 def fused_block_attention_residual(
     block_states: torch.Tensor,
     partial_block_states: torch.Tensor,
@@ -2443,3 +2539,9 @@ def warm_block_residual_kernels(
     out = fused_block_attention_residual(block_states, partial, queries, eps)
     targets = (block_states, partial, queries) if train_queries else (block_states, partial)
     torch.autograd.grad(out, targets, torch.ones_like(out))
+    if not train_queries and num_queries == 1 and _SPLIT_LO_H < hidden <= _FAST_MAX_H:
+        rms = BlockResidualRms()
+        last = torch.zeros_like(partial, dtype=block_dtype, requires_grad=True)
+        for tail in (None, None, last):
+            y, skip = try_block_residual_with_skip(block_states, partial, queries, eps, tail, rms)
+            torch.autograd.grad((y, skip), targets, (torch.ones_like(y), torch.ones_like(skip)))

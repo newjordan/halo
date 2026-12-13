@@ -62,9 +62,10 @@ def _sigmoid_gate_mul_bwd_recompute_kernel(
     NEED_DG: tl.constexpr,
     NEED_GATED: tl.constexpr,
     BLOCK: tl.constexpr,
+    FULL: tl.constexpr,
 ):
     idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = idx < n
+    mask = tl.full((BLOCK,), True, tl.int1) if FULL else idx < n
     a = tl.load(a_ptr + idx, mask=mask, other=0.0).to(tl.float32)
     g = tl.load(g_ptr + idx, mask=mask, other=0.0).to(tl.float32)
     s = tl.sigmoid(g)
@@ -78,22 +79,19 @@ def _sigmoid_gate_mul_bwd_recompute_kernel(
             tl.store(dg_ptr + idx, dout * a * s * (1.0 - s), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit
 def _sigmoid_gate_mul_fp8_split_fwd_kernel(
     a_ptr,
     g_ptr,
     out_bf16_ptr,
     out_fp8_ptr,
     scale_ptr,
-    n_rows,
-    cols,
+    cols: tl.constexpr,
     BLOCK_LO: tl.constexpr,
     BLOCK_HI: tl.constexpr,
 ):
     """Single-pass ``gated = a * sigmoid(g)`` emitting both BF16 (for LoRA-A) and rowwise FP8 + scale (for ``_scaled_mm``)."""
     r = tl.program_id(0).to(tl.int64)
-    if r >= n_rows:
-        return
     c0 = tl.arange(0, BLOCK_LO)
     c1 = BLOCK_LO + tl.arange(0, BLOCK_HI)
     in1 = c1 < cols
@@ -103,7 +101,7 @@ def _sigmoid_gate_mul_fp8_split_fwd_kernel(
     a1 = tl.load(a_ptr + base + c1, mask=in1, other=0.0).to(tl.float32)
     g1 = tl.load(g_ptr + base + c1, mask=in1, other=0.0).to(tl.float32)
     y0 = a0 * tl.sigmoid(g0)
-    y1 = tl.where(in1, a1 * tl.sigmoid(g1), 0.0)
+    y1 = a1 * tl.sigmoid(g1)
     tl.store(out_bf16_ptr + base + c0, y0.to(out_bf16_ptr.dtype.element_ty))
     tl.store(out_bf16_ptr + base + c1, y1.to(out_bf16_ptr.dtype.element_ty), mask=in1)
     amax = tl.maximum(tl.maximum(tl.max(tl.abs(y0), axis=0), tl.max(tl.abs(y1), axis=0)), 1e-12)
@@ -154,7 +152,7 @@ def sigmoid_gate_mul_fwd_with_fp8_raw(a_c: torch.Tensor, g_c: torch.Tensor) -> t
     if 2048 < cols <= 4096:
         blk_hi = max(64, triton.next_power_of_2(cols - 2048))
         _sigmoid_gate_mul_fp8_split_fwd_kernel[(n_rows,)](
-            a_c, g_c, out_bf16, out_fp8, scale, n_rows, cols, BLOCK_LO=2048, BLOCK_HI=blk_hi, num_warps=4
+            a_c, g_c, out_bf16, out_fp8, scale, cols, BLOCK_LO=2048, BLOCK_HI=blk_hi, num_warps=4
         )
     elif cols <= 2048:
         blk_c = max(64, triton.next_power_of_2(cols))
@@ -205,6 +203,7 @@ def sigmoid_gate_mul_bwd_with_recompute_raw(
             NEED_DA=need_da,
             NEED_DG=need_dg,
             NEED_GATED=need_gated,
+            FULL=n % _GATE_BLOCK == 0,
             BLOCK=_GATE_BLOCK,
         )
     return da, dg, gated
@@ -777,9 +776,8 @@ def warm_inkling2_elementwise_kernels(
         g = torch.zeros((1, 8, 64), device=device, dtype=dtype, requires_grad=True)
         out = fused_sigmoid_gate_mul(a, g)
         torch.autograd.grad(out.sum(), (a, g))
-        sigmoid_gate_mul_bwd_with_recompute_raw(
-            a.detach(), g.detach(), out.detach(), need_da=True, need_dg=True, need_gated=True
-        )
+        for x in (a.detach(), torch.zeros(_GATE_BLOCK, device=device, dtype=dtype)):
+            sigmoid_gate_mul_bwd_with_recompute_raw(x, x, x, need_da=True, need_dg=True, need_gated=True)
 
         for out_dt in dict.fromkeys((torch.float32, dtype)):
             ma = torch.zeros((1, 8, 64), device=device, dtype=dtype, requires_grad=True)

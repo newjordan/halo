@@ -335,5 +335,36 @@ def test_block_and_message_residual_dispatch_on_cuda_and_respect_env_and_hooks(m
     assert block_residual._q_pad(1) == block_residual._q_pad(3) == block_residual._q_pad(4) == 4
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_block_residual_skip_and_boundary_match_separate_add(append, dtype):
+    torch.manual_seed(732)
+    h = 2304
+    x = torch.randn(2, 13, 3, h, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    blocks = x[:, :, 1:]
+    partial = torch.randn(2, 13, h, device="cuda", dtype=dtype, requires_grad=True)
+    q = torch.randn(1, h, device="cuda", dtype=torch.bfloat16)
+    last = torch.randn_like(partial, dtype=blocks.dtype, requires_grad=True) if append else None
+    sources = (blocks, partial, last) if append else (blocks, partial)
+    rms = block_residual.BlockResidualRms()
+    for step in range(3):
+        if step == 2:
+            with torch.no_grad():
+                x.mul_(0.5)
+        with torch.no_grad():
+            partial.normal_()
+        stack = torch.cat((blocks, last.unsqueeze(-2)), -2) if append else blocks
+        y = block_residual.fused_block_attention_residual(stack, partial, q, 1e-6).squeeze(-2)
+        dy = torch.randn_like(y)
+        ds = torch.randn_like(partial)
+        expected = torch.autograd.grad((y, partial), sources, (dy, ds))
+        out, skip = block_residual.try_block_residual_with_skip(blocks, partial, q, 1e-6, last, rms)
+        assert skip.data_ptr() == partial.data_ptr()
+        grads = torch.autograd.grad((out, skip), sources, (dy, ds))
+        for got, ref in zip((out, *grads), (y, *expected), strict=True):
+            torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

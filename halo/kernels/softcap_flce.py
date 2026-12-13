@@ -275,9 +275,19 @@ class _Align64SoftcapFLCE(Function):
     @once_differentiable
     def backward(ctx, grad_loss: torch.Tensor, _grad_pred: torch.Tensor):
         d_hidden, d_weight = ctx.saved_tensors
-        scale = grad_loss.float()
-        gh = (d_hidden.float() * scale).to(ctx.hidden_dtype) if d_hidden is not None else None
-        gw = (d_weight.float() * scale).to(ctx.weight_dtype) if d_weight is not None else None
+        # A rank-one FP32 operand promotes the multiply, unlike a wrapped scalar. TensorIterator
+        # converts directly into the requested dtype without materializing two FP32 gradient planes.
+        scale = grad_loss.float().view(1)
+        gh = (
+            torch.mul(d_hidden, scale, out=torch.empty_like(d_hidden, dtype=ctx.hidden_dtype))
+            if d_hidden is not None
+            else None
+        )
+        gw = (
+            torch.mul(d_weight, scale, out=torch.empty_like(d_weight, dtype=ctx.weight_dtype))
+            if d_weight is not None
+            else None
+        )
         return gh, gw, None, None, None, None, None, None
 
 
