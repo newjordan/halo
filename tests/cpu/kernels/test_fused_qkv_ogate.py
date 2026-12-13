@@ -62,7 +62,7 @@ def test_fp8_pack_layout_and_lifetime(monkeypatch, fused_bwd):
     if fused_bwd:
         monkeypatch.setenv("HALO_SM90_FUSED_QKV_BWD_FP8", "1")
     else:
-        monkeypatch.delenv("HALO_SM90_FUSED_QKV_BWD_FP8", raising=False)
+        monkeypatch.setenv("HALO_SM90_FUSED_QKV_BWD_FP8", "0")
     weights = tuple(torch.randn(n, 64, dtype=torch.bfloat16) for n in (96, 96, 32, 32))
     index = (id(weights[0]), id(weights[1]), True)
     pack = kernels._get_attention_pack(weights, True)

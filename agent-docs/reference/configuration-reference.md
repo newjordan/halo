@@ -161,7 +161,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_SM90_FP8_LM_HEAD` | on | Use rowwise FP8 forward and analytic-scale FP8 backward `d_logits` for frozen 64-aligned softcap `lm_head` on Hopper. |
 | `HALO_SM90_FP8_LM_HEAD_FAST_ACCUM` | on | Allow fast accumulation in Hopper FP8 `lm_head` `_scaled_mm` products. |
 | `HALO_SM90_FP8_LM_HEAD_MIN_ROWS` | `1024` | Minimum shifted token rows to activate Hopper FP8 `lm_head` in `softcap_flce`. |
-| `HALO_SM90_FUSED_QKV_BWD_FP8` | off | Fuse Hopper FP8 `Q+OGate+K+V` backward `dx` into a single concatenated `_scaled_mm` call instead of per-projection FP8 backward products. |
+| `HALO_SM90_FUSED_QKV_BWD_FP8` | on | Fuse Hopper FP8 `Q+OGate+K+V` backward `dx` into a single concatenated `_scaled_mm` call instead of per-projection FP8 backward products. |
 | `HALO_SM90_MOE_W4` | off | Select the persistent MXFP4 shared-bank (`sm90_w4`) frozen MoE backend on Hopper. |
 | `HALO_SM90_REL_FA_FUSED_BIAS` | auto | Fuse rank-16 relative position bias projection inside Hopper Triton forward attention (auto-on for `B*S <= 1024` or unsplit full attention). |
 | `HALO_SM90_REL_FA_FUSED_BM64` | off | Use `BLOCK_M=64, BLOCK_N=32` instead of `32x32` for fused relative-bias Hopper attention tiles. |

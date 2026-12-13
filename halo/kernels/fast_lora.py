@@ -296,7 +296,7 @@ def _get_attention_pack(weights: tuple[torch.Tensor, ...], fp8: bool) -> _Attent
     """Cache frozen [Q, gate, K, V] rows. The first two also serve the message-conditioned passes."""
     index = (id(weights[0]), id(weights[1]), fp8)
     key = tuple((id(w), w._version) for w in weights)
-    fused_bwd = fp8 and env_flag("HALO_SM90_FUSED_QKV_BWD_FP8", False)
+    fused_bwd = fp8 and env_flag("HALO_SM90_FUSED_QKV_BWD_FP8", True)
     hit = _attention_packs.get(index)
     if (
         hit is not None
@@ -377,7 +377,7 @@ def warm_sm90_fp8_attn_kernels(device: torch.device, hidden: int = 2304, attn_di
         return
     with torch.inference_mode(False), torch.no_grad():
         widths = [1024, hidden, attn_dim]
-        if env_flag("HALO_SM90_FUSED_QKV_BWD_FP8", False):
+        if env_flag("HALO_SM90_FUSED_QKV_BWD_FP8", True):
             widths.extend((2 * attn_dim, 2 * attn_dim + 2 * 1024))
         for k in widths:
             if k >= 1024 and (k % 16) == 0:
