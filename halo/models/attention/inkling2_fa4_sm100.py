@@ -15,6 +15,7 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd import Function
+from torch.cuda import get_device_capability
 
 from halo.env import env_flag
 from halo.kernels.attention_sink_scale import fused_attention_sink_scale_transpose
@@ -121,7 +122,7 @@ def _can_use_fa3_hybrid(
         return False
     if q_bshd.stride(-1) != 1 or k_bshd.stride(-1) != 1 or v_bshd.stride(-1) != 1:
         return False
-    major, _ = torch.cuda.get_device_capability(q_bshd.device)
+    major, _ = get_device_capability(q_bshd.device)
     return major == 9 and _load_fa3()
 
 
@@ -149,6 +150,30 @@ def _query_tile(ALIGNED_BAND: tl.constexpr):
         return tl.num_programs(1) - 1 - tl.program_id(1), tl.program_id(0), tl.program_id(2)
     else:
         return tl.num_programs(0) - 1 - tl.program_id(0), tl.program_id(1), tl.program_id(2)
+
+
+def _supports_relative_tiles(
+    q: torch.Tensor, rel: torch.Tensor, proj_rev: torch.Tensor, window_left: int | None, hybrid: bool
+) -> bool:
+    extent = proj_rev.shape[-1]
+    return (
+        rel.shape[-1] == 16
+        and rel.stride(-1) == 1
+        and proj_rev.shape == (16, extent)
+        and proj_rev.is_contiguous()
+        and q.dtype == rel.dtype == proj_rev.dtype == torch.bfloat16
+        and q.shape[1] > 0 and q.shape[1] % 128 == 0
+        and extent > 0 and extent & (extent - 1) == 0
+        and (hybrid or window_left == extent - 1 or (window_left is None and q.shape[1] <= extent))
+        and get_device_capability(q.device)[0] == 9
+    )
+
+
+@triton.jit
+def _relative_tile(Proj, q_start, k0, EXTENT: tl.constexpr, BLOCK: tl.constexpr):
+    # A square QK tile spans 2*BLOCK-1 diagonals. Wrapped columns only affect masked scores.
+    col = (k0 - q_start - BLOCK + tl.arange(0, 2 * BLOCK)) & (EXTENT - 1)
+    return tl.load(Proj + tl.arange(0, 16)[:, None] * EXTENT + col[None, :])
 
 
 @triton.jit
@@ -190,6 +215,7 @@ def _inkling2_rel_fa_fwd_kernel(
     BLOCK_N: tl.constexpr,
     ALIGNED_BAND: tl.constexpr,
     HAS_SINK: tl.constexpr = False,
+    Proj_ptr=None,
 ):
     """Coalesced Blackwell SM100 relative-bias FlashAttention forward (128x128 tmem=512, skips far-past bias loads)."""
     pid_m, h, b = _query_tile(ALIGNED_BAND)
@@ -209,6 +235,9 @@ def _inkling2_rel_fa_fwd_kernel(
     k_base = K_ptr + b * stride_kb + h_kv * stride_kh
     v_base = V_ptr + b * stride_vb + h_kv * stride_vh
     pb_base = PB_rev_ptr + b * stride_pbb + h * stride_pbh
+    if Proj_ptr is not None:
+        rel = tl.load(pb_base + offs_m[:, None] * stride_pbq + tl.arange(0, 16)[None, :])
+        diagonal = (BLOCK_M - 1 - tl.arange(0, BLOCK_M))[:, None] + tl.arange(0, BLOCK_N)[None, :]
 
     kv_end = tl.minimum(q_start + BLOCK_M, seq_len)
     kv_start = tl.maximum(0, q_start - WINDOW + 1) // BLOCK_N * BLOCK_N if WINDOW > 0 else 0
@@ -252,9 +281,14 @@ def _inkling2_rel_fa_fwd_kernel(
         dist = offs_m[:, None] - offs_n[None, :]
         in_bias = (dist >= 0) & (dist < EXTENT) & q_mask[:, None] & k_valid[None, :]
         rev_idx = (EXTENT - 1) - dist
-        # When the window equals the bias extent the load predicate is also the entire causal mask.
-        missing: tl.constexpr = -float("inf") if ALIGNED_BAND else 0.0
-        pb = tl.load(pb_base + offs_m[:, None] * stride_pbq + rev_idx, mask=in_bias, other=missing).to(tl.float32)
+        if Proj_ptr is not None:
+            proj = _relative_tile(Proj_ptr, q_start, k0, EXTENT, BLOCK_M)
+            band = tl.dot(rel, proj).to(tl.bfloat16)
+            pb = tl.where(in_bias, tl.gather(band, diagonal, axis=1).to(tl.float32), -float("inf"))
+        else:
+            # When the window equals the bias extent the load predicate is also the entire causal mask.
+            missing: tl.constexpr = -float("inf") if ALIGNED_BAND else 0.0
+            pb = tl.load(pb_base + offs_m[:, None] * stride_pbq + rev_idx, mask=in_bias, other=missing).to(tl.float32)
         s = tl.fma(pb, _INV_LN2, s)
         if not ALIGNED_BAND:
             causal_ok = (dist >= 0) & k_valid[None, :]
@@ -527,18 +561,24 @@ def triton_rel_fa_fwd(
     *,
     sinks: torch.Tensor | None = None,
     sink_strides: tuple[int, int, int] | None = None,
+    factor_proj: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run coalesced relative-bias FlashAttention forward returning ``(out_bshd, lse_bhs)`` matching FA4."""
+    """Run Rel-FA. With ``factor_proj``, ``pb_rev`` is the compact input, not a projected bias."""
     batch, seq_len, num_heads, head_dim = q_bshd.shape
     num_kv_heads = k_bshd.shape[2]
-    extent = pb_rev.shape[-1]
+    extent = pb_rev.shape[-1] if factor_proj is None else factor_proj.shape[-1]
     out_bshd = torch.empty(q_bshd.shape, device=q_bshd.device, dtype=q_bshd.dtype)
     lse = torch.empty((batch, num_heads, seq_len), device=q_bshd.device, dtype=torch.float32)
-    major, _ = torch.cuda.get_device_capability(q_bshd.device)
+    major, _ = get_device_capability(q_bshd.device)
     window = 0 if window_left is None else int(window_left) + 1
     has_sink = sinks is not None and sink_strides is not None
     s_ptr = sinks if has_sink else lse
     sb, sh, sl = sink_strides if has_sink and sink_strides is not None else (0, 0, 0)
+
+    if factor_proj is not None:
+        if not _supports_relative_tiles(q_bshd, pb_rev, factor_proj, window_left, False):
+            raise ValueError("Fused relative projection needs complete Hopper BF16 rank-16 bands")
+        window = extent
 
     # A full 128x128 band uses fewer registers without descriptors. TMA still helps with partial tiles.
     aligned_band = major == 9 and window == extent and window > 0 and seq_len % 128 == 0
@@ -614,7 +654,9 @@ def triton_rel_fa_fwd(
         )
         return out_bshd, lse
 
-    if major == 9 and window == 0:
+    if factor_proj is not None:
+        bm, bn, nw, ns = 32, 32, 4, 2
+    elif major == 9 and window == 0:
         # Zero-spill Hopper SM90 full-attention forward tile (-5% to -19% across S=1k..16k, spills 114->0).
         bm, bn, nw, ns = 64, 32, 4, 3
     elif major >= 9:
@@ -660,6 +702,7 @@ def triton_rel_fa_fwd(
         BLOCK_M=bm,
         BLOCK_N=bn,
         ALIGNED_BAND=aligned_band,
+        Proj_ptr=factor_proj,
         HAS_SINK=has_sink,
         num_warps=nw,
         num_stages=ns,
@@ -676,14 +719,22 @@ def _fa3_disjoint_rel_fa_fwd(
     *,
     sinks: torch.Tensor | None = None,
     sink_strides: tuple[int, int, int] | None = None,
+    factor_proj: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact disjoint-key SM90 full attention: near-band (0<=q-k<EXT) in Triton + far-past (q-k>=EXT) in Hopper FA3."""
+    """Combine near-band Rel-FA and causal FA3. Optional E4M3 affects only the far forward; backward stays BF16."""
     batch, seq_len, num_heads, head_dim = q_bshd.shape
-    extent = pb_rev.shape[-1]
-    o_near, lse_near = triton_rel_fa_fwd(q_bshd, k_bshd, v_bshd, pb_rev, scaling, extent - 1)
+    extent = pb_rev.shape[-1] if factor_proj is None else factor_proj.shape[-1]
+    o_near, lse_near = triton_rel_fa_fwd(
+        q_bshd, k_bshd, v_bshd, pb_rev, scaling, extent - 1, factor_proj=factor_proj
+    )
     q_far = q_bshd[:, extent:]
     k_far = k_bshd[:, :-extent]
     v_far = v_bshd[:, :-extent]
+    descale = None
+    if q_far.dtype == torch.bfloat16 and env_flag("HALO_SM90_FA3_FP8_FWD"):
+        # FA3 takes one fp32 descale per batch and KV head, including for grouped queries.
+        descale = torch.ones((batch, k_far.shape[2]), device=q_far.device, dtype=torch.float32)
+        q_far, k_far, v_far = (x.to(torch.float8_e4m3fn) for x in (q_far, k_far, v_far))
     o_far, lse_far, *_ = _fa3_fwd(
         q_far,
         k_far,
@@ -705,9 +756,9 @@ def _fa3_disjoint_rel_fa_fwd(
         None,
         None,
         None,
-        None,
-        None,
-        None,
+        descale,  # q_descale
+        descale,  # k_descale
+        descale,  # v_descale
         scaling,
         causal=True,
         window_size_left=-1,
@@ -715,9 +766,10 @@ def _fa3_disjoint_rel_fa_fwd(
         attention_chunk=0,
         softcap=0.0,
         num_splits=1,
-        pack_gqa=None,
+        pack_gqa=True if num_heads > k_far.shape[2] and env_flag("HALO_SM90_FA3_PACK_GQA") else None,
         sm_margin=0,
     )
+    del q_far, k_far, v_far
     has_sink = sinks is not None and sink_strides is not None
     s_ptr = sinks if has_sink else lse_near
     sb, sh, sl = sink_strides if has_sink and sink_strides is not None else (0, 0, 0)
@@ -1134,6 +1186,9 @@ def _rel_fa_bwd_dq_dpb_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     ALIGNED_BAND: tl.constexpr,
+    SAVE_P: tl.constexpr = False,
+    Out_ptr=None,
+    Proj_ptr=None,
 ):
     """Lock-free Q-centric relative-bias FlashAttention dQ + unit-stride coalesced dPB_rev kernel (0 atomics)."""
     pid_m, h, b = _query_tile(ALIGNED_BAND)
@@ -1155,7 +1210,14 @@ def _rel_fa_bwd_dq_dpb_kernel(
         other=0.0,
     )
     lse_log2 = tl.load(Lse_ptr + b * stride_lb + h * stride_lh + offs_m, mask=m_mask, other=0.0) * _INV_LN2
-    delta = tl.load(Delta_ptr + b * stride_deltab + h * stride_deltah + offs_m, mask=m_mask, other=0.0)
+    delta_ptr = Delta_ptr + b * stride_deltab + h * stride_deltah + offs_m
+    if Out_ptr is not None:
+        # Complete bands have a contiguous BSHD output. Replay consumes delta only after this kernel.
+        o = tl.load(Out_ptr + ((b * seq_len + offs_m[:, None]) * tl.num_programs(0) + h) * HEAD_DIM + offs_d[None, :])
+        delta = tl.sum(o.to(tl.float32) * do.to(tl.float32), axis=1)
+        tl.store(delta_ptr, delta)
+    else:
+        delta = tl.load(delta_ptr, mask=m_mask, other=0.0)
 
     k_base = K_ptr + b * stride_kb + h_kv * stride_kh
     v_base = V_ptr + b * stride_vb + h_kv * stride_vh
@@ -1166,6 +1228,10 @@ def _rel_fa_bwd_dq_dpb_kernel(
     kv_start = tl.maximum(0, q_start - WINDOW + 1) // BLOCK_N * BLOCK_N if WINDOW > 0 else 0
     bias_start = tl.maximum(kv_start, (tl.maximum(0, q_start - EXTENT + 1) // BLOCK_N) * BLOCK_N)
 
+    if Proj_ptr is not None:
+        dr = tl.zeros((BLOCK_M, 16), tl.float32)
+        # Invert the forward diagonal gather. Offset each row of dS before the tensor-core contraction.
+        key = tl.arange(0, 2 * BLOCK_M)[None, :] + tl.arange(0, BLOCK_M)[:, None] - (BLOCK_M - 1)
     dq_acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
     sm_scale_log2 = sm_scale * _INV_LN2
     offs_n_base = tl.arange(0, BLOCK_N)
@@ -1207,17 +1273,78 @@ def _rel_fa_bwd_dq_dpb_kernel(
         p = tl.math.exp2(s - lse_log2[:, None])
         if not ALIGNED_BAND:
             p = tl.where(causal_ok, p, 0.0)
+        if SAVE_P:
+            # Each valid entry belongs to one query and one key tile. Replace its private bias only after the load.
+            tl.store(pb_base + offs_m[:, None] * stride_pbq + rev_idx, p, mask=in_bias)
         dp = tl.dot(do, tl.trans(v))
         ds = p * (dp - delta[:, None])
-        if NEED_DPB:
+        if Proj_ptr is not None:
+            proj = _relative_tile(Proj_ptr, q_start, k0, EXTENT, BLOCK_M)
+            shifted = tl.gather(ds.to(tl.bfloat16), key & (BLOCK_N - 1), axis=1)
+            band = tl.where((key >= 0) & (key < BLOCK_N), shifted, 0.0).to(tl.bfloat16)
+            dr = tl.dot(band, tl.trans(proj), dr)
+        elif SAVE_P:
+            offset = b * stride_pbb + h * stride_pbh + offs_m[:, None] * stride_pbq + rev_idx
+            tl.store(dPB_rev_ptr + offset, ds, mask=in_bias)
+        elif NEED_DPB:
             tl.store(dpb_base + offs_m[:, None] * stride_dpbq + rev_idx, ds, mask=in_bias)
         dq_acc = tl.dot(ds.to(k.dtype), k, dq_acc)
 
+    if Proj_ptr is not None:
+        tl.store(dpb_base + offs_m[:, None] * stride_dpbq + tl.arange(0, 16)[None, :], dr)
     tl.store(
         dQ_ptr + b * stride_dqb + h * stride_dqh + offs_m[:, None] * stride_dqs + offs_d[None, :],
         (dq_acc * sm_scale).to(dQ_ptr.dtype.element_ty),
         mask=m_mask[:, None],
     )
+
+
+@triton.jit
+def _rel_fa_bwd_replay_kernel(
+    Q, DO, P, DS, DK, DV, V, Delta,
+    stride_vb_in, stride_vs_in, stride_vh_in,
+    stride_qb, stride_qs, stride_qh,
+    stride_ob, stride_os, stride_oh,
+    stride_pb, stride_ph, stride_pm,
+    stride_kb, stride_ks, stride_kh,
+    stride_vb, stride_vs, stride_vh,
+    seq_len, sm_scale,
+    GQA_GROUP: tl.constexpr, HEAD_DIM: tl.constexpr, WINDOW: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, KV_GROUP: tl.constexpr,
+):
+    """Replay both bands, or only P when dQ already contracted dS against the frozen projection."""
+    hk, b, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    n0 = tile * BLOCK_N
+    n = n0 + tl.arange(0, BLOCK_N)
+    d = tl.arange(0, HEAD_DIM)
+    dk = tl.zeros((BLOCK_N, HEAD_DIM), tl.float32)
+    dv = tl.zeros((BLOCK_N, HEAD_DIM), tl.float32)
+    end = tl.minimum(seq_len, n0 + WINDOW + BLOCK_N - 1)
+    if DS is None:
+        kv = hk * GQA_GROUP // KV_GROUP
+        v = tl.load(V + b * stride_vb_in + kv * stride_vh_in + n[:, None] * stride_vs_in + d[None, :])
+    for g in range(GQA_GROUP):
+        h = hk * GQA_GROUP + g
+        base = b * stride_pb + h * stride_ph
+        for m0 in range(n0, end, BLOCK_M):
+            m = m0 + tl.arange(0, BLOCK_M)
+            delta = m[:, None] - n[None, :]
+            valid = (delta >= 0) & (delta < WINDOW)
+            addr = base + m[:, None] * stride_pm + (WINDOW - 1 - delta)
+            p = tl.load(P + addr, mask=valid, other=0.0)
+            q = tl.load(Q + b * stride_qb + h * stride_qh + m[:, None] * stride_qs + d[None, :])
+            do = tl.load(DO + b * stride_ob + h * stride_oh + m[:, None] * stride_os + d[None, :])
+            if DS is None:
+                # P-only replay reconstructs dS with rounded probabilities; keep this lower-memory mode opt-in.
+                row_delta = tl.load(Delta + (b * tl.num_programs(0) * GQA_GROUP + h) * seq_len + m)
+                dp = tl.dot(do, tl.trans(v))
+                ds = (p.to(tl.float32) * (dp - row_delta[:, None])).to(q.dtype)
+            else:
+                ds = tl.load(DS + addr, mask=valid, other=0.0)
+            dk = tl.dot(tl.trans(ds), q, dk)
+            dv = tl.dot(tl.trans(p), do, dv)
+    tl.store(DK + b * stride_kb + hk * stride_kh + n[:, None] * stride_ks + d[None, :], dk * sm_scale)
+    tl.store(DV + b * stride_vb + hk * stride_vh + n[:, None] * stride_vs + d[None, :], dv)
 
 
 def _triton_rel_fa_bwd_impl(
@@ -1233,6 +1360,8 @@ def _triton_rel_fa_bwd_impl(
     window_left: int | None,
     *,
     allow_split_gqa: bool = True,
+    private_bias: bool = False,
+    rel_grad: tuple[torch.Tensor, torch.Tensor] | None = None,
     need_dpb: bool = True,
     dpb_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
@@ -1250,7 +1379,7 @@ def _triton_rel_fa_bwd_impl(
         return dq, dk, dv, dpb_zero, delta_zero
 
     dpb_rev: torch.Tensor | None = None
-    if need_dpb:
+    if need_dpb and rel_grad is None:
         if window_left is None or window_left >= extent - 1:
             dpb_rev = torch.empty(pb_rev.shape, dtype=out_dpb_dtype, device=pb_rev.device)
             dpb_rev[:, :, : min(seq_len, extent), :].zero_()
@@ -1262,7 +1391,7 @@ def _triton_rel_fa_bwd_impl(
     dlse_c = dlse.contiguous() if has_dlse and dlse is not None else lse
 
     bm_pre = 64
-    major, _ = torch.cuda.get_device_capability(q_bshd.device)
+    major, _ = get_device_capability(q_bshd.device)
     window = 0 if window_left is None else int(window_left) + 1
     if major == 9:
         # Hopper uses narrower tiles for sliding dK/dV and for all dQ.
@@ -1277,40 +1406,129 @@ def _triton_rel_fa_bwd_impl(
         ns_dkdv, ns_dq = 2, 2
     gqa_group = num_heads // num_kv_heads
 
-    _rel_fa_bwd_preprocess_kernel[(triton.cdiv(seq_len, bm_pre), num_heads, batch)](
-        out_bshd,
-        dout_bshd,
-        dlse_c,
-        delta,
-        out_bshd.stride(0),
-        out_bshd.stride(1),
-        out_bshd.stride(2),
-        dout_bshd.stride(0),
-        dout_bshd.stride(1),
-        dout_bshd.stride(2),
-        dlse_c.stride(0),
-        dlse_c.stride(1),
-        delta.stride(0),
-        delta.stride(1),
-        seq_len,
-        HAS_DLSE=has_dlse,
-        HEAD_DIM=head_dim,
-        BLOCK_M=bm_pre,
-        num_warps=4,
-    )
-
     tile = max(bm_dkdv, bn_dkdv, bm_dq, bn_dq)
     aligned_band = major == 9 and window == extent and window > 0 and seq_len % tile == 0
     num_n_tiles = triton.cdiv(seq_len, bn_dkdv)
-    if (
+    split_gqa = (
         major == 9
         and allow_split_gqa
         and gqa_group > 1
         and batch * num_n_tiles * num_kv_heads <= 160
         and env_flag("HALO_SM90_SPLIT_GQA_DKDV", True)
-    ):
+    )
+    wrap_band = aligned_band and (extent & (extent - 1)) == 0
+    if rel_grad is not None:
+        if not wrap_band or not need_dpb or out_dpb_dtype != torch.bfloat16:
+            raise ValueError("Fused dRel needs a complete BF16 relative band")
+        bm_dq = bn_dq = 32
+    replay = (
+        private_bias
+        and wrap_band
+        and need_dpb
+        and pb_rev.is_contiguous()
+        and pb_rev.dtype == out_dpb_dtype == q_bshd.dtype == dout_bshd.dtype == torch.bfloat16
+        and env_flag("HALO_SM90_REL_FA_REPLAY", True)
+    )
+    fuse_delta = replay and not has_dlse and out_bshd.is_contiguous()
+    if not fuse_delta:
+        _rel_fa_bwd_preprocess_kernel[(triton.cdiv(seq_len, bm_pre), num_heads, batch)](
+            out_bshd,
+            dout_bshd,
+            dlse_c,
+            delta,
+            out_bshd.stride(0),
+            out_bshd.stride(1),
+            out_bshd.stride(2),
+            dout_bshd.stride(0),
+            dout_bshd.stride(1),
+            dout_bshd.stride(2),
+            dlse_c.stride(0),
+            dlse_c.stride(1),
+            delta.stride(0),
+            delta.stride(1),
+            seq_len,
+            HAS_DLSE=has_dlse,
+            HEAD_DIM=head_dim,
+            BLOCK_M=bm_pre,
+            num_warps=4,
+        )
+
+    dpb_arg = dpb_rev if dpb_rev is not None else pb_rev
+    proj_arg = None
+    if rel_grad is not None:
+        proj_arg, dpb_arg = rel_grad
+    tiles = triton.cdiv(seq_len, bm_dq)
+    query_grid = (num_heads, tiles, batch) if aligned_band else (tiles, num_heads, batch)
+    _rel_fa_bwd_dq_dpb_kernel[query_grid](
+        q_bshd,
+        k_bshd,
+        v_bshd,
+        pb_rev,
+        dout_bshd,
+        lse,
+        delta,
+        dq,
+        dpb_arg,
+        q_bshd.stride(0),
+        q_bshd.stride(1),
+        q_bshd.stride(2),
+        k_bshd.stride(0),
+        k_bshd.stride(1),
+        k_bshd.stride(2),
+        v_bshd.stride(0),
+        v_bshd.stride(1),
+        v_bshd.stride(2),
+        pb_rev.stride(0),
+        pb_rev.stride(1),
+        pb_rev.stride(2),
+        dout_bshd.stride(0),
+        dout_bshd.stride(1),
+        dout_bshd.stride(2),
+        lse.stride(0),
+        lse.stride(1),
+        delta.stride(0),
+        delta.stride(1),
+        dq.stride(0),
+        dq.stride(1),
+        dq.stride(2),
+        dpb_arg.stride(0),
+        dpb_arg.stride(1),
+        dpb_arg.stride(2),
+        seq_len,
+        scaling,
+        GQA_GROUP=gqa_group,
+        WINDOW=window,
+        EXTENT=extent,
+        NEED_DPB=need_dpb,
+        HEAD_DIM=head_dim,
+        BLOCK_M=bm_dq,
+        BLOCK_N=bn_dq,
+        ALIGNED_BAND=aligned_band,
+        SAVE_P=replay,
+        Out_ptr=out_bshd if fuse_delta else None,
+        Proj_ptr=proj_arg,
+        num_warps=nw_bwd,
+        num_stages=ns_dq,
+    )
+
+    if split_gqa:
         dk_part = torch.empty((batch, seq_len, num_heads, head_dim), device=k_bshd.device, dtype=k_bshd.dtype)
         dv_part = torch.empty((batch, seq_len, num_heads, head_dim), device=v_bshd.device, dtype=v_bshd.dtype)
+    else:
+        dk_part, dv_part = dk, dv
+
+    if replay:
+        # Preserve the small-grid reduction order as well as the long-first scheduling of complete bands.
+        heads = num_heads if split_gqa else num_kv_heads
+        _rel_fa_bwd_replay_kernel[(heads, batch, num_n_tiles)](
+            q_bshd, dout_bshd, pb_rev, dpb_rev, dk_part, dv_part, v_bshd, delta,
+            *v_bshd.stride()[:3],
+            *q_bshd.stride()[:3], *dout_bshd.stride()[:3], *pb_rev.stride()[:3],
+            *dk_part.stride()[:3], *dv_part.stride()[:3], seq_len, scaling,
+            GQA_GROUP=1 if split_gqa else gqa_group, KV_GROUP=gqa_group, HEAD_DIM=head_dim, WINDOW=window,
+            BLOCK_M=bm_dkdv, BLOCK_N=bn_dkdv, num_warps=nw_bwd, num_stages=3,
+        )
+    elif split_gqa:
         _rel_fa_bwd_dkdv_per_qhead_kernel[(num_n_tiles, num_heads, batch)](
             q_bshd,
             k_bshd,
@@ -1357,13 +1575,9 @@ def _triton_rel_fa_bwd_impl(
             num_warps=nw_bwd,
             num_stages=ns_dkdv,
         )
-        dk.copy_(dk_part.view(batch, seq_len, num_kv_heads, gqa_group, head_dim).sum(dim=3, dtype=torch.float32))
-        dv.copy_(dv_part.view(batch, seq_len, num_kv_heads, gqa_group, head_dim).sum(dim=3, dtype=torch.float32))
-        del dk_part, dv_part
     else:
         # Later key tiles see fewer queries. Dispatch all heads of a tile together so long CTAs
         # start first, and pipeline the unmasked Q/dO loads one stage further on complete bands.
-        wrap_band = aligned_band and (extent & (extent - 1)) == 0
         grid = (num_kv_heads, batch, num_n_tiles) if wrap_band else (num_n_tiles, num_kv_heads, batch)
         _rel_fa_bwd_dkdv_kernel[grid](
             q_bshd,
@@ -1413,57 +1627,10 @@ def _triton_rel_fa_bwd_impl(
             num_stages=3 if wrap_band else ns_dkdv,
         )
 
-    dpb_arg = dpb_rev if need_dpb and dpb_rev is not None else pb_rev
-    tiles = triton.cdiv(seq_len, bm_dq)
-    query_grid = (num_heads, tiles, batch) if aligned_band else (tiles, num_heads, batch)
-    _rel_fa_bwd_dq_dpb_kernel[query_grid](
-        q_bshd,
-        k_bshd,
-        v_bshd,
-        pb_rev,
-        dout_bshd,
-        lse,
-        delta,
-        dq,
-        dpb_arg,
-        q_bshd.stride(0),
-        q_bshd.stride(1),
-        q_bshd.stride(2),
-        k_bshd.stride(0),
-        k_bshd.stride(1),
-        k_bshd.stride(2),
-        v_bshd.stride(0),
-        v_bshd.stride(1),
-        v_bshd.stride(2),
-        pb_rev.stride(0),
-        pb_rev.stride(1),
-        pb_rev.stride(2),
-        dout_bshd.stride(0),
-        dout_bshd.stride(1),
-        dout_bshd.stride(2),
-        lse.stride(0),
-        lse.stride(1),
-        delta.stride(0),
-        delta.stride(1),
-        dq.stride(0),
-        dq.stride(1),
-        dq.stride(2),
-        dpb_arg.stride(0),
-        dpb_arg.stride(1),
-        dpb_arg.stride(2),
-        seq_len,
-        scaling,
-        GQA_GROUP=gqa_group,
-        WINDOW=window,
-        EXTENT=extent,
-        NEED_DPB=need_dpb,
-        HEAD_DIM=head_dim,
-        BLOCK_M=bm_dq,
-        BLOCK_N=bn_dq,
-        ALIGNED_BAND=aligned_band,
-        num_warps=nw_bwd,
-        num_stages=ns_dq,
-    )
+    if split_gqa:
+        dk.copy_(dk_part.view(batch, seq_len, num_kv_heads, gqa_group, head_dim).sum(dim=3, dtype=torch.float32))
+        dv.copy_(dv_part.view(batch, seq_len, num_kv_heads, gqa_group, head_dim).sum(dim=3, dtype=torch.float32))
+        del dk_part, dv_part
     return dq, dk, dv, dpb_rev, delta
 
 
@@ -1510,6 +1677,8 @@ def _fa3_disjoint_rel_fa_bwd(
     lse: torch.Tensor,
     scaling: float,
     *,
+    private_bias: bool = False,
+    rel_grad: tuple[torch.Tensor, torch.Tensor] | None = None,
     need_dpb: bool = True,
     dpb_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
@@ -1526,6 +1695,8 @@ def _fa3_disjoint_rel_fa_bwd(
         None,
         scaling,
         extent - 1,
+        private_bias=private_bias,
+        rel_grad=rel_grad,
         need_dpb=need_dpb,
         dpb_dtype=dpb_dtype,
     )
@@ -1674,7 +1845,7 @@ def _cute_bwd_supported(device: torch.device, num_heads: int, num_kv_heads: int)
     """Verify once per ``(device, num_heads, num_kv_heads)`` that CuTe ``_fa4_bwd`` has a valid SASS/PTX image on this
     GPU (e.g. ``halo:blackwell-1.3.0`` embeds ``sm_100a`` CuTe backward binaries that work on B200 SM100 but lack an
     image for 24/8 GQA on B300 SM103, where ``triton_rel_fa_bwd`` seamlessly takes over)."""
-    major, minor = torch.cuda.get_device_capability(device)
+    major, minor = get_device_capability(device)
     if major < 10 or not _load_fa4():
         return False
     dev_idx = 0 if device.index is None else int(device.index)
@@ -1725,7 +1896,7 @@ def warm_inkling2_fa4_kernels(device: torch.device, dtype: torch.dtype, num_head
         return
     if num_kv_heads <= 0 or num_heads % num_kv_heads != 0:
         return
-    major, _ = torch.cuda.get_device_capability(device)
+    major, _ = get_device_capability(device)
     if major < 9:
         return
     with torch.inference_mode(False), torch.no_grad():
@@ -1758,6 +1929,12 @@ def warm_inkling2_fa4_kernels(device: torch.device, dtype: torch.dtype, num_head
                     q_a, k_a, k_a, pb_a, out, out, lse, None, 128**-0.5, 1023,
                     allow_split_gqa=False, dpb_dtype=dpb_dt,
                 )
+            if dtype == torch.bfloat16 and env_flag("HALO_SM90_REL_FA_REPLAY", True):
+                for split in (False, True):
+                    _triton_rel_fa_bwd_impl(
+                        q_a, k_a, k_a, pb_a, out, out, lse, None, 128**-0.5, 1023,
+                        allow_split_gqa=split, private_bias=True,
+                    )
         # Warm the partial-tile TMA path and the FA3 disjoint-key merge.
         if major == 9 and env_flag("HALO_SM90_TRITON_TMA_FWD", True) and _ensure_triton_tma_allocator():
             q_t = torch.zeros((1, 144, num_heads, 128), device=device, dtype=dtype)
@@ -1796,7 +1973,7 @@ def supports_inkling2_fa4(
         return False
     if query.shape[-1] != 128 or key.shape[-1] != 128 or value.shape[-1] != 128:
         return False
-    major, _ = torch.cuda.get_device_capability(query.device)
+    major, _ = get_device_capability(query.device)
     gqa_ok = key.shape[1] > 0 and query.shape[1] % key.shape[1] == 0
     if major >= 10:
         if gqa_ok and triton_rel_fa_fwd_enabled():
@@ -1880,7 +2057,7 @@ class _Inkling2FA4Function(Function):
     @staticmethod
     def backward(ctx, dout_bshd: torch.Tensor, dlse: torch.Tensor | None):
         q_bshd, k_bshd, v_bshd, pos_bias_c, out_bshd, lse = ctx.saved_tensors
-        dout_c = dout_bshd.contiguous()
+        dout_c = dout_bshd if dout_bshd.stride(-1) == 1 else dout_bshd.contiguous()
         if _cute_bwd_supported(q_bshd.device, q_bshd.shape[2], k_bshd.shape[2]):
             bwd_mod, grad_dtype = _select_bwd_mod(ctx.bias_dtype)
             d_pos_bias = _alloc_d_pos_bias(pos_bias_c.shape, grad_dtype, pos_bias_c.device, ctx.window_left)
@@ -1889,7 +2066,7 @@ class _Inkling2FA4Function(Function):
                 k_bshd,
                 v_bshd,
                 out_bshd,
-                dout_c,
+                dout_c.contiguous(),
                 lse,
                 softmax_scale=ctx.scaling,
                 causal=True,
@@ -1970,7 +2147,7 @@ class _Inkling2FA4FactorizedFunction(Function):
     @staticmethod
     def backward(ctx, dout_bshd: torch.Tensor, dlse: torch.Tensor | None):
         q_bshd, k_bshd, v_bshd, rel_c, proj, out_bshd, lse = ctx.saved_tensors
-        dout_c = dout_bshd.contiguous()
+        dout_c = dout_bshd if dout_bshd.stride(-1) == 1 else dout_bshd.contiguous()
         need_rel_or_proj = ctx.needs_input_grad[3] or ctx.needs_input_grad[4]
         fp32_short_seq = q_bshd.shape[0] * q_bshd.shape[1] <= 2048
         if _cute_bwd_supported(q_bshd.device, q_bshd.shape[2], k_bshd.shape[2]):
@@ -1984,7 +2161,7 @@ class _Inkling2FA4FactorizedFunction(Function):
                 k_bshd,
                 v_bshd,
                 out_bshd,
-                dout_c,
+                dout_c.contiguous(),
                 lse,
                 softmax_scale=ctx.scaling,
                 causal=True,
@@ -2023,7 +2200,7 @@ class _Inkling2FA4FactorizedFunction(Function):
 
         proj_rev = _get_proj_rev(proj)
         pb_rev = (rel_c @ proj_rev).contiguous()
-        dq, dk, dv, dpb_rev = triton_rel_fa_bwd(
+        dq, dk, dv, dpb_rev, _ = _triton_rel_fa_bwd_impl(
             q_bshd,
             k_bshd,
             v_bshd,
@@ -2034,6 +2211,7 @@ class _Inkling2FA4FactorizedFunction(Function):
             dlse,
             ctx.scaling,
             ctx.window_left,
+            private_bias=True,
             need_dpb=need_rel_or_proj,
             dpb_dtype=torch.float32 if fp32_short_seq else rel_c.dtype,
         )
@@ -2110,7 +2288,7 @@ class _Inkling2FA4SinkFunction(Function):
     @staticmethod
     def backward(ctx, dout_bshd: torch.Tensor):
         q_bshd, k_bshd, v_bshd, pos_bias_c, sinks_view, out_bshd, lse = ctx.saved_tensors
-        dout_c = dout_bshd.contiguous()
+        dout_c = dout_bshd if dout_bshd.stride(-1) == 1 else dout_bshd.contiguous()
         need_dsink = bool(ctx.needs_input_grad[4])
         if _cute_bwd_supported(q_bshd.device, q_bshd.shape[2], k_bshd.shape[2]):
             bwd_mod, grad_dtype = _select_bwd_mod(ctx.bias_dtype)
@@ -2120,7 +2298,7 @@ class _Inkling2FA4SinkFunction(Function):
                 k_bshd,
                 v_bshd,
                 out_bshd,
-                dout_c,
+                dout_c.contiguous(),
                 lse,
                 softmax_scale=ctx.scaling,
                 causal=True,
@@ -2191,17 +2369,23 @@ class _Inkling2FA4FactorizedSinkFunction(Function):
         sink_info = _normalize_sink_for_fusion(sinks, batch, num_heads, seq_len, q_bshd.device)
         assert sink_info is not None
         sinks_view, shared, sink_strides = sink_info
-        rel_c = rel_bhsd.contiguous()
-        pb_rev = (rel_c @ _get_proj_rev(proj)).contiguous()
-        cute_ok = _cute_bwd_supported(q_bshd.device, num_heads, k_bshd.shape[2])
-        use_fa3 = (not cute_ok) and _can_use_fa3_hybrid(q_bshd, k_bshd, v_bshd, pb_rev.shape[-1], window_left)
+        proj_rev = _get_proj_rev(proj)
+        use_fa3 = _can_use_fa3_hybrid(q_bshd, k_bshd, v_bshd, proj_rev.shape[-1], window_left)
+        fuse_bias = env_flag("HALO_SM90_REL_FA_FUSED_BIAS") and _supports_relative_tiles(
+            q_bshd, rel_bhsd, proj_rev, window_left, use_fa3
+        )
+        rel_c = rel_bhsd if fuse_bias else rel_bhsd.contiguous()
+        pb_rev = rel_c if fuse_bias else (rel_c @ proj_rev).contiguous()
+        factor_proj = proj_rev if fuse_bias else None
         if use_fa3:
             out_bshd, lse = _fa3_disjoint_rel_fa_fwd(
-                q_bshd, k_bshd, v_bshd, pb_rev, scaling, sinks=sinks_view, sink_strides=sink_strides
+                q_bshd, k_bshd, v_bshd, pb_rev, scaling, sinks=sinks_view, sink_strides=sink_strides,
+                factor_proj=factor_proj,
             )
         else:
             out_bshd, lse = triton_rel_fa_fwd(
-                q_bshd, k_bshd, v_bshd, pb_rev, scaling, window_left, sinks=sinks_view, sink_strides=sink_strides
+                q_bshd, k_bshd, v_bshd, pb_rev, scaling, window_left, sinks=sinks_view, sink_strides=sink_strides,
+                factor_proj=factor_proj,
             )
         del pb_rev
         ctx.scaling = scaling
@@ -2215,10 +2399,10 @@ class _Inkling2FA4FactorizedSinkFunction(Function):
     @staticmethod
     def backward(ctx, dout_bshd: torch.Tensor):
         q_bshd, k_bshd, v_bshd, rel_c, proj, sinks_view, out_bshd, lse = ctx.saved_tensors
-        dout_c = dout_bshd.contiguous()
+        dout_c = dout_bshd if dout_bshd.stride(-1) == 1 else dout_bshd.contiguous()
         need_rel_or_proj = ctx.needs_input_grad[3] or ctx.needs_input_grad[4]
         need_dsink = bool(ctx.needs_input_grad[5])
-        major_d, _ = torch.cuda.get_device_capability(q_bshd.device)
+        major_d, _ = get_device_capability(q_bshd.device)
         fp32_short_seq = (
             q_bshd.shape[0] * q_bshd.shape[1] <= 2048
             and env_flag("HALO_SHORT_SEQ_FP32_DPB", major_d != 9)
@@ -2234,7 +2418,7 @@ class _Inkling2FA4FactorizedSinkFunction(Function):
                 k_bshd,
                 v_bshd,
                 out_bshd,
-                dout_c,
+                dout_c.contiguous(),
                 lse,
                 softmax_scale=ctx.scaling,
                 causal=True,
@@ -2276,7 +2460,16 @@ class _Inkling2FA4FactorizedSinkFunction(Function):
             return dq, dk, dv, d_rel, d_proj, d_sinks, None, None
 
         proj_rev = _get_proj_rev(proj)
-        pb_rev = (rel_c @ proj_rev).contiguous()
+        pb_rev = (rel_c.contiguous() @ proj_rev).contiguous()
+        d_rel = None
+        rel_grad = None
+        if (
+            ctx.needs_input_grad[3] and not ctx.needs_input_grad[4]
+            and not fp32_short_seq and env_flag("HALO_SM90_REL_FA_FUSED_DREL")
+            and _supports_relative_tiles(q_bshd, rel_c, proj_rev, ctx.window_left, ctx.use_fa3)
+        ):
+            d_rel = torch.empty_like(rel_c, memory_format=torch.contiguous_format)
+            rel_grad = (proj_rev, d_rel)
         dpb_dt = torch.float32 if fp32_short_seq else rel_c.dtype
         if ctx.use_fa3:
             dq, dk, dv, dpb_rev, delta = _fa3_disjoint_rel_fa_bwd(
@@ -2288,6 +2481,8 @@ class _Inkling2FA4FactorizedSinkFunction(Function):
                 dout_c,
                 lse,
                 ctx.scaling,
+                private_bias=True,
+                rel_grad=rel_grad,
                 need_dpb=need_rel_or_proj,
                 dpb_dtype=dpb_dt,
             )
@@ -2302,12 +2497,13 @@ class _Inkling2FA4FactorizedSinkFunction(Function):
                 lse,
                 None,
                 ctx.scaling,
-                ctx.window_left,
+                proj_rev.shape[-1] - 1 if rel_grad is not None else ctx.window_left,
+                private_bias=True,
+                rel_grad=rel_grad,
                 need_dpb=need_rel_or_proj,
                 dpb_dtype=dpb_dt,
             )
         del pb_rev
-        d_rel = None
         d_proj = None
         if need_rel_or_proj and dpb_rev is not None:
             if fp32_short_seq:
@@ -2372,13 +2568,13 @@ def inkling2_fa4_attention(
         and num_heads % k_bshd.shape[2] == 0
     )
     if can_fuse_sink:
+        if is_factorized:
+            return _Inkling2FA4FactorizedSinkFunction.apply(
+                q_bshd, k_bshd, v_bshd, position_bias.rel_bhsd, position_bias.proj, sinks, scaling, window_left
+            )
         if not torch.is_grad_enabled():
             sinks_view, _, sink_strides = sink_info
-            pb_rev = (
-                (position_bias.rel_bhsd.contiguous() @ _get_proj_rev(position_bias.proj)).contiguous()
-                if is_factorized
-                else position_bias.flip(-1).contiguous()
-            )
+            pb_rev = position_bias.flip(-1).contiguous()
             if _can_use_fa3_hybrid(q_bshd, k_bshd, v_bshd, pb_rev.shape[-1], window_left):
                 out_bshd, _ = _fa3_disjoint_rel_fa_fwd(
                     q_bshd, k_bshd, v_bshd, pb_rev, scaling, sinks=sinks_view, sink_strides=sink_strides
@@ -2389,10 +2585,6 @@ def inkling2_fa4_attention(
                 )
             del pb_rev
             return out_bshd
-        if is_factorized:
-            return _Inkling2FA4FactorizedSinkFunction.apply(
-                q_bshd, k_bshd, v_bshd, position_bias.rel_bhsd, position_bias.proj, sinks, scaling, window_left
-            )
         return _Inkling2FA4SinkFunction.apply(q_bshd, k_bshd, v_bshd, position_bias, sinks, scaling, window_left)
 
     if not torch.is_grad_enabled():

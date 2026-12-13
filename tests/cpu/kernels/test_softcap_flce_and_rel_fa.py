@@ -19,7 +19,12 @@ from halo.kernels.softcap_flce import (
     supports_align64_softcap_flce,
 )
 from halo.model_loading.liger.cross_entropy import fused_head_ce_sum
-from halo.models.attention.inkling2_fa4_sm100 import _inkling2_rel_fa_fwd_kernel, triton_rel_fa_fwd
+from halo.models.attention.inkling2_fa4_sm100 import (
+    _inkling2_rel_fa_fwd_kernel,
+    _rel_fa_bwd_dq_dpb_kernel,
+    _rel_fa_bwd_replay_kernel,
+    triton_rel_fa_fwd,
+)
 from halo.models.head_transform import HeadTransform
 
 
@@ -163,6 +168,7 @@ def test_pillar1_and_pillar3_triton_kernels_compile_for_sm100():
         "K_ptr": "*bf16",
         "V_ptr": "*bf16",
         "PB_rev_ptr": "*bf16",
+        "Sinks_ptr": "*bf16",
         "Out_ptr": "*bf16",
         "Lse_ptr": "*fp32",
         "stride_qb": "i32",
@@ -177,6 +183,9 @@ def test_pillar1_and_pillar3_triton_kernels_compile_for_sm100():
         "stride_pbb": "i32",
         "stride_pbh": "i32",
         "stride_pbq": "i32",
+        "stride_sb": "i32",
+        "stride_sh": "i32",
+        "stride_sl": "i32",
         "stride_ob": "i32",
         "stride_os": "i32",
         "stride_oh": "i32",
@@ -196,11 +205,49 @@ def test_pillar1_and_pillar3_triton_kernels_compile_for_sm100():
                 "HEAD_DIM": 128,
                 "BLOCK_M": 128,
                 "BLOCK_N": 128,
+                "ALIGNED_BAND": False,
+                "HAS_SINK": False,
+                "Proj_ptr": None,
             },
         )
         compiled = triton_compile(src, target=target, options={"num_warps": 8, "num_stages": 2})
         assert compiled.asm.get("cubin")
         assert compiled.metadata.shared <= 232448
+
+
+def test_relative_band_specializations_compile_for_hopper():
+    """Compile actual SM90 tiles even when pytest runs on a machine without Hopper."""
+    def build(kernel, stages, warps=4, **constants):
+        constants.update(HEAD_DIM=128, WINDOW=1024)
+        signature = {}
+        for name in kernel.arg_names:
+            if name in constants:
+                continue
+            if name.startswith("stride_") or name == "seq_len":
+                signature[name] = "i32"
+            elif name == "sm_scale":
+                signature[name] = "fp32"
+            elif name in ("Lse_ptr", "Delta_ptr", "Delta"):
+                signature[name] = "*fp32"
+            else:
+                signature[name] = "*bf16"
+        attrs = {(kernel.arg_names.index(k),): [["tt.divisibility", 16]] for k in signature if k != "sm_scale"}
+        src = ASTSource(fn=kernel, signature=signature, constexprs=constants, attrs=attrs)
+        compiled = triton_compile(src, target=GPUTarget("cuda", 90, 32), options={"num_warps": warps, "num_stages": stages})
+        assert compiled.asm["cubin"]
+        assert compiled.metadata.shared <= 232448
+        print(kernel.__name__,constants,compiled.metadata.shared,compiled.asm['ptx'].count('wgmma.mma_async'))
+
+    for size,warps in [(64,4),(64,8),(32,4)]:
+        build(_inkling2_rel_fa_fwd_kernel, 2, warps=warps, GQA_GROUP=3, EXTENT=1024, ALIGNED_BAND=True,
+              BLOCK_M=size, BLOCK_N=size, HAS_SINK=True)
+    for compact in (False, True):
+        build(_rel_fa_bwd_dq_dpb_kernel, 3, GQA_GROUP=3, EXTENT=1024, ALIGNED_BAND=True,
+              BLOCK_M=32 if compact else 64, BLOCK_N=32, NEED_DPB=True, SAVE_P=True,
+              **({} if compact else {"Proj_ptr": None}))
+        for wm,wn,warps,stages in [(32,64,4,3),(64,64,4,3),(64,64,8,3)]:
+            build(_rel_fa_bwd_replay_kernel, stages, warps=warps,GQA_GROUP=3, KV_GROUP=3,
+                  BLOCK_M=wm, BLOCK_N=wn, **({"DS": None} if compact else {}))
 
 
 if __name__ == "__main__":
