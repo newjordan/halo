@@ -219,6 +219,7 @@ def test_sliding_attention_matches_separate_conv_and_norm(projection):
     grad = torch.randn_like(ref)
     expected = torch.autograd.grad(ref, params, grad)
     with (
+        patch.object(inkling2, "_FUSED_SCONV_NORM_MIN_TOKENS", 0),
         patch.object(
             inkling2, "fused_static_short_conv_k4_head_norm", wraps=static_conv.fused_static_short_conv_k4_head_norm
         ) as fuse,

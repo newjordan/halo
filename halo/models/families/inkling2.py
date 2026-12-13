@@ -160,6 +160,7 @@ _SELECTIVE_GC_FP8_MAX_MIN_RESERVE_BYTES = 14 * 1024**3
 _SELECTIVE_GC_FP8_RESERVE_FRACTION = 0.055
 _SELECTIVE_GC_SM90_COMPACT_MIN_RESERVE_BYTES = 4096 * 1024**2  # 4.0 GiB
 _SELECTIVE_GC_SM90_COMPACT_MID_MIN_RESERVE_BYTES = 1536 * 1024**2  # 1.5 GiB (<= 20k tokens)
+_FUSED_SCONV_NORM_MIN_TOKENS = 16384  # Below 16k tokens, separate k4 shift + norm beats per-head sync & copy overhead.
 _SELECTIVE_GC_FP8_MOE_SAFETY_FACTOR = 1.04
 
 
@@ -1763,6 +1764,7 @@ def _loop_key_or_value(proj, states, inputs, cache, conv_mask, cache_offset, **k
         and not _has_hooks(norm)
         and env_flag("HALO_FUSED_STATIC_CONV", True)
         and env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
+        and states.shape[0] * states.shape[1] >= _FUSED_SCONV_NORM_MIN_TOKENS
         and supports_fused_static_short_conv_k4_head_norm(
             states, conv.conv1d.weight, conv.conv1d.bias, proj.head_dim, conv_mask
         )
