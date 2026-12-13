@@ -159,17 +159,19 @@ class _RelativeFusions(NamedTuple):
 
 
 def _sm90_rel_fa_fusions(batch: int, seq_len: int, window_left: int | None, use_fa3: bool) -> _RelativeFusions:
-    # The FA3 near band runs as windowed attention, not as a short full layer.
-    default = batch * seq_len <= 1024 or (window_left is None and not use_fa3)
+    # Measured H200 SM90 sweet spots: fused d_rel wins for small B*S<=1024 and all unsplit full layers;
+    # fused forward bias wins through S<=2048; fused backward bias wins at S<=1024 (at S>=2048 it slows dK/dV).
+    small = batch * seq_len <= 1024
+    full_local = window_left is None and not use_fa3
     return _RelativeFusions(
-        env_flag("HALO_SM90_REL_FA_FUSED_BIAS", default),
-        env_flag("HALO_SM90_REL_FA_FUSED_DREL", default),
-        env_flag("HALO_SM90_REL_FA_FUSED_BWD_BIAS", default),
+        env_flag("HALO_SM90_REL_FA_FUSED_BIAS", small or (full_local and seq_len <= 2048)),
+        env_flag("HALO_SM90_REL_FA_FUSED_DREL", small or full_local),
+        env_flag("HALO_SM90_REL_FA_FUSED_BWD_BIAS", seq_len <= 1024 and (small or full_local)),
     )
 
 
 def _sm90_rel_fa_replay(batch: int, seq_len: int) -> bool:
-    return env_flag("HALO_SM90_REL_FA_REPLAY", batch * seq_len <= 1024)
+    return env_flag("HALO_SM90_REL_FA_REPLAY", False)
 
 
 def _sm90_rel_fa_fused_tile() -> tuple[int, int, int, int]:

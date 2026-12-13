@@ -205,23 +205,23 @@ def test_rel_fa_private_bias_replay(monkeypatch, length, extent, window, wide_gr
 
 
 @pytest.mark.parametrize(
-    ("batch", "length", "window_left", "hybrid", "replay", "fuse"),
+    ("batch", "length", "window_left", "hybrid", "expected"),
     [
-        (1, 1024, 511, False, True, True),
-        (1, 1024, None, False, True, True),
-        (2, 512, 511, False, True, True),
-        (1, 1025, 511, False, False, False),
-        (16, 1024, 511, False, False, False),
-        (16, 1024, None, False, False, True),
-        (1, 2048, 511, False, False, False),
-        (8, 2048, None, False, False, True),
-        (5, 4096, None, False, False, True),
-        (5, 4096, 511, False, False, False),
-        (2, 8192, None, True, False, False),
-        (1, 16384, None, True, False, False),
+        (1, 1024, 511, False, (False, True, True, True)),
+        (1, 1024, None, False, (False, True, True, True)),
+        (2, 512, 511, False, (False, True, True, True)),
+        (1, 1025, 511, False, (False, False, False, False)),
+        (16, 1024, 511, False, (False, False, False, False)),
+        (16, 1024, None, False, (False, True, True, True)),
+        (1, 2048, 511, False, (False, False, False, False)),
+        (8, 2048, None, False, (False, True, True, False)),
+        (5, 4096, None, False, (False, False, True, False)),
+        (5, 4096, 511, False, (False, False, False, False)),
+        (2, 8192, None, True, (False, False, False, False)),
+        (1, 16384, None, True, (False, False, False, False)),
     ],
 )
-def test_sm90_relative_dispatch(monkeypatch, batch, length, window_left, hybrid, replay, fuse):
+def test_sm90_relative_dispatch(monkeypatch, batch, length, window_left, hybrid, expected):
     names = ("REPLAY", "FUSED_BIAS", "FUSED_DREL", "FUSED_BWD_BIAS")
 
     def flags():
@@ -229,12 +229,11 @@ def test_sm90_relative_dispatch(monkeypatch, batch, length, window_left, hybrid,
 
     for name in names:
         monkeypatch.delenv(f"HALO_SM90_REL_FA_{name}", raising=False)
-    defaults = (replay, fuse, fuse, fuse)
-    assert flags() == defaults
+    assert flags() == expected
     for i, name in enumerate(names):
         with monkeypatch.context() as mp:
-            mp.setenv(f"HALO_SM90_REL_FA_{name}", "0" if defaults[i] else "1")
-            assert flags() == (*defaults[:i], not defaults[i], *defaults[i + 1 :])
+            mp.setenv(f"HALO_SM90_REL_FA_{name}", "0" if expected[i] else "1")
+            assert flags() == (*expected[:i], not expected[i], *expected[i + 1 :])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
