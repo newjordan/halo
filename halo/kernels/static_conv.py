@@ -5,12 +5,14 @@ skips weight/bias gradient reductions when the convolution parameters are frozen
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.dynamic_conv import _normalize_restarts
 from halo.kernels.gradient_mode import run_kernel_function
+from halo.kernels.inkling2_elementwise import fused_scaled_l2_clip
 
 # Zero-spill SM90/SM100 tile for general fwd & bwd_dx (16x256 @ 8 warps = 0 stack spills).
 _BLOCK_S = 16
@@ -20,6 +22,8 @@ _NUM_WARPS = 8
 _K4_SHIFT_BLOCK_S = 32
 _K4_SHIFT_BLOCK_C = 256
 _K4_SHIFT_NUM_WARPS = 4
+_K4_HEAD_DIM = 128
+_L2_CLIP_EPS = tl.constexpr(1e-6)
 _DW_BLOCK_S = 32
 _DW_BLOCK_C = 128
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -191,7 +195,35 @@ def _static_conv_k4_shift_fwd_kernel(
     BLOCK_S: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """Bit-exact register shift-register K=4 causal short-conv forward (loads weights & 3 halo rows once per CTA)."""
+    _k4_shift_fwd(
+        x_ptr, weight_ptr, bias_ptr, restarts_ptr, mask_ptr, add_residual_ptr, out_ptr, None,
+        seq_len, hidden, restart_stride_b, output_scale, None, HAS_BIAS, HAS_RESTARTS, HAS_MASK,
+        HAS_ADD_RESIDUAL, None, BLOCK_S, BLOCK_C,
+    )
+
+
+@triton.jit(do_not_specialize=["seq_len", "hidden", "restart_stride_b"])
+def _k4_head_norm_fwd_kernel(
+    x_ptr, weight_ptr, bias_ptr, restarts_ptr, out_ptr, scale_ptr,
+    seq_len, hidden, restart_stride_b, output_scale, threshold_or_eps,
+    HAS_BIAS: tl.constexpr, HAS_RESTARTS: tl.constexpr, NORM_MODE: tl.constexpr,
+    BLOCK_S: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    _k4_shift_fwd(
+        x_ptr, weight_ptr, bias_ptr, restarts_ptr, None, None, out_ptr, scale_ptr,
+        seq_len, hidden, restart_stride_b, output_scale, threshold_or_eps, HAS_BIAS, HAS_RESTARTS,
+        False, False, NORM_MODE, BLOCK_S, BLOCK_C,
+    )
+
+
+@triton.jit
+def _k4_shift_fwd(
+    x_ptr, weight_ptr, bias_ptr, restarts_ptr, mask_ptr, add_residual_ptr, out_ptr, scale_ptr,
+    seq_len, hidden, restart_stride_b, output_scale, threshold_or_eps,
+    HAS_BIAS: tl.constexpr, HAS_RESTARTS: tl.constexpr, HAS_MASK: tl.constexpr,
+    HAS_ADD_RESIDUAL: tl.constexpr, NORM_MODE: tl.constexpr, BLOCK_S: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    """Load the four weights and three halo rows once per CTA; a normalized tile spans exactly one head."""
     b = tl.program_id(0).to(tl.int64)
     s0 = tl.program_id(1).to(tl.int64) * BLOCK_S
     c_idx = (tl.program_id(2) * BLOCK_C + tl.arange(0, BLOCK_C)).to(tl.int64)
@@ -262,7 +294,17 @@ def _static_conv_k4_shift_fwd_kernel(
             acc = acc + x_m2 * w2
             acc = acc + x_m3 * w3
 
-        if HAS_ADD_RESIDUAL:
+        if NORM_MODE is not None:
+            # Match the activation cast between short convolution and normalization.
+            y = (acc * output_scale).to(x_ptr.dtype.element_ty).to(tl.float32)
+            sq = tl.sum(y * y, axis=0)
+            if NORM_MODE == "l2_clip":
+                scale = tl.minimum(threshold_or_eps / (tl.sqrt(sq) + _L2_CLIP_EPS), 1.0)
+            else:
+                scale = tl.rsqrt(sq / BLOCK_C + threshold_or_eps)
+            tl.store(out_ptr + off, y * scale)
+            tl.store(scale_ptr + (b * seq_len + t) * tl.num_programs(2) + tl.program_id(2), scale)
+        elif HAS_ADD_RESIDUAL:
             conv_out = (acc * output_scale).to(x_ptr.dtype.element_ty).to(tl.float32)
             res_val = tl.load(add_residual_ptr + off, mask=in_c, other=0.0).to(tl.float32)
             tl.store(out_ptr + off, conv_out + res_val, mask=in_c)
@@ -272,6 +314,26 @@ def _static_conv_k4_shift_fwd_kernel(
         x_m3 = x_m2
         x_m2 = x_m1
         x_m1 = x_cur
+
+
+@triton.jit
+def _norm_bwd_step(
+    g_ptr, y_ptr, s_ptr, row_off, s_off, valid, NORM_MODE: tl.constexpr, threshold, HEAD_DIM: tl.constexpr,
+):
+    g = tl.load(g_ptr + row_off, mask=valid, other=0.0).to(tl.float32)
+    if NORM_MODE is not None:
+        y_hat = tl.load(y_ptr + row_off, mask=valid, other=0.0).to(tl.float32)
+        scale = tl.load(s_ptr + s_off, mask=valid, other=0.0)
+        dot = tl.sum(g * y_hat, axis=0)
+        if NORM_MODE == "l2_clip":
+            # Halo adds epsilon after sqrt: s = T / (r + eps), so s² r (r + eps) = T (T - eps s).
+            denom = threshold * (threshold - _L2_CLIP_EPS * scale)
+            proj = tl.where(denom > 0.0, dot / denom, 0.0)
+            dy = tl.where(scale < 1.0, scale * (g - proj * y_hat), g)
+        else:
+            dy = scale * (g - (dot / HEAD_DIM) * y_hat)
+        g = dy.to(g_ptr.dtype.element_ty).to(tl.float32)
+    return g
 
 
 @triton.jit(do_not_specialize=["batch_size", "seq_len", "hidden", "restart_stride_b"])
@@ -293,7 +355,34 @@ def _static_conv_k4_shift_bwd_dx_kernel(
     BLOCK_S: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """Bit-exact register shift-register K=4 causal short-conv input gradient (reads each grad_out token ~1.09x)."""
+    _k4_shift_bwd_dx(
+        grad_out_ptr, weight_ptr, restarts_ptr, mask_ptr, dx_ptr, d_add_residual_ptr, None, None,
+        seq_len, hidden, restart_stride_b, output_scale, None, HAS_RESTARTS, HAS_MASK,
+        WRITE_D_ADD_RESIDUAL, None, BLOCK_S, BLOCK_C,
+    )
+
+
+@triton.jit(do_not_specialize=["seq_len", "hidden", "restart_stride_b"])
+def _k4_head_norm_bwd_kernel(
+    grad_out_ptr, weight_ptr, restarts_ptr, dx_ptr, out_ptr, scale_ptr,
+    seq_len, hidden, restart_stride_b, output_scale, threshold_or_eps,
+    HAS_RESTARTS: tl.constexpr, NORM_MODE: tl.constexpr, BLOCK_S: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    _k4_shift_bwd_dx(
+        grad_out_ptr, weight_ptr, restarts_ptr, None, dx_ptr, None, out_ptr, scale_ptr,
+        seq_len, hidden, restart_stride_b, output_scale, threshold_or_eps, HAS_RESTARTS, False,
+        False, NORM_MODE, BLOCK_S, BLOCK_C,
+    )
+
+
+@triton.jit
+def _k4_shift_bwd_dx(
+    grad_out_ptr, weight_ptr, restarts_ptr, mask_ptr, dx_ptr, d_add_residual_ptr, out_ptr, scale_ptr,
+    seq_len, hidden, restart_stride_b, output_scale, threshold_or_eps,
+    HAS_RESTARTS: tl.constexpr, HAS_MASK: tl.constexpr, WRITE_D_ADD_RESIDUAL: tl.constexpr,
+    NORM_MODE: tl.constexpr, BLOCK_S: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    """Shift the normalized gradients, including the three initial rows, through the causal adjoint."""
     b = tl.program_id(0).to(tl.int64)
     s0 = tl.program_id(1).to(tl.int64) * BLOCK_S
     c_idx = (tl.program_id(2) * BLOCK_C + tl.arange(0, BLOCK_C)).to(tl.int64)
@@ -309,9 +398,21 @@ def _static_conv_k4_shift_bwd_dx_kernel(
     t0 = s0
     t1 = s0 + 1
     t2 = s0 + 2
-    g0 = tl.load(grad_out_ptr + row_base + t0 * h64, mask=(t0 < seq_len) & in_c, other=0.0).to(tl.float32)
-    g1 = tl.load(grad_out_ptr + row_base + t1 * h64, mask=(t1 < seq_len) & in_c, other=0.0).to(tl.float32)
-    g2 = tl.load(grad_out_ptr + row_base + t2 * h64, mask=(t2 < seq_len) & in_c, other=0.0).to(tl.float32)
+    heads = tl.num_programs(2)
+    scale_base = b * seq_len * heads + tl.program_id(2)
+    valid_c = in_c if NORM_MODE is None else True
+    g0 = _norm_bwd_step(
+        grad_out_ptr, out_ptr, scale_ptr, row_base + t0 * h64, scale_base + t0 * heads,
+        (t0 < seq_len) & valid_c, NORM_MODE, threshold_or_eps, BLOCK_C,
+    )
+    g1 = _norm_bwd_step(
+        grad_out_ptr, out_ptr, scale_ptr, row_base + t1 * h64, scale_base + t1 * heads,
+        (t1 < seq_len) & valid_c, NORM_MODE, threshold_or_eps, BLOCK_C,
+    )
+    g2 = _norm_bwd_step(
+        grad_out_ptr, out_ptr, scale_ptr, row_base + t2 * h64, scale_base + t2 * heads,
+        (t2 < seq_len) & valid_c, NORM_MODE, threshold_or_eps, BLOCK_C,
+    )
 
     r1 = tl.full((), 0, dtype=tl.int32)
     r2 = tl.full((), 0, dtype=tl.int32)
@@ -325,7 +426,10 @@ def _static_conv_k4_shift_bwd_dx_kernel(
         t = s0 + i
         t3 = t + 3
         v3 = t3 < seq_len
-        g3 = tl.load(grad_out_ptr + row_base + t3 * h64, mask=v3 & in_c, other=0.0).to(tl.float32)
+        g3 = _norm_bwd_step(
+            grad_out_ptr, out_ptr, scale_ptr, row_base + t3 * h64, scale_base + t3 * heads,
+            v3 & valid_c, NORM_MODE, threshold_or_eps, BLOCK_C,
+        )
         off = row_base + t * h64
         if WRITE_D_ADD_RESIDUAL:
             tl.store(d_add_residual_ptr + off, g0, mask=in_c)
@@ -770,6 +874,139 @@ def fused_static_short_conv(
     )
 
 
+class _FusedStaticShortConvK4HeadNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, bias, restarts, restart_stride_b, output_scale, norm_mode, threshold_or_eps):
+        batch, seq_len, hidden = x.shape
+        heads = hidden // _K4_HEAD_DIM
+        out = x.new_empty((batch, seq_len, heads, _K4_HEAD_DIM))
+        scale = x.new_empty((batch, seq_len, heads), dtype=torch.float32)
+        weight = weight.contiguous()
+        if x.numel():
+            grid = (batch, triton.cdiv(seq_len, _K4_SHIFT_BLOCK_S), heads)
+            _k4_head_norm_fwd_kernel[grid](
+                x.contiguous(),
+                weight,
+                bias.contiguous() if bias is not None else None,
+                restarts,
+                out,
+                scale,
+                seq_len,
+                hidden,
+                restart_stride_b,
+                output_scale,
+                threshold_or_eps,
+                HAS_BIAS=bias is not None,
+                HAS_RESTARTS=restarts is not None,
+                NORM_MODE=norm_mode,
+                BLOCK_S=_K4_SHIFT_BLOCK_S,
+                BLOCK_C=_K4_HEAD_DIM,
+                num_warps=_K4_SHIFT_NUM_WARPS,
+            )
+        if ctx is not None:
+            # Reuse attention's rounded BSHD output; neither the convolution input nor its output is retained.
+            ctx.save_for_backward(out, scale, weight, restarts)
+            ctx.restart_stride_b = restart_stride_b
+            ctx.output_scale = output_scale
+            ctx.norm_mode = norm_mode
+            ctx.threshold_or_eps = threshold_or_eps
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        out, scale, weight, restarts = ctx.saved_tensors
+        batch, seq_len, heads, head_dim = out.shape
+        hidden = heads * head_dim
+        dx = out.new_empty((batch, seq_len, hidden))
+        if dx.numel():
+            grid = (batch, triton.cdiv(seq_len, _K4_SHIFT_BLOCK_S), heads)
+            _k4_head_norm_bwd_kernel[grid](
+                grad_out.contiguous(),
+                weight,
+                restarts,
+                dx,
+                out,
+                scale,
+                seq_len,
+                hidden,
+                ctx.restart_stride_b,
+                ctx.output_scale,
+                ctx.threshold_or_eps,
+                HAS_RESTARTS=restarts is not None,
+                NORM_MODE=ctx.norm_mode,
+                BLOCK_S=_K4_SHIFT_BLOCK_S,
+                BLOCK_C=_K4_HEAD_DIM,
+                num_warps=_K4_SHIFT_NUM_WARPS,
+            )
+        return dx, None, None, None, None, None, None, None
+
+
+def supports_fused_static_short_conv_k4_head_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    head_dim: int,
+    conv_mask: torch.Tensor | None,
+) -> bool:
+    return (
+        conv_mask is None
+        and head_dim == _K4_HEAD_DIM
+        and not torch.compiler.is_compiling()
+        and supports_fused_static_short_conv(x, weight, bias)
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.shape[-1] % head_dim == 0
+        and weight.shape == (x.shape[-1], 1, 4)
+        and weight.device == x.device
+        and not weight.requires_grad
+        and (bias is None or (not bias.requires_grad and bias.shape == (x.shape[-1],) and bias.device == x.device))
+    )
+
+
+def fused_static_short_conv_k4_head_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    restarts: torch.Tensor | None = None,
+    conv_mask: torch.Tensor | None = None,
+    output_scale: float = 1.0,
+    head_dim: int,
+    norm_mode: str,
+    threshold_or_eps: float,
+) -> torch.Tensor:
+    """Return contiguous BSHD keys or values, fusing frozen K=4 convolution and 128-wide head normalization."""
+    if norm_mode not in ("l2_clip", "rms_norm"):
+        raise ValueError(f"norm_mode must be 'l2_clip' or 'rms_norm', got {norm_mode!r}")
+    if not supports_fused_static_short_conv_k4_head_norm(x, weight, bias, head_dim, conv_mask):
+        y = fused_static_short_conv(x, weight, bias, restarts=restarts, conv_mask=conv_mask, output_scale=output_scale)
+        y = y.unflatten(-1, (-1, head_dim))
+        if norm_mode == "l2_clip":
+            return fused_scaled_l2_clip(y, None, threshold_or_eps)
+        return F.rms_norm(y, (head_dim,), None, threshold_or_eps)
+
+    batch, seq_len, _ = x.shape
+    if restarts is not None and restarts.device != x.device:
+        raise ValueError("restarts must be on the same device as x")
+    # Cached document flags are already binary. Reinterpret them without two pointwise launches per projection.
+    if restarts is not None and restarts.dtype == torch.bool and restarts.shape in ((seq_len,), (batch, seq_len)):
+        restart_stride_b = 0 if restarts.ndim == 1 else seq_len
+        restarts = restarts.contiguous().view(torch.uint8)
+    else:
+        restarts, restart_stride_b = _normalize_restarts(restarts, batch, seq_len)
+    return run_kernel_function(
+        _FusedStaticShortConvK4HeadNorm,
+        x,
+        weight,
+        bias,
+        restarts,
+        restart_stride_b,
+        float(output_scale),
+        norm_mode,
+        float(threshold_or_eps),
+    )
+
+
 def warm_static_short_conv_kernels(
     device: torch.device,
     dtype: torch.dtype,
@@ -778,8 +1015,9 @@ def warm_static_short_conv_kernels(
     kernel_size: int,
     *,
     has_bias: bool = False,
+    head_norm: bool = False,
 ) -> None:
-    """Pre-compile the forward and dx backward binaries (with and without fused residual add) before step 1."""
+    """Warm forward and dx kernels including residual adds and eligible K/V head norms before step 1."""
     x = torch.zeros((1, _BLOCK_S, hidden), device=device, dtype=dtype, requires_grad=True)
     w = torch.zeros((hidden, 1, kernel_size), device=device, dtype=weight_dtype)
     b = torch.zeros((hidden,), device=device, dtype=weight_dtype) if has_bias else None
@@ -800,3 +1038,9 @@ def warm_static_short_conv_kernels(
                 x, w, b, restarts=r, output_scale=1.0, output_dtype=dtype, add_residual=res_fp32
             )
             torch.autograd.grad(out_pm.sum(), (x, res_fp32))
+            if head_norm and supports_fused_static_short_conv_k4_head_norm(x, w, b, _K4_HEAD_DIM, None):
+                for mode, param in (("l2_clip", 1.0), ("rms_norm", 1e-6)):
+                    normalized = fused_static_short_conv_k4_head_norm(
+                        x, w, b, restarts=r, head_dim=_K4_HEAD_DIM, norm_mode=mode, threshold_or_eps=param
+                    )
+                    torch.autograd.grad(normalized.sum(), x)

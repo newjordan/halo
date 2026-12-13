@@ -70,7 +70,9 @@ from halo.kernels.sm100_frozen_moe import (
 )
 from halo.kernels.static_conv import (
     fused_static_short_conv,
+    fused_static_short_conv_k4_head_norm,
     supports_fused_static_short_conv,
+    supports_fused_static_short_conv_k4_head_norm,
     warm_static_short_conv_kernels,
 )
 from halo.models.attention.inkling2_fa4_sm100 import (
@@ -1742,6 +1744,48 @@ def _loop_input_projections(attn, hidden_states, key_hidden_states, value_hidden
     return fused_q_ogate_lora(hidden_states, q.linear, o.gate_proj)
 
 
+def _loop_key_or_value(proj, states, inputs, cache, conv_mask, cache_offset, **kwargs):
+    conv, norm = proj.sconv, proj.norm
+    if (
+        cache is None
+        and conv_mask is None
+        and isinstance(conv, inkling2_loop_modeling.Inkling2LoopShortConvolution)
+        and isinstance(
+            norm, (inkling2_loop_modeling.Inkling2LoopL2Clip, inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm)
+        )
+        and not _has_hooks(conv)
+        and not _has_hooks(conv.conv1d)
+        and not _has_hooks(norm)
+        and env_flag("HALO_FUSED_STATIC_CONV", True)
+        and env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
+        and supports_fused_static_short_conv_k4_head_norm(
+            states, conv.conv1d.weight, conv.conv1d.bias, proj.head_dim, conv_mask
+        )
+    ):
+        taps = _layer_crossing_taps(conv, states)
+        clip = isinstance(norm, inkling2_loop_modeling.Inkling2LoopL2Clip)
+        return fused_static_short_conv_k4_head_norm(
+            states,
+            conv.conv1d.weight,
+            conv.conv1d.bias,
+            restarts=_document_restarts(conv.document_positions) if taps else None,
+            conv_mask=conv_mask,
+            output_scale=1.0 / math.sqrt(conv.conv_kernel_size + 1),
+            head_dim=proj.head_dim,
+            norm_mode="l2_clip" if clip else "rms_norm",
+            threshold_or_eps=norm.threshold if clip else norm.eps,
+        ).transpose(1, 2)
+    states = conv(states, inputs, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+    return norm(states.view(*states.shape[:-1], -1, proj.head_dim)).transpose(1, 2)
+
+
+@takes_legacy_cache_names
+def _loop_key_value_projection_forward(self, hidden_states, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+    return _loop_key_or_value(
+        self, self.linear(hidden_states), hidden_states, cache, conv_mask, cache_offset, **kwargs
+    )
+
+
 def _loop_attention_forward(upstream, *, sliding: bool):
     """Uncached Mini attention. Sliding and full attention take different positional arguments."""
 
@@ -1781,11 +1825,7 @@ def _loop_attention_forward(upstream, *, sliding: bool):
         def key_or_value(proj, inputs, index):
             if not kv:
                 return proj(inputs, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
-            states = proj.sconv(
-                kv[index], inputs, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
-            )
-            states = states.view(*states.shape[:-1], -1, proj.head_dim)
-            return proj.norm(states).transpose(1, 2)
+            return _loop_key_or_value(proj, kv[index], inputs, None, conv_mask, cache_offset, **kwargs)
 
         key = key_or_value(self.k_proj, key_hidden_states, 0)
         value = key_or_value(self.v_proj, value_hidden_states, 1)
@@ -2040,6 +2080,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(cls("LogScaledL2Clip"), _log_scaled_l2_clip_forward(upstream["log_scaled_l2_clip"]))
     patch_layer_forward(cls("L2Clip"), _l2_clip_forward(upstream["l2_clip"]))
     patch_layer_forward(cls("UnweightedRMSNorm"), _unweighted_rms_norm_forward(upstream["unweighted_rms_norm"]))
+    if modeling is inkling2_loop_modeling:
+        patch_layer_forward(cls("KeyValueProjection"), _loop_key_value_projection_forward)
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
@@ -2099,12 +2141,20 @@ def _warm_static_short_convs(model: nn.Module) -> None:
     if not env_flag("HALO_FUSED_STATIC_CONV", True) or not torch.cuda.is_available():
         return
     signatures = set()
+    fuse_norm = env_flag("HALO_FUSED_INKLING2_ELEMENTWISE", True)
     conv_classes = (inkling2_modeling.Inkling2ShortConvolution, inkling2_loop_modeling.Inkling2LoopShortConvolution)
     for text in model.modules():
         if not isinstance(text, (inkling2_modeling.Inkling2TextModel, inkling2_loop_modeling.Inkling2LoopTextModel)):
             continue
         embedding_dtype = text.embed_tokens.weight.dtype
         dtypes = _forward_dtypes(embedding_dtype)
+        head_convs = {
+            proj.sconv
+            for proj in text.modules()
+            if fuse_norm
+            and isinstance(proj, inkling2_loop_modeling.Inkling2LoopKeyValueProjection)
+            and proj.head_dim == 128
+        }
         for mod in text.modules():
             if not isinstance(mod, conv_classes):
                 continue
@@ -2113,9 +2163,10 @@ def _warm_static_short_convs(model: nn.Module) -> None:
                 continue
             device = w.device if w.is_cuda else torch.device("cuda", torch.cuda.current_device())
             for dtype in dtypes:
-                signatures.add((device, dtype, w.dtype, w.shape[0], mod.conv_kernel_size, mod.conv1d.bias is not None))
-    for device, dtype, w_dtype, hidden, ksize, has_bias in sorted(signatures, key=str):
-        warm_static_short_conv_kernels(device, dtype, w_dtype, hidden, ksize, has_bias=has_bias)
+                sig = (device, dtype, w.dtype, w.shape[0], mod.conv_kernel_size, mod.conv1d.bias is not None)
+                signatures.add((*sig, mod in head_convs))
+    for device, dtype, w_dtype, hidden, ksize, has_bias, head_norm in sorted(signatures, key=str):
+        warm_static_short_conv_kernels(device, dtype, w_dtype, hidden, ksize, has_bias=has_bias, head_norm=head_norm)
 
 
 def _warm_inkling2_elementwise(model: nn.Module) -> None:
