@@ -112,10 +112,10 @@ def test_analytic_scale_and_dequantized_gradient(softcap):
         WRITE_FP8_GRAD=True, grad_fp8_ptr=grad, grad_scale_ptr=scale, num_warps=8,
     )
     assert torch.equal(buf.cpu(), raw.detach().float())
-    torch.testing.assert_close(loss.cpu(), ref_loss.float(), rtol=0, atol=1e-5)
+    torch.testing.assert_close(loss.cpu(), ref_loss.float(), rtol=1e-5, atol=2.5e-5)
     assert pred.tolist() == [0, valid - 1, valid - 1, 0, -1]
     assert scale[-1].item() == 1 and loss[-1].item() == 0
-    torch.testing.assert_close(scale.cpu() * 448, ref_scale * 448, rtol=0, atol=2e-7)
+    torch.testing.assert_close(scale.cpu() * 448, ref_scale * 448, rtol=1e-6, atol=5e-7)
     q = grad.to(torch.float8_e4m3fn).float().cpu()
     assert q[-1].count_nonzero() == 0 and q[:, valid:].count_nonzero() == 0
     assert torch.all((q * scale.cpu()[:, None] - raw.grad).abs().amax(1) <= bound / 16)

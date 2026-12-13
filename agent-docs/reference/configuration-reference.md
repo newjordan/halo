@@ -149,12 +149,25 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_INKLING2_SELECTIVE_GC_BUDGET_BYTES` | auto (CUDA HBM) | Explicit activation-budget override in bytes for `HALO_INKLING2_SELECTIVE_GC` (used for controlled ablations and CPU tests). |
 | `HALO_SHORT_SEQ_FP32_DPB` | off on SM90, on elsewhere | Use fp32 relative-bias gradients in factorized sink attention at up to 2,048 tokens. |
 | `HALO_SHORT_SEQ_FP32_LORA` | off on SM90, on elsewhere | Use fp32 for short LoRA products when the target dtype is fp32 and the matrix has at most 2,048 rows. |
+| `HALO_FUSED_ATTN_QKV_OGATE` | on | Fuse frozen-base Inkling 2 attention input projections (`Q+OGate+K+V` when shared or `Q+OGate` on looped passes) and LoRA-A into a single GEMM with precomputed `gate_logits` pass-through. |
 | `HALO_SM90_COMPACT_FP8_BWD` | on | Allow backward to reconstruct transposes from a single FP8 expert bank under memory pressure. |
+| `HALO_SM90_FA3_FP8_FWD` | off | Quantize Hopper FA3 far-past forward operands to E4M3 FP8 inside the hybrid relative-attention path. |
 | `HALO_SM90_FA3_HYBRID` | on | Use FA3 for keys outside the relative-bias band in full attention on Hopper. |
+| `HALO_SM90_FA3_PACK_GQA` | off | Enable FlashAttention-3 `pack_gqa` inside the Hopper far-past attention path. |
 | `HALO_SM90_FP8_ATTN_LINEAR` | on | Enable rowwise FP8 products for eligible frozen attention projections on Hopper. |
 | `HALO_SM90_FP8_ATTN_MIN_M` | `2048` | Minimum input rows for the Hopper FP8 attention projection path. |
 | `HALO_SM90_FP8_FAST_ACCUM` | on | Allow fast accumulation in the FP8 grouped expert products where the matrix shape benefits. |
 | `HALO_SM90_FP8_FAST_ACCUM_MIN_TOKENS` | `1` | Minimum input tokens for fast accumulation in those grouped products. |
+| `HALO_SM90_FP8_LM_HEAD` | on | Use rowwise FP8 forward and analytic-scale FP8 backward `d_logits` for frozen 64-aligned softcap `lm_head` on Hopper. |
+| `HALO_SM90_FP8_LM_HEAD_FAST_ACCUM` | on | Allow fast accumulation in Hopper FP8 `lm_head` `_scaled_mm` products. |
+| `HALO_SM90_FP8_LM_HEAD_MIN_ROWS` | `1024` | Minimum shifted token rows to activate Hopper FP8 `lm_head` in `softcap_flce`. |
+| `HALO_SM90_FUSED_QKV_BWD_FP8` | off | Fuse Hopper FP8 `Q+OGate+K+V` backward `dx` into a single concatenated `_scaled_mm` call instead of per-projection FP8 backward products. |
+| `HALO_SM90_MOE_W4` | off | Select the persistent MXFP4 shared-bank (`sm90_w4`) frozen MoE backend on Hopper. |
+| `HALO_SM90_REL_FA_FUSED_BIAS` | auto | Fuse rank-16 relative position bias projection inside Hopper Triton forward attention (auto-on for `B*S <= 1024` or unsplit full attention). |
+| `HALO_SM90_REL_FA_FUSED_BM64` | off | Use `BLOCK_M=64, BLOCK_N=32` instead of `32x32` for fused relative-bias Hopper attention tiles. |
+| `HALO_SM90_REL_FA_FUSED_BWD_BIAS` | auto | Recompute rank-16 relative bias on the fly in Hopper backward attention without materializing `pb_rev` (auto-on for `B*S <= 1024` or unsplit full attention). |
+| `HALO_SM90_REL_FA_FUSED_DREL` | auto | Accumulate rank-16 `d_rel` directly inside Hopper `dQ` backward without materializing `dpb_rev` (auto-on for `B*S <= 1024` or unsplit full attention). |
+| `HALO_SM90_REL_FA_REPLAY` | auto | Save softmax probabilities in Hopper `dQ` backward for `dK/dV` replay (auto-on only for `B*S <= 1024`). |
 | `HALO_SM90_REMAT_D1_FP8` | on | Permit rowwise FP8 storage of the first expert projection for compact backward. |
 | `HALO_SM90_SPLIT_GQA_DKDV` | on | Split small Hopper key and value gradient grids by query head and sum the partials. |
 | `HALO_SM90_TRITON_TMA_FWD` | on | Use Hopper tensor descriptors for eligible sliding-window forward tiles with a partial band or sequence. |
