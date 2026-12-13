@@ -220,6 +220,8 @@ def test_pillar1_and_pillar3_triton_kernels_compile_for_sm100():
 def _build_sm90(kernel, stages, warps=4, **constants):
     """Compile actual SM90 tiles even when pytest runs on a machine without Hopper."""
     constants.update(HEAD_DIM=128, WINDOW=constants.get("EXTENT", 1024))
+    if "P_WIDTH" in kernel.arg_names and "P_WIDTH" not in constants:
+        constants["P_WIDTH"] = 0 if constants.get("P_ptr", "set") is None else constants["WINDOW"]
     signature = {}
     for name in kernel.arg_names:
         if name in constants:
@@ -228,7 +230,7 @@ def _build_sm90(kernel, stages, warps=4, **constants):
             signature[name] = "i32"
         elif name == "sm_scale":
             signature[name] = "fp32"
-        elif name in ("Lse_ptr", "Delta_ptr", "Delta"):
+        elif name in ("Lse_ptr", "Delta_ptr", "Delta", "P_ptr"):
             signature[name] = "*fp32"
         else:
             signature[name] = "*bf16"
