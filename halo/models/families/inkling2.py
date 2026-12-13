@@ -159,6 +159,7 @@ _SELECTIVE_GC_FP8_MIN_RESERVE_BYTES = 12 * 1024**3
 _SELECTIVE_GC_FP8_MAX_MIN_RESERVE_BYTES = 14 * 1024**3
 _SELECTIVE_GC_FP8_RESERVE_FRACTION = 0.055
 _SELECTIVE_GC_SM90_COMPACT_MIN_RESERVE_BYTES = 4096 * 1024**2  # 4.0 GiB
+_SELECTIVE_GC_SM90_COMPACT_MID_MIN_RESERVE_BYTES = 1536 * 1024**2  # 1.5 GiB (<= 20k tokens)
 _SELECTIVE_GC_FP8_MOE_SAFETY_FACTOR = 1.04
 
 
@@ -339,8 +340,12 @@ def _plan_selective_gc_schedule(
         if reserve_gib is not None:
             reserve = int(reserve_gib * (1024**3)) + num_tokens * hidden * 48 + high_tok_reserve
         elif has_compact_scaled_fp8:
-            # 1-copy / hybrid SM90 adjoint backward transient (~96*H B/tok after sink absorption + adjoint d_w).
-            reserve = _SELECTIVE_GC_SM90_COMPACT_MIN_RESERVE_BYTES + num_tokens * hidden * 96 + high_tok_reserve
+            if num_tokens <= 20480:
+                # 1-copy / hybrid SM90 adjoint + fused K/V sconv-norm fits all 48 layers cleanly up to 20k tokens.
+                reserve = _SELECTIVE_GC_SM90_COMPACT_MID_MIN_RESERVE_BYTES + num_tokens * hidden * 48
+            else:
+                # Preserve conservative transient headroom at 32k+ tokens so 32768x1 fits cleanly without OOM.
+                reserve = _SELECTIVE_GC_SM90_COMPACT_MIN_RESERVE_BYTES + num_tokens * hidden * 96 + high_tok_reserve
         elif has_sm100_fp8_frozen:
             min_reserve = max(
                 _SELECTIVE_GC_FP8_MIN_RESERVE_BYTES,
