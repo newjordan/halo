@@ -63,7 +63,7 @@ finetune:
     - "local: human-authored & AngelX harness sessions (curated)"
   eval_command: "python -B ft_inkling/eval/judge.py --model <MODEL_DIR>"
   eval_data: "ft_inkling/eval/tasks.json"
-  post: ""
+  post: "https://x.com/FrostForger/status/2132358777055666280"
 
 # 6. Best-use tracks
 partner:
