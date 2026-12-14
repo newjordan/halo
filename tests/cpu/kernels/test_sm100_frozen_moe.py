@@ -5,20 +5,30 @@ GLU/unpermute/gather-FP8 cast parity on CUDA, fallback guards, and offline SM100
 
 from __future__ import annotations
 
+import subprocess
+from unittest.mock import patch
+
 import pytest
 import torch
 import triton
+import triton.language as tl
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.compiler import compile as triton_compile
 
+from halo.kernels import sm100_frozen_moe as moe
 from halo.kernels.fused_glu import GluCombine
+from halo.kernels.inkling2_router import fused_inkling2_topk_router
 from halo.kernels.lowp.deepgemm_cast_triton import GRADIENT_AMAX_FLOOR, REFERENCE_AMAX_FLOOR, TILE, cast_rows_to_fp8
 from halo.kernels.lowp.quantization import E4M3_MAX
 from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.kernels.sm90_grouped_fp8_gemm import (
     _grouped_glu_kernel,
     _grouped_kernel,
+    _grouped_tile,
+    _tile_ends,
+    grouped_fp8_glu,
+    grouped_fp8_mm,
     pack_mxfp4_bank,
     restore_mxfp4_bank,
 )
@@ -90,6 +100,134 @@ def test_mode_env_parsing(monkeypatch):
     monkeypatch.setenv("HALO_SM100_FROZEN_MOE_MODE", "invalid_backend")
     with pytest.raises(ValueError, match="HALO_SM100_FROZEN_MOE_MODE"):
         sm100_frozen_moe_mode()
+
+
+@pytest.mark.parametrize("first,last,w1,dx1,w2", [
+    (1, 1024, (64, 2), (128, 2), (64, 2)),
+    (1025, 2048, (64, 2), (128, 4), (128, 4)),
+    (2049, 4096, (128, 2), (128, 2), (128, 4)),
+    (4097, 8192, (128, 4), (128, 4), (128, 4)),
+    (8193, 16384, (128, 2), None, (128, 4)),
+    (16385, 32768, (128, 4), (128, 4), (128, 4)),
+])
+def test_scaled_fp8_two_copy_dispatch(first, last, w1, dx1, w2, monkeypatch):
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    a = torch.empty(8, 128, dtype=torch.float8_e4m3fn)
+    b = torch.empty(2, 256, 128, dtype=a.dtype).transpose(1, 2)
+    sa, sb = torch.ones(8), torch.ones(2, 256)
+    offs = torch.tensor([0, 8], dtype=torch.int32)
+    with patch.object(moe, "grouped_fp8_mm") as tma, patch.object(moe, "_run_scaled_grouped_mm") as scaled:
+        dx = torch.empty(8, 256, dtype=a.dtype)
+        bt = b.contiguous().transpose(1, 2)
+        for tokens in (first, last):
+            for second, forward, backward in ((False, w1, dx1), (True, w2, w2)):
+                mm = moe._ragged_mm("scaled_fp8", tokens, w2=second)
+                dgrad = moe._ragged_mm("scaled_fp8", tokens, w2=second, backward=True)
+                assert moe._ragged_mm("scaled_fp8", tokens, w2=second, backward=True, compact=True) is scaled
+                mm(a, b, sa, sb, offs, fast_accum=True)
+                row_first = not second and last in (2048, 8192)
+                assert tma.call_args.kwargs["scale_a_first"] is row_first
+                moe._backward_mm(dgrad, dx, sa, offs, None, (bt, torch.ones(2, 128)), False)
+                products = [(forward, b, True), (backward, bt, False)]
+                for impl in (tma, scaled):
+                    expected = [p for p in products if (p[0] is not None) == (impl is tma)]
+                    for call, (tile, bank, fast) in zip(impl.call_args_list, expected, strict=True):
+                        assert call.args[1] is bank and call.kwargs["fast_accum"] is fast
+                        if tile:
+                            assert not call.kwargs["transpose"]
+                            assert (call.kwargs["block_m"], call.kwargs["group_m"]) == tile
+                    impl.reset_mock()
+                if backward is None:
+                    moe._backward_mm(dgrad, dx, sa, offs, None, (bt, torch.ones(2, 128)), True)
+                    assert tma.call_args.kwargs["scale_a_first"]
+                    assert tma.call_args.kwargs["group_m"] == 4
+                    tma.reset_mock()
+                if row_first:
+                    mm(a, b, sa, sb, offs, fast_accum=False)
+                    scaled.assert_called_once_with(a, b, sa, sb, offs, fast_accum=False)
+                    scaled.reset_mock()
+
+
+def test_short_scaled_fp8_requires_aligned_hopper_layout(monkeypatch):
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    mm = moe._ragged_mm("scaled_fp8", 4096)
+    a = torch.empty(8, 128, dtype=torch.float8_e4m3fn)
+    b = torch.empty(2, 128, 128, dtype=a.dtype).transpose(1, 2)
+    sa, sb, offs = torch.ones(8), torch.ones(2, 128), torch.tensor([3, 8], dtype=torch.int32)
+    with patch.object(moe, "grouped_fp8_mm") as tma, patch.object(moe, "_run_scaled_grouped_mm") as scaled:
+        mm(a, b.contiguous(), sa, sb, offs, fast_accum=True)
+        mm(torch.empty(8, 256, dtype=a.dtype)[:, ::2], b, sa, sb, offs, fast_accum=True)
+        narrow = torch.empty(2, 112, 128, dtype=a.dtype).transpose(1, 2)
+        mm(a, narrow, sa, sb[:, :112].contiguous(), offs, fast_accum=True)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 0))
+        mm(a, b, sa, sb, offs, fast_accum=True)
+        tma.assert_not_called()
+        assert scaled.call_count == 4
+
+
+def test_scaled_fp8_warm_both_accumulators_and_directions(monkeypatch):
+    monkeypatch.setattr(moe, "_fp8_frozen_cache", {})
+    w1 = torch.zeros(2, 256, 256, dtype=torch.bfloat16)
+    w2 = torch.zeros(2, 128, 256, dtype=torch.bfloat16)
+    with patch.object(moe, "grouped_fp8_mm") as tma, patch.object(moe, "_run_scaled_grouped_mm") as scaled:
+        moe._warm_scaled_products(w1, w2, rows=32, num_experts=256)
+        for impl in (tma, scaled):
+            assert {(c.args[1].shape[1:], c.kwargs["fast_accum"]) for c in impl.call_args_list} == {
+                (shape, fast) for shape in ((256, 256), (128, 256), (256, 128)) for fast in (False, True)
+            }
+        assert all(not c.kwargs["transpose"] and c.kwargs["expert_capacity"] == 256 for c in tma.call_args_list)
+        assert [(c.kwargs["block_m"], c.kwargs["group_m"], c.kwargs["fast_accum"])
+                for c in tma.call_args_list if c.kwargs.get("scale_a_first")] == [
+            (64, 2, True), (128, 4, True), (128, 4, True),
+        ]
+        assert {(c.args[1].shape[1:], c.kwargs["fast_accum"], c.kwargs["block_m"], c.kwargs["group_m"])
+                for c in tma.call_args_list} == {
+            (shape, fast, bm, group) for shape in ((256, 256), (128, 256), (256, 128))
+            for fast in (False, True) for bm, group in ((64, 2), (128, 2), (128, 4))
+        }
+
+
+def test_warm_forced_sm90_products(monkeypatch):
+    monkeypatch.setattr(moe, "_fp8_frozen_cache", {})
+    monkeypatch.setenv("HALO_SM90_COMPACT_FP8_BWD", "1")
+    w1 = torch.zeros(2, 256, 256, dtype=torch.bfloat16)
+    w2 = torch.zeros(2, 128, 256, dtype=torch.bfloat16)
+    with patch.object(moe, "grouped_fp8_mm") as tma, patch.object(moe, "_run_scaled_grouped_mm") as scaled:
+        moe._warm_scaled_products(w1, w2, rows=32, num_experts=256, backend="sm90_fp8")
+        scaled.assert_not_called()
+        shapes = {(c.args[0].shape[1], c.args[1].shape[2], c.kwargs.get("block_m", 64),
+                   c.kwargs.get("group_m", 2), c.kwargs["fast_accum"])
+                  for c in tma.call_args_list if not c.kwargs["transpose"]}
+        assert shapes == {(k, n, bm, group, fast) for k, n in ((256, 256), (128, 256), (256, 128))
+                          for bm, group in ((64, 2), (128, 4)) for fast in (False, True)}
+        assert {(c.args[1].shape[1:], c.kwargs["fast_accum"]) for c in tma.call_args_list if c.kwargs["transpose"]} == {
+            (shape, fast) for shape in ((256, 256), (128, 256)) for fast in (False, True)
+        }
+        assert all(c.kwargs["expert_capacity"] == 256 for c in tma.call_args_list)
+
+
+@pytest.mark.parametrize("tokens,backend,bm,group", [
+    (4096, "sm90_fp8", 64, 2), (8192, "sm90_fp8", 128, 4), (8192, "scaled_fp8", 128, 4),
+    (20480, "sm90_fp8", 128, 4), (20480, "scaled_fp8", 128, 4),
+])
+def test_sm90_grouped_launch(monkeypatch, tokens, backend, bm, group):
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    rows = tokens * 8
+    a = torch.empty(rows, 128, dtype=torch.float8_e4m3fn)
+    b = torch.empty(2, 256, 128, dtype=a.dtype).transpose(1, 2)
+    sa, sb = torch.empty(rows), torch.empty(2, 256)
+    offs = torch.tensor([1, rows], dtype=torch.int32)
+    with patch.object(torch.cuda, "get_device_properties") as props, patch.object(_grouped_kernel, "run") as run:
+        props.return_value.multi_processor_count = 132
+        mm = moe._ragged_mm(backend, tokens, w2=True)
+        mm(a, b, sa, sb, offs, fast_accum=True)
+        args, opts = run.call_args
+        assert opts["grid"] == (264,)
+        assert args[0].block_shape == [bm, 128]
+        assert (opts["BM"], opts["GROUP_M"], opts["num_warps"], opts["num_stages"]) == (bm, group, bm // 16, 3)
 
 
 def test_scatter_slot_idx_and_reduce_topk_parity():
@@ -859,29 +997,231 @@ def test_sm90_dense_glu_matches_masked(inter: int, save: bool):
             assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
-@pytest.mark.parametrize("w4, transpose, fast, save", [
-    (False, False, True, None), (False, True, False, None), (True, True, True, None), (True, False, False, None),
-    (False, False, True, "compact"), (False, False, False, "bf16"), (False, False, True, "none"),
-])
-def test_sm90_persistent_cubin(w4, transpose, fast, save):
-    """Require actual Hopper TMA loads and FP8 warp-group MMA instructions, not just a successful lowering."""
-    types = ["tensordesc<fp8e4nv[64,128]>", "tensordesc<u8[128,64]>" if w4 else "tensordesc<fp8e4nv[128,128]>",
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_router_top8_ties_and_sparse_adjoint():
+    torch.manual_seed(572)
+    x = torch.zeros(19, 2304, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(128, 2304, device="cuda", dtype=x.dtype)
+    bias = torch.zeros(128, device="cuda")
+    bias[11] = 1
+    indices, weights = fused_inkling2_topk_router(x, w, bias, top_k=8, route_scale=8.0)
+    expected = torch.tensor([11, 0, 1, 2, 3, 4, 5, 6], device="cuda")
+    assert torch.equal(indices, expected.expand_as(indices))
+    assert torch.equal(weights, torch.ones_like(weights))
+    with torch.no_grad():
+        ids, probs = fused_inkling2_topk_router(x, w, bias, top_k=8, route_scale=8.0)
+        assert torch.equal(ids, indices) and torch.equal(probs, weights)
+    dw = torch.randn_like(weights)
+    weights.backward(dw)
+    expected_dx = (dw - dw.mean(1, keepdim=True)) * 0.5 @ w[expected].float()
+    torch.testing.assert_close(x.grad.float(), expected_dx, rtol=0.005, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9, reason="SM90 required")
+def test_sm90_compact_transpose_and_fused_glu():
+    """Exercise empty experts, partial tiles, unequal K/N and the final register-resident GLU stripe."""
+    torch.manual_seed(613)
+    rows, k, n = 193, 256, 2304
+    offs = torch.tensor([0, 13, 13, rows], device="cuda", dtype=torch.int32)
+    bank = torch.randint(-1, 2, (4, n, k), device="cuda").to(torch.float8_e4m3fn)
+    sb = torch.full((4, n), 0.5, device="cuda")
+    sa = torch.full((rows,), 0.25, device="cuda")
+    x = torch.randint(-1, 2, (rows, n), device="cuda").to(bank.dtype)
+    dx = grouped_fp8_mm(x, bank.transpose(1, 2), sa, sb, offs, transpose=True, fast_accum=True)
+    expected = torch.cat((x[:13].float() @ bank[1].float(), x[13:].float() @ bank[3].float()))
+    # The input already folds in sb. Applying it again would halve the adjoint.
+    assert torch.equal(dx, (expected * sa[:, None]).bfloat16())
+
+    glu = GluCombine.softcapped_silu(10.0, 8.0)
+    args = (x[:, :k].contiguous(), bank.transpose(1, 2), sa, sb, offs)
+    d1 = grouped_fp8_mm(*args, fast_accum=True)
+    src = torch.arange(rows, device="cuda", dtype=torch.int32)
+    ref, scale, _, _ = _fused_softcapped_glu_cast_rowwise_fp8(d1, src, glu, dense_routes=True)
+    for save, compact in ((False, False), (True, False), (True, True)):
+        out, sf, saved, saved_sf = grouped_fp8_glu(*args, glu, fast_accum=True, save=save, compact=compact)
+        assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8)) and torch.equal(sf, scale)
+        if compact:
+            blocks = d1.float().view(rows, -1, 128)
+            peak = blocks.abs().amax(-1).clamp_min(REFERENCE_AMAX_FLOOR)
+            torch.testing.assert_close(saved_sf, peak / E4M3_MAX)
+            q = (blocks * (E4M3_MAX / peak).unsqueeze(-1)).clamp(-E4M3_MAX, E4M3_MAX)
+            assert torch.equal(saved.view(torch.uint8), q.to(saved.dtype).view(rows, n).view(torch.uint8))
+        elif save:
+            assert torch.equal(saved, d1) and saved_sf is None
+        else:
+            assert saved is None and saved_sf is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9, reason="SM90 required")
+@pytest.mark.parametrize("tokens,backward", [(2048, False), (8192, False), (16384, True)])
+def test_sm90_w1_cutlass_epilogue(tokens, backward):
+    """Non-power-of-two scales exercise both FP32 rounding steps before the BF16 store."""
+    torch.manual_seed(613)
+    rows, k, n = 641, 2304, 2304
+    a = torch.randn(rows, k, device="cuda").to(torch.float8_e4m3fn)
+    b = torch.randn(4, n, k, device="cuda").to(a.dtype).transpose(1, 2)
+    sa, sb = torch.rand(rows, device="cuda"), torch.rand(4, n, device="cuda")
+    offs = torch.tensor([0, 13, 13, rows], device="cuda", dtype=torch.int32)
+    ref = moe._run_scaled_grouped_mm(a, b, sa, sb, offs, fast_accum=True)
+    mm = moe._ragged_mm("scaled_fp8", tokens, backward=backward)
+    assert torch.equal(mm(a, b, sa, sb, offs, fast_accum=True), ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9, reason="SM90 required")
+def test_sm90_w1_tile_promotion():
+    # The small middle term survives cancellation only when tile sums are accumulated with enough precision.
+    rows, k = 641, 2304
+    x = torch.zeros(rows, k, device="cuda")
+    x[:, 0], x[:, 128], x[:, 256] = 256, 1, -256
+    w = torch.zeros(2, k, k, device="cuda")
+    w[:, :, 0], w[:, :, 128], w[:, :, 256] = 256, 1 / 64, 256
+    w[1, :, 128].neg_()
+    offs = torch.tensor([64, rows], device="cuda", dtype=torch.int32)
+    ref = torch.cat((x[:64] @ w[0].T, x[64:] @ w[1].T)).bfloat16()
+    a, b = x.to(torch.float8_e4m3fn), w.to(torch.float8_e4m3fn).transpose(1, 2)
+    sa, sb = torch.ones(rows, device="cuda"), torch.ones(2, k, device="cuda")
+    for bm, group in ((64, 2), (128, 2), (128, 4)):
+        out = grouped_fp8_mm(a, b, sa, sb, offs, fast_accum=False, block_m=bm, group_m=group)
+        assert torch.equal(out, ref)
+
+
+@triton.jit
+def _schedule_kernel(offs, out, experts, COLS: tl.constexpr, BM: tl.constexpr, GROUP_M: tl.constexpr):
+    ends, total = _tile_ends(offs, experts, 128, BM)
+    tile = tl.program_id(0)
+    if tile < total * COLS:
+        expert, row, end, col = _grouped_tile(offs, ends, tile, BM, COLS, GROUP_M)
+        tl.store(out + 4 * tile, expert)
+        tl.store(out + 4 * tile + 1, row)
+        tl.store(out + 4 * tile + 2, end)
+        tl.store(out + 4 * tile + 3, col)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("cols", [9, 18])
+@pytest.mark.parametrize("bm,group_m", [(64, 2), (64, 4), (128, 2), (128, 4)])
+def test_sm90_grouped_schedule(cols, bm, group_m):
+    # Leading, interior and trailing empty experts, and every possible short final group.
+    counts = [0, 32, 0, 0, 65, 128, 129, 256, 301, 4 * bm, 5 * bm + 1, 7 * bm, 9 * bm, 0]
+    offs = torch.tensor(counts, device="cuda").cumsum(0, dtype=torch.int32)
+    expected = []
+    start = 0
+    for expert, count in enumerate(counts):
+        end = start + count
+        for base in range(start, end, bm * group_m):
+            for col in range(cols):
+                for row in range(base, min(base + bm * group_m, end), bm):
+                    expected.append([expert, row, end, col])
+        start = end
+    out = torch.full((len(expected), 4), -1, device="cuda", dtype=torch.int32)
+    _schedule_kernel[(len(expected),)](offs, out, len(counts), cols, bm, group_m)
+    assert out.tolist() == expected
+
+
+def _compile_persistent(bm, k, n, fast, *, group_m=1, w4=False, transpose=False, save=None, dtype="fp8e4nv",
+                        bn=128, stages=3, scale_a_first=False):
+    warps = 8 if bm == 128 or bn == 256 or save is not None else 4
+    types = [f"tensordesc<{dtype}[{bm},128]>", "tensordesc<u8[128,64]>" if w4 else f"tensordesc<{dtype}[{bn},128]>",
              "*fp32", "*u8" if w4 else "*fp32", "*i32"]
-    meta = dict(E_PAD=128, K=2304, N=2304, BM=64, BN=128, BK=128, GROUP=32 if w4 else 0, FAST=fast)
+    meta = {
+        "E_PAD": 128, "K": k, "N": n, "BM": bm,
+        "BN": bn, "BK": 128, "GROUP": 32 if w4 else 0, "FAST": fast,
+    }
     if save is None:
         fn = _grouped_kernel
         types += ["*bf16", "i32"]
-        meta.update(TRANSPOSE=transpose)
+        meta.update(TRANSPOSE=transpose, GROUP_M=group_m, SCALE_A_FIRST=scale_a_first)
     else:
         fn = _grouped_glu_kernel
         types += ["*fp8e4nv", "*fp32", "*fp8e4nv" if save == "compact" else "*bf16", "*fp32", "*fp32", "i32"]
         types += ["fp32"] * 4
         meta.update(SAVE=save != "none", COMPACT=save == "compact", FLOOR=REFERENCE_AMAX_FLOOR, FMAX=E4M3_MAX)
-    src = ASTSource(fn, dict(zip(fn.arg_names[:len(types)], types, strict=True)), meta)
-    compiled = triton_compile(src, target=GPUTarget("cuda", 90, 32), options=dict(num_warps=4, num_stages=3))
+    # Mirror the JIT's 16-byte alignment specialization for freshly allocated PyTorch buffers.
+    attrs = {(i,): [["tt.divisibility", 16]] for i, ty in enumerate(types) if ty.startswith("*")}
+    src = ASTSource(fn, dict(zip(fn.arg_names[:len(types)], types, strict=True)), meta, attrs=attrs)
+    return triton_compile(src, target=GPUTarget("cuda", 90, 32), options={"num_warps": warps, "num_stages": stages})
+
+
+@pytest.mark.parametrize("bm,group_m,k,n,fast,bn,scale_a_first", [
+    (64, 2, 2304, 2304, False, 128, False), (64, 2, 1152, 2048, True, 256, False),
+    (64, 2, 2048, 2304, True, 256, True), (128, 2, 2304, 2304, True, 256, False),
+    (128, 4, 1152, 2304, True, 256, False), (128, 4, 2304, 2048, True, 256, True),
+    (128, 4, 2304, 1152, False, 128, False), (128, 4, 2304, 1152, True, 128, False),
+])
+def test_sm90_grouped_pipeline(monkeypatch, bm, group_m, k, n, fast, bn, scale_a_first, tmp_path):
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    a = torch.empty(17, k, dtype=torch.float8_e4m3fn)
+    b = torch.empty(2, n, k, dtype=a.dtype).transpose(1, 2)
+    with patch.object(torch.cuda, "get_device_properties") as props, patch.object(_grouped_kernel, "run") as run:
+        props.return_value.multi_processor_count = 132
+        grouped_fp8_mm(a, b, torch.ones(17), torch.ones(2, n), torch.tensor([1, 17], dtype=torch.int32),
+                       fast_accum=fast, block_m=bm, group_m=group_m, scale_a_first=scale_a_first)
+        args, opts = run.call_args
+    dual = bn == 128 and (bm == 64 or fast)
+    stages = 3 if dual and bm == 128 else 4
+    assert opts["grid"] == (264 if dual else 132,)
+    assert args[0].block_shape == [bm, 128] and args[1].block_shape == [bn, 128]
+    assert (opts["BN"], opts["SCALE_A_FIRST"], opts["num_stages"]) == (bn, scale_a_first, stages)
+    assert opts["num_warps"] == (4 if bm == 64 and bn == 128 else 8)
+    compiled = _compile_persistent(bm, k, n, fast, group_m=group_m, bn=bn, stages=stages, scale_a_first=scale_a_first)
+    assert compiled.metadata.shared + 1024 <= (114 if dual else 228) * 1024
+    assert "L2::evict_first" in compiled.asm["ptx"]
+    cubin = tmp_path / "pipeline.cubin"
+    cubin.write_bytes(compiled.asm["cubin"])
+    sass = subprocess.check_output([triton.knobs.nvidia.cuobjdump.path, "-sass", "-res-usage", cubin], text=True)
+    assert "STACK:0 " in sass and "LOCAL:0 " in sass and "LDL." not in sass and "STL." not in sass
+    assert int(sass.split("REG:", 1)[1].split()[0]) <= (128 if dual and bm == 128 else 235)
+    assert "UTMALDG" in sass and "STG.E.EF.128" in sass
+    assert f"QGMMA.64x{bn if bm == 128 else 128}x32.F32.E4M3.E4M3" in sass
+    assert ("FADD" in sass) is not fast
+
+
+@pytest.mark.parametrize("w4, transpose, fast, save", [
+    (False, True, False, None), (False, True, True, None), (True, True, True, None), (True, False, False, None),
+    (False, False, True, "compact"), (False, False, False, "bf16"), (False, False, True, "none"),
+])
+def test_sm90_persistent_cubin(w4, transpose, fast, save, tmp_path):
+    bm = 128 if transpose and not w4 else 64
+    compiled = _compile_persistent(bm, 2304, 1152 if transpose and fast else 2304, fast,
+                                   w4=w4, transpose=transpose, save=save)
     ptx = compiled.asm["ptx"]
     assert compiled.asm["cubin"] and compiled.metadata.shared <= 227 * 1024
     assert "cp.async.bulk.tensor" in ptx and "wgmma.mma_async" in ptx and "e4m3.e4m3" in ptx
+    cubin = tmp_path / "grouped.cubin"
+    cubin.write_bytes(compiled.asm["cubin"])
+    usage = subprocess.check_output([triton.knobs.nvidia.cuobjdump.path, "-res-usage", cubin], text=True)
+    assert "STACK:0 " in usage and "LOCAL:0 " in usage, usage
+
+
+@pytest.mark.parametrize("bm,group_m", [(64, 2), (64, 4), (128, 2), (128, 4)])
+@pytest.mark.parametrize("k,n", [(2304, 2304), (1152, 2304), (2304, 1152)])
+@pytest.mark.parametrize("fast", [False, True])
+def test_sm90_grouped_cubin(bm, group_m, k, n, fast, tmp_path):
+    """FP8 has QGMMA K32, not BF16 HGMMA K16. Both projections and both W2 directions must pipeline."""
+    compiled = _compile_persistent(bm, k, n, fast, group_m=group_m)
+    assert compiled.metadata.shared <= 227 * 1024
+    assert "cp.async.bulk.tensor" in compiled.asm["ptx"] and "wgmma.mma_async" in compiled.asm["ptx"]
+    cubin = tmp_path / "grouped.cubin"
+    cubin.write_bytes(compiled.asm["cubin"])
+    sass = subprocess.check_output([triton.knobs.nvidia.cuobjdump.path, "-sass", "-res-usage", cubin], text=True)
+    assert "STACK:0 " in sass and "LOCAL:0 " in sass and "UTMALDG" in sass
+    assert "LDL." not in sass and "STL." not in sass
+    assert 0 < sass.count("WARPGROUP.DEPBAR") < sass.count("QGMMA.64x128x32.F32.E4M3.E4M3")
+    assert ("FADD" in sass) is not fast
+    if bm == 128 and fast:
+        # Two eight-warp CTAs share 64K registers and 228 KiB of SM90 shared memory.
+        assert int(sass.split("REG:", 1)[1].split()[0]) <= 128
+        assert compiled.metadata.shared + 1024 <= 114 * 1024
+
+
+@pytest.mark.parametrize("bm,group_m", [(64, 2), (64, 4), (128, 2), (128, 4)])
+def test_sm90_grouped_bf16_control_cubin(bm, group_m):
+    """Check the HGMMA lowering of the same schedule with BF16 descriptors as a control."""
+    compiled = _compile_persistent(bm, 2304, 2304, True, group_m=group_m, dtype="bf16")
+    sass = compiled.asm["sass"]
+    assert "UTMALDG" in sass and "LDL." not in sass and "STL." not in sass
+    assert 0 < sass.count("WARPGROUP.DEPBAR") < sass.count("HGMMA.64x128x16")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

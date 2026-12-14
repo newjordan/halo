@@ -23,6 +23,13 @@ def fused_inkling2_router_enabled() -> bool:
 
 
 @triton.jit
+def _router_winner(a, i, s, b, j, t):
+    # Carry the unbiased score through the argmax. Ties go to the lowest expert id.
+    take = (a > b) | ((a == b) & (i < j))
+    return tl.where(take, a, b), tl.where(take, i, j), tl.where(take, s, t)
+
+
+@triton.jit
 def _router_topk(
     acc, bias_ptr, weights_ptr, indices_ptr, sel_scores_ptr, rows, row_mask, route_scale,
     BLOCK_M: tl.constexpr, E: tl.constexpr, TOP_K: tl.constexpr,
@@ -32,18 +39,18 @@ def _router_topk(
     bias = tl.load(bias_ptr + e).to(tl.float32)
     scores = tl.sigmoid(acc)
     cur = scores + bias[None, :]
+    ids = tl.broadcast_to(e[None, :], BLOCK_M, E)
     w_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
     selected = ()
 
     for k in tl.static_range(TOP_K):
-        idx = tl.argmax(cur, axis=1)
-        match = e[None, :] == idx[:, None]
-        val = tl.sum(tl.where(match, scores, 0.0), axis=1)
+        _, idx, val = tl.reduce((cur, ids, scores), axis=1, combine_fn=_router_winner)
         selected += (val,)
         w_sum += val
         tl.store(indices_ptr + rows * TOP_K + k, idx.to(tl.int64), mask=row_mask)
-        tl.store(sel_scores_ptr + rows * TOP_K + k, val, mask=row_mask)
-        cur = tl.where(match, -1e38, cur)
+        if sel_scores_ptr is not None:
+            tl.store(sel_scores_ptr + rows * TOP_K + k, val, mask=row_mask)
+        cur = tl.where(ids == idx[:, None], -1e38, cur)
 
     inv = route_scale / (w_sum + 1e-20)
     for k in tl.static_range(TOP_K):
@@ -158,6 +165,19 @@ def _fused_router_fwd_native_kernel(
     _router_topk(acc, bias_ptr, weights_ptr, indices_ptr, sel_scores_ptr, rows, row_mask, route_scale, BLOCK_M, E, TOP_K)
 
 
+@triton.jit
+def _split_top8(x, M: tl.constexpr):
+    # Keep one vector per route in registers instead of eight masked cross-warp reductions.
+    even, odd = tl.split(tl.reshape(x, (M, 4, 2)))
+    a, b = tl.split(tl.reshape(even, (M, 2, 2)))
+    c, d = tl.split(tl.reshape(odd, (M, 2, 2)))
+    x0, x4 = tl.split(a)
+    x2, x6 = tl.split(b)
+    x1, x5 = tl.split(c)
+    x3, x7 = tl.split(d)
+    return x0, x1, x2, x3, x4, x5, x6, x7
+
+
 @triton.jit(do_not_specialize=["n_rows", "route_scale"])
 def _fused_router_bwd_dx_tile_kernel(
     dw_ptr,
@@ -193,11 +213,13 @@ def _fused_router_bwd_dx_tile_kernel(
     dot = tl.sum(dw * s, axis=1) / denom
     ds = (route_scale / denom)[:, None] * (dw - dot[:, None])
     dl = ds * s * (1.0 - s)
+    if TOP_K == 8:
+        routes = _split_top8(dl, BLOCK_M)
 
     acc = tl.zeros((BLOCK_M, BLOCK_H), dtype=tl.float32)
     for k in tl.static_range(TOP_K):
         idx_k = tl.load(indices_ptr + rows * TOP_K + k, mask=row_mask, other=0).to(tl.int64)
-        dl_k = tl.sum(tl.where(k_offs[None, :] == k, dl, 0.0), axis=1)
+        dl_k = routes[k] if TOP_K == 8 else tl.sum(tl.where(k_offs[None, :] == k, dl, 0.0), axis=1)
         w_row = tl.load(
             w_ptr + idx_k[:, None] * H + cols[None, :],
             mask=row_mask[:, None] & col_mask[None, :],
@@ -230,7 +252,7 @@ class _FusedInkling2TopKRouter(torch.autograd.Function):
         num_experts = w_c.shape[0]
         weights = torch.empty((n_rows, top_k), device=x_c.device, dtype=torch.float32)
         indices = torch.empty((n_rows, top_k), device=x_c.device, dtype=torch.int64)
-        sel_scores = torch.empty((n_rows, top_k), device=x_c.device, dtype=torch.float32)
+        sel_scores = torch.empty_like(weights) if ctx is not None else None
         if n_rows > 0:
             if x_c.dtype == w_c.dtype and x_c.dtype in _LOWP_EXACT_DTYPES:
                 block_m = 64 if num_experts <= 128 else 32
@@ -292,7 +314,7 @@ class _FusedInkling2TopKRouter(torch.autograd.Function):
         dx = torch.empty((n_rows, hidden), device=dw_c.device, dtype=ctx.in_dtype)
         if n_rows > 0:
             if hidden >= 256 and n_rows >= 8:
-                block_m = 8
+                block_m = 4 if ctx.top_k == 8 else 8
                 block_h = 256
                 _fused_router_bwd_dx_tile_kernel[(triton.cdiv(n_rows, block_m), triton.cdiv(hidden, block_h))](
                     dw_c,
@@ -388,3 +410,5 @@ def warm_inkling2_router_kernels(
         if supports_fused_inkling2_router(x, w, b, top_k=top_k, n_group=1, norm_topk_prob=True):
             _, weights = fused_inkling2_topk_router(x, w, b, top_k=top_k, route_scale=1.0)
             torch.autograd.grad(weights.sum(), x)
+            with torch.no_grad():
+                fused_inkling2_topk_router(x, w, b, top_k=top_k, route_scale=1.0)

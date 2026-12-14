@@ -16,6 +16,7 @@ import triton
 import triton.language as tl
 from torch.autograd import Function
 from torch.cuda import get_device_capability
+from triton.tools.tensor_descriptor import TensorDescriptor
 
 from halo.env import env_flag
 from halo.kernels.attention_sink_scale import fused_attention_sink_scale_transpose
@@ -23,6 +24,13 @@ from halo.kernels.inkling2_cudagraph import get_inkling2_graph_cache
 
 _INV_LN2 = tl.constexpr(1.4426950408889634)
 _LN2 = tl.constexpr(0.6931471805599453)
+_PACKED_FWD = (64, 32, 4, 3)
+_PACKED_DQ = (64, 32, 4, 3)
+_PACKED_DKDV = (64, 64, 4, 2)
+_LONG_FWD = (128, 64, 8, 3)
+_LONG_DQ = (128, 64, 8, 3)
+_LONG_DKDV = (64, 128, 8, 3)
+_MERGE_BLOCK_M = 64
 
 _fa4_available: bool | None = None
 _fa4_fwd = None
@@ -127,6 +135,9 @@ def _can_use_fa3_hybrid(
 
 
 def _get_proj_rev(proj: torch.Tensor) -> torch.Tensor:
+    # A cache hit would bake a stale projection into replay if the graph input changes.
+    if torch.cuda.is_current_stream_capturing():
+        return proj.flip(-1).contiguous()
     key = id(proj)
     ver = proj._version
     hit = _proj_rev_cache.get(key)
@@ -135,21 +146,34 @@ def _get_proj_rev(proj: torch.Tensor) -> torch.Tensor:
         if ref() is proj and cached_ver == ver:
             return cached
     rev = proj.flip(-1).contiguous()
-    if not torch.cuda.is_current_stream_capturing():
-        if len(_proj_rev_cache) >= 64:
-            _proj_rev_cache.clear()
-        _proj_rev_cache[key] = (weakref.ref(proj), ver, rev)
+    if len(_proj_rev_cache) >= 64:
+        _proj_rev_cache.clear()
+    _proj_rev_cache[key] = (weakref.ref(proj), ver, rev)
     return rev
 
 
 @triton.jit
-def _query_tile(ALIGNED_BAND: tl.constexpr):
+def _query_tile(ALIGNED_BAND: tl.constexpr, PACKED: tl.constexpr, GQA_GROUP: tl.constexpr, BLOCK_M: tl.constexpr):
     # The last queries have the most keys. Run their heads together before the short causal prefix,
     # keeping a batch element's tiles adjacent to preserve K/V locality on large batches.
     if ALIGNED_BAND:
-        return tl.num_programs(1) - 1 - tl.program_id(1), tl.program_id(0), tl.program_id(2)
+        tile, head = tl.num_programs(1) - 1 - tl.program_id(1), tl.program_id(0)
     else:
-        return tl.num_programs(0) - 1 - tl.program_id(0), tl.program_id(1), tl.program_id(2)
+        tile, head = tl.num_programs(0) - 1 - tl.program_id(0), tl.program_id(1)
+    rows = tl.arange(0, BLOCK_M)
+    if PACKED:
+        # Adjacent CTAs share a KV head. Each phase packs all three query heads
+        # into at most BLOCK_M/2 tokens relative to its origin, including the seams.
+        tl.static_assert(GQA_GROUP == 3)
+        kv = head // 3
+        phase = head % 3 * (BLOCK_M // 4)
+        start = tile * BLOCK_M + phase
+        row = ((rows + phase).to(tl.uint32) // 3).to(tl.int32)
+        h = kv * 3 + rows + phase - row * 3
+        return start, start + row, h, kv, tl.program_id(2)
+    else:
+        start = tile * BLOCK_M
+        return start, start + rows, head, head // GQA_GROUP, tl.program_id(2)
 
 
 class _RelativeFusions(NamedTuple):
@@ -158,15 +182,15 @@ class _RelativeFusions(NamedTuple):
     bwd_bias: bool
 
 
-def _sm90_rel_fa_fusions(batch: int, seq_len: int, window_left: int | None, use_fa3: bool) -> _RelativeFusions:
-    # Measured H200 SM90 sweet spots: fused d_rel wins for small B*S<=1024 and all unsplit full layers;
-    # fused forward bias wins through S<=2048; fused backward bias wins at S<=1024 (at S>=2048 it slows dK/dV).
+def _sm90_rel_fa_fusions(
+    batch: int, seq_len: int, window_left: int | None, use_fa3: bool, *, packed: bool = False
+) -> _RelativeFusions:
     small = batch * seq_len <= 1024
     full_local = window_left is None and not use_fa3
     return _RelativeFusions(
-        env_flag("HALO_SM90_REL_FA_FUSED_BIAS", small or (full_local and seq_len <= 2048)),
-        env_flag("HALO_SM90_REL_FA_FUSED_DREL", small or full_local),
-        env_flag("HALO_SM90_REL_FA_FUSED_BWD_BIAS", seq_len <= 1024 and (small or full_local)),
+        env_flag("HALO_SM90_REL_FA_FUSED_BIAS", packed or small or (full_local and seq_len <= 2048)),
+        env_flag("HALO_SM90_REL_FA_FUSED_DREL", packed or small or full_local),
+        env_flag("HALO_SM90_REL_FA_FUSED_BWD_BIAS", packed or (seq_len <= 1024 and (small or full_local))),
     )
 
 
@@ -177,6 +201,38 @@ def _sm90_rel_fa_replay(batch: int, seq_len: int) -> bool:
 def _sm90_rel_fa_fused_tile() -> tuple[int, int, int, int]:
     # A 64-row contraction spans 128 padded diagonals. Limit live scores to 32 columns per CTA.
     return (64, 32, 8, 2) if env_flag("HALO_SM90_REL_FA_FUSED_BM64") else (32, 32, 4, 2)
+
+
+def _supports_packed_band(q: torch.Tensor, k: torch.Tensor, extent: int) -> bool:
+    return q.shape[2] == 3 * k.shape[2] and q.shape[-1] == 128 and extent == 1024
+
+
+def _use_long_band_tiles(batch: int, seq_len: int) -> bool:
+    # Independent batch rows fill the wider WGMMA grid even for short causal prefixes.
+    return seq_len >= 2048 or batch * seq_len >= 4096
+
+
+def _can_stream_tiles(*tensors: torch.Tensor) -> bool:
+    return all(
+        t.dtype == torch.bfloat16 and t.stride(-1) == 1 and t.data_ptr() % 16 == 0
+        and all(s > 0 and s % 8 == 0 for s in t.stride()[:3])
+        for t in tensors
+    )
+
+
+def _stream_tiles(t: torch.Tensor, rows: int) -> TensorDescriptor:
+    # A by-value host tensor map needs neither GPU descriptor construction nor a capture-time allocator.
+    if t.is_contiguous():
+        return TensorDescriptor.from_tensor(t.view(-1, t.shape[2] * t.shape[3]), [rows, t.shape[-1]])
+    return TensorDescriptor.from_tensor(t.transpose(1, 2), [1, 1, rows, t.shape[-1]])
+
+
+@triton.jit
+def _load_tile(desc, b, h, start, seq_len, ROWS: tl.constexpr, DIM: tl.constexpr):
+    if len(desc.shape) == 2:
+        return desc.load([b * seq_len + start, h * DIM])
+    else:
+        return tl.reshape(desc.load([b, h, start, 0]), (ROWS, DIM))
 
 
 def _supports_relative_tiles(
@@ -198,18 +254,63 @@ def _supports_relative_tiles(
 
 @triton.jit
 def _relative_tile(Proj, q_start, k0, EXTENT: tl.constexpr, BLOCK: tl.constexpr):
-    # A QK tile with N <= M spans at most 2*M-1 diagonals. Wrapped columns only affect masked scores.
+    # A tile spans at most 2*BLOCK-1 diagonals. Wrapped columns only affect masked scores.
     col = (k0 - q_start - BLOCK + tl.arange(0, 2 * BLOCK)) & (EXTENT - 1)
+    if EXTENT >= 8:
+        col = tl.max_contiguous(tl.multiple_of(col, 8), 8)
     return tl.load(Proj + tl.arange(0, 16)[:, None] * EXTENT + col[None, :])
 
 
 @triton.jit
-def _relative_bias(rel, proj, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    tl.static_assert(BLOCK_N <= BLOCK_M)
-    diagonal = (BLOCK_M - 1 - tl.arange(0, BLOCK_M))[:, None] + tl.arange(0, BLOCK_N)[None, :]
+def _skew_rows(tile, offset, ROWS: tl.constexpr, WIDTH: tl.constexpr):
+    # A row gather lowers to a shuffle/select for every candidate register. Gather across
+    # the CTA instead: one shared-memory exchange, with the row skew in the read address.
+    values = tl.gather(tl.reshape(tile, (tile.numel,)), tl.reshape(offset, (ROWS * WIDTH,)), axis=0)
+    return tl.reshape(values, (ROWS, WIDTH))
+
+
+@triton.jit
+def _join_panels(lo, hi):
+    return tl.reshape(tl.permute(tl.join(lo, hi), (0, 2, 1)), (lo.shape[0], 2 * lo.shape[1]))
+
+
+@triton.jit
+def _striped_skew(tile, shift, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    # A WGMMA warp writes eight rows of eight BF16s. Keep those 32 words in distinct
+    # banks and factor the row shift so every eight-column panel reuses the same phase.
+    width: tl.constexpr = tile.shape[1]
+    tl.static_assert(width == 2 * BLOCK_N)
+    panels = tl.permute(tl.reshape(tile, (BLOCK_M, width // 8, 8)), (1, 0, 2))
+    n = tl.arange(0, BLOCK_N)[None, :]
+    phase = shift[:, None] + (n & 7)
+    panel = (phase & -8) + (n & -8)
+    offset = tl.arange(0, BLOCK_M)[:, None] * 8 + (phase & 7) + panel * BLOCK_M
+    return _skew_rows(panels, offset, BLOCK_M, BLOCK_N), phase + (n & -8)
+
+
+@triton.jit
+def _relative_bias(rel, proj, rows, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, STRIPED: tl.constexpr = False):
+    width: tl.constexpr = proj.shape[1]
+    shift = -rows + (width // 2 - 1)
     # Match the materialized matmul's BF16 output, not a BF16 accumulation.
     band = tl.dot(rel, proj, out_dtype=tl.float32).to(tl.bfloat16)
-    return tl.gather(band, diagonal, axis=1)
+    if STRIPED:
+        bias, _ = _striped_skew(band, shift, BLOCK_M, BLOCK_N)
+        return bias
+    else:
+        diagonal = shift[:, None] + tl.arange(0, BLOCK_N)[None, :]
+        offset = tl.arange(0, BLOCK_M)[:, None] * width + diagonal
+        return _skew_rows(band, offset, BLOCK_M, BLOCK_N)
+
+
+@triton.jit
+def _mask_band_edge(x, m0, n0, rows, cols, SPAN: tl.constexpr, EXTENT: tl.constexpr):
+    # Descriptor loads cover complete tiles. Only the two edges can cross a diagonal;
+    # packed rows span fewer tokens than the number of rows in the contraction.
+    if (n0 + cols.shape[0] > m0) | (m0 + SPAN > n0 + EXTENT):
+        inside = (rows[:, None] - cols[None, :]).to(tl.uint32) < EXTENT
+        x = tl.where(inside, x, -float("inf"))
+    return x
 
 
 @triton.jit
@@ -254,27 +355,28 @@ def _inkling2_rel_fa_fwd_kernel(
     Proj_ptr=None,
 ):
     """Coalesced Blackwell SM100 relative-bias FlashAttention forward (128x128 tmem=512, skips far-past bias loads)."""
-    pid_m, h, b = _query_tile(ALIGNED_BAND)
-    h_kv = h // GQA_GROUP
-
-    q_start = pid_m * BLOCK_M
-    offs_m = q_start + tl.arange(0, BLOCK_M)
+    packed: tl.constexpr = isinstance(K_ptr, tl.tensor_descriptor)
+    span: tl.constexpr = BLOCK_M // 2 if packed else BLOCK_M
+    q_start, offs_m, h, h_kv, b = _query_tile(ALIGNED_BAND, packed, GQA_GROUP, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM)
     q_mask = tl.full([BLOCK_M], True, tl.int1) if ALIGNED_BAND else offs_m < seq_len
 
     q = tl.load(
-        Q_ptr + b * stride_qb + h * stride_qh + offs_m[:, None] * stride_qs + offs_d[None, :],
+        Q_ptr + b * stride_qb + (h * stride_qh + offs_m * stride_qs)[:, None] + offs_d[None, :],
         mask=q_mask[:, None],
         other=0.0,
     )
 
-    k_base = K_ptr + b * stride_kb + h_kv * stride_kh
-    v_base = V_ptr + b * stride_vb + h_kv * stride_vh
-    pb_base = PB_rev_ptr + b * stride_pbb + h * stride_pbh
+    if not packed:
+        k_base = K_ptr + b * stride_kb + h_kv * stride_kh
+        v_base = V_ptr + b * stride_vb + h_kv * stride_vh
     if Proj_ptr is not None:
-        rel = tl.load(pb_base + offs_m[:, None] * stride_pbq + tl.arange(0, 16)[None, :])
+        rel_rows = b * stride_pbb + h * stride_pbh + offs_m * stride_pbq
+        rel = tl.load(PB_rev_ptr + rel_rows[:, None] + tl.arange(0, 16)[None, :])
+    else:
+        pb_base = PB_rev_ptr + b * stride_pbb + h * stride_pbh
 
-    kv_end = tl.minimum(q_start + BLOCK_M, seq_len)
+    kv_end = tl.minimum(q_start + span, seq_len)
     kv_start = tl.maximum(0, q_start - WINDOW + 1) // BLOCK_N * BLOCK_N if WINDOW > 0 else 0
 
     bias_start = tl.maximum(kv_start, (tl.maximum(0, q_start - EXTENT + 1) // BLOCK_N) * BLOCK_N)
@@ -308,35 +410,50 @@ def _inkling2_rel_fa_fwd_kernel(
             m_i = m_ij
 
     # Loop 2: near-band blocks with 128-bit coalesced PB_rev loads.
+    if packed:
+        bias_start = tl.maximum(q_start - EXTENT, 0)
+        tl.assume(bias_start < kv_end)  # Every complete GQA tile intersects the causal band.
     for k0 in range(bias_start, kv_end, BLOCK_N):
         offs_n = k0 + offs_n_base
         k_valid = tl.full([BLOCK_N], True, tl.int1) if ALIGNED_BAND else offs_n < seq_len
-        k = tl.load(k_base + offs_n[:, None] * stride_ks + offs_d[None, :], mask=k_valid[:, None], other=0.0)
-        s = tl.dot(q, tl.trans(k)) * sm_scale_log2
-        dist = offs_m[:, None] - offs_n[None, :]
-        in_bias = (dist >= 0) & (dist < EXTENT) & q_mask[:, None] & k_valid[None, :]
-        rev_idx = (EXTENT - 1) - dist
+        if packed:
+            k = _load_tile(K_ptr, b, h_kv, k0, seq_len, BLOCK_N, HEAD_DIM)
+        else:
+            k = tl.load(k_base + offs_n[:, None] * stride_ks + offs_d[None, :], mask=k_valid[:, None], other=0.0)
+            s = tl.dot(q, tl.trans(k))
+            dist = offs_m[:, None] - offs_n[None, :]
+            in_bias = (dist >= 0) & (dist < EXTENT) & q_mask[:, None] & k_valid[None, :]
         if Proj_ptr is not None:
-            proj = _relative_tile(Proj_ptr, q_start, k0, EXTENT, BLOCK_M)
-            bias = _relative_bias(rel, proj, BLOCK_M, BLOCK_N)
-            pb = tl.where(in_bias, bias.to(tl.float32), -float("inf"))
+            proj = _relative_tile(Proj_ptr, q_start, k0, EXTENT, span)
+            bias = _relative_bias(rel, proj, offs_m - q_start, BLOCK_M, BLOCK_N, packed and BLOCK_N == 64)
+            if packed:
+                pb = _mask_band_edge(bias, q_start, k0, offs_m, offs_n, span, EXTENT).to(tl.float32)
+                s = tl.dot(q, tl.trans(k))
+            else:
+                pb = tl.where(in_bias, bias.to(tl.float32), -float("inf"))
         else:
             # When the window equals the bias extent the load predicate is also the entire causal mask.
+            rev_idx = (EXTENT - 1) - dist
             missing: tl.constexpr = -float("inf") if ALIGNED_BAND else 0.0
             pb = tl.load(pb_base + offs_m[:, None] * stride_pbq + rev_idx, mask=in_bias, other=missing).to(tl.float32)
-        s = tl.fma(pb, _INV_LN2, s)
+        # Fuse scaling with bias addition, deferring log2 conversion to the max and exp2 operations.
+        score_scale: tl.constexpr = _INV_LN2 if packed else 1.0
+        s = tl.fma(s, sm_scale, pb) if packed else tl.fma(pb, _INV_LN2, s * sm_scale_log2)
         if not ALIGNED_BAND:
             causal_ok = (dist >= 0) & k_valid[None, :]
             if WINDOW > 0:
                 causal_ok = causal_ok & (dist < WINDOW)
             s = tl.where(causal_ok, s, -float("inf"))
-        m_ij = tl.maximum(m_i, tl.max(s, axis=1))
+        m_ij = tl.maximum(m_i, tl.max(s, axis=1) * score_scale)
         m_safe = tl.where(m_ij == -float("inf"), 0.0, m_ij)
-        p = tl.math.exp2(s - m_safe[:, None])
+        p = tl.math.exp2(s * score_scale - m_safe[:, None])
         alpha = tl.where(m_i == -float("inf"), 0.0, tl.math.exp2(m_i - m_safe))
         l_i = l_i * alpha + tl.sum(p, axis=1)
         acc = acc * alpha[:, None]
-        v = tl.load(v_base + offs_n[:, None] * stride_vs + offs_d[None, :], mask=k_valid[:, None], other=0.0)
+        if packed:
+            v = _load_tile(V_ptr, b, h_kv, k0, seq_len, BLOCK_N, HEAD_DIM)
+        else:
+            v = tl.load(v_base + offs_n[:, None] * stride_vs + offs_d[None, :], mask=k_valid[:, None], other=0.0)
         acc = tl.dot(p.to(v.dtype), v, acc)
         m_i = m_ij
 
@@ -358,7 +475,7 @@ def _inkling2_rel_fa_fwd_kernel(
         out = (acc * inv_l[:, None]).to(Out_ptr.dtype.element_ty)
         lse = m_i * _LN2 + tl.log(l_i)
     tl.store(
-        Out_ptr + b * stride_ob + h * stride_oh + offs_m[:, None] * stride_os + offs_d[None, :],
+        Out_ptr + b * stride_ob + (h * stride_oh + offs_m * stride_os)[:, None] + offs_d[None, :],
         out,
         mask=q_mask[:, None],
     )
@@ -523,6 +640,8 @@ def _merge_fa3_rel_sink_inplace_kernel(
     h = tl.program_id(1).to(tl.int64)
     b = tl.program_id(2).to(tl.int64)
     q_start = pid_m * BLOCK_M
+    if not HAS_SINK:
+        q_start += EXTENT  # The near-only prefix needs no renormalization.
     offs_m = q_start + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM)
     m_mask = offs_m < seq_len
@@ -542,7 +661,7 @@ def _merge_fa3_rel_sink_inplace_kernel(
     else:
         sink = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
 
-    if q_start + BLOCK_M > EXTENT:
+    if not HAS_SINK or q_start + BLOCK_M > EXTENT:
         has_far = m_mask & (offs_m >= EXTENT)
         f_m = tl.maximum(offs_m - EXTENT, 0)
         lse_f = tl.load(
@@ -562,7 +681,7 @@ def _merge_fa3_rel_sink_inplace_kernel(
         lse_tot = m + tl.log(denom)
         inv_d = 1.0 / denom
         out = (en * inv_d)[:, None] * o_n + (ef * inv_d)[:, None] * o_f
-    elif HAS_SINK:
+    else:
         m = tl.maximum(lse_n, sink)
         m_safe = tl.where(m == -float("inf"), 0.0, m)
         en = tl.exp(lse_n - m_safe)
@@ -570,8 +689,6 @@ def _merge_fa3_rel_sink_inplace_kernel(
         denom = en + es
         lse_tot = m + tl.log(denom)
         out = (en / denom)[:, None] * o_n
-    else:
-        return
 
     tl.store(
         O_near_ptr + b * stride_onb + offs_m[:, None] * stride_ons + h * stride_onh + offs_d[None, :],
@@ -615,7 +732,7 @@ def triton_rel_fa_fwd(
             raise ValueError("Fused relative projection needs complete Hopper BF16 rank-16 bands")
         window = extent
 
-    # A full 128x128 band uses fewer registers without descriptors. TMA still helps with partial tiles.
+    # Partial materialized tiles use device descriptors. Packed tiles below use host maps even in capture.
     aligned_band = major == 9 and window == extent and window > 0 and seq_len % 128 == 0
     es = q_bshd.element_size()
     use_tma = (
@@ -689,7 +806,13 @@ def triton_rel_fa_fwd(
         )
         return out_bshd, lse
 
-    if factor_proj is not None:
+    packed = (
+        factor_proj is not None and _supports_packed_band(q_bshd, k_bshd, extent)
+        and env_flag("HALO_SM90_TRITON_TMA_FWD", True) and _can_stream_tiles(k_bshd, v_bshd)
+    )
+    if packed:
+        bm, bn, nw, ns = _LONG_FWD if _use_long_band_tiles(batch, seq_len) else _PACKED_FWD
+    elif factor_proj is not None:
         bm, bn, nw, ns = _sm90_rel_fa_fused_tile()
     elif major == 9 and window == 0:
         # Zero-spill Hopper SM90 full-attention forward tile (-5% to -19% across S=1k..16k, spills 114->0).
@@ -702,8 +825,8 @@ def triton_rel_fa_fwd(
     query_grid = (num_heads, tiles, batch) if aligned_band else (tiles, num_heads, batch)
     _inkling2_rel_fa_fwd_kernel[query_grid](
         q_bshd,
-        k_bshd,
-        v_bshd,
+        _stream_tiles(k_bshd, bn) if packed else k_bshd,
+        _stream_tiles(v_bshd, bn) if packed else v_bshd,
         pb_rev,
         s_ptr,
         out_bshd,
@@ -766,7 +889,7 @@ def _fa3_disjoint_rel_fa_fwd(
     k_far = k_bshd[:, :-extent]
     v_far = v_bshd[:, :-extent]
     descale = None
-    if q_far.dtype == torch.bfloat16 and env_flag("HALO_SM90_FA3_FP8_FWD"):
+    if q_far.dtype == torch.bfloat16 and env_flag("HALO_SM90_FA3_FP8_FWD", seq_len >= 8192):
         # FA3 takes one fp32 descale per batch and KV head, including for grouped queries.
         descale = torch.ones((batch, k_far.shape[2]), device=q_far.device, dtype=torch.float32)
         q_far, k_far, v_far = (x.to(torch.float8_e4m3fn) for x in (q_far, k_far, v_far))
@@ -808,7 +931,8 @@ def _fa3_disjoint_rel_fa_fwd(
     has_sink = sinks is not None and sink_strides is not None
     s_ptr = sinks if has_sink else lse_near
     sb, sh, sl = sink_strides if has_sink and sink_strides is not None else (0, 0, 0)
-    _merge_fa3_rel_sink_inplace_kernel[(triton.cdiv(seq_len, 16), num_heads, batch)](
+    merge_rows = seq_len if has_sink else seq_len - extent
+    _merge_fa3_rel_sink_inplace_kernel[(triton.cdiv(merge_rows, _MERGE_BLOCK_M), num_heads, batch)](
         o_near,
         lse_near,
         o_far,
@@ -830,7 +954,7 @@ def _fa3_disjoint_rel_fa_fwd(
         seq_len,
         EXTENT=extent,
         HEAD_DIM=head_dim,
-        BLOCK_M=16,
+        BLOCK_M=_MERGE_BLOCK_M,
         HAS_SINK=has_sink,
         num_warps=4,
     )
@@ -885,8 +1009,8 @@ def _rel_fa_bwd_preprocess_kernel(
 def _relative_kv_bias(rel_base, stride_m, Proj, m0, n0, EXTENT: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     rows = m0 + tl.arange(0, BLOCK_M)
     rel = tl.load(rel_base + rows[:, None] * stride_m + tl.arange(0, 16)[None, :])
-    proj = _relative_tile(Proj, m0, n0, EXTENT, BLOCK_M)
-    return _relative_bias(rel, proj, BLOCK_M, BLOCK_N)
+    proj = _relative_tile(Proj, m0, n0, EXTENT, max(BLOCK_M, BLOCK_N))
+    return _relative_bias(rel, proj, tl.arange(0, BLOCK_M), BLOCK_M, BLOCK_N)
 
 
 @triton.jit
@@ -970,24 +1094,31 @@ def _rel_fa_bwd_dkdv_kernel(
     bias_span_aligned = ((BLOCK_N + EXTENT - 2 + BLOCK_M) // BLOCK_M) * BLOCK_M
     loop1_end = tl.minimum(m_end, n0 + bias_span_aligned)
 
+    stream_q: tl.constexpr = isinstance(Q_ptr, tl.tensor_descriptor)
     for g in range(GQA_GROUP):
+        if stream_q:
+            tl.assume(m_start < loop1_end)  # Even the last full key tile has matching queries.
         h = h_kv * GQA_GROUP + g
-        q_base = Q_ptr + b * stride_qb + h * stride_qh
-        do_base = dOut_ptr + b * stride_dob + h * stride_doh
+        if not stream_q:
+            q_base = Q_ptr + b * stride_qb + h * stride_qh
+            do_base = dOut_ptr + b * stride_dob + h * stride_doh
         pb_base = PB_rev_ptr + b * stride_pbb + h * stride_pbh
         lse_base = Lse_ptr + b * stride_lb + h * stride_lh
         delta_base = Delta_ptr + b * stride_deltab + h * stride_deltah
 
-        for m0 in range(m_start, loop1_end, BLOCK_M):
+        # Hoisting one skew address per score competes with the two FP32 accumulators.
+        # A zero-based induction variable shortens the four-warp tile's address live ranges.
+        origin = m_start if stream_q and BLOCK_N == BLOCK_M else 0
+        for offset in tl.range(m_start - origin, loop1_end - origin, BLOCK_M, disable_licm=stream_q):
+            m0 = origin + offset
             offs_m = m0 + offs_m_base
             m_mask = tl.full([BLOCK_M], True, tl.int1) if ALIGNED_BAND else offs_m < seq_len
-            q = tl.load(q_base + offs_m[:, None] * stride_qs + offs_d[None, :], mask=m_mask[:, None], other=0.0)
-            do = tl.load(do_base + offs_m[:, None] * stride_dos + offs_d[None, :], mask=m_mask[:, None], other=0.0)
-            lse = tl.load(lse_base + offs_m, mask=m_mask, other=0.0)
-            delta = tl.load(delta_base + offs_m, mask=m_mask, other=0.0)
-
-            sT = tl.dot(k, tl.trans(q)) * sm_scale_log2
-            # Coalesced [BLOCK_M, BLOCK_N] load along unit-stride rev_idx, then in-register transpose (diff=0.0).
+            if stream_q:
+                q = _load_tile(Q_ptr, b, h, m0, seq_len, BLOCK_M, HEAD_DIM)
+                do = _load_tile(dOut_ptr, b, h, m0, seq_len, BLOCK_M, HEAD_DIM)
+            else:
+                q = tl.load(q_base + offs_m[:, None] * stride_qs + offs_d[None, :], mask=m_mask[:, None], other=0.0)
+                do = tl.load(do_base + offs_m[:, None] * stride_dos + offs_d[None, :], mask=m_mask[:, None], other=0.0)
             dist_mn = offs_m[:, None] - offs_n[None, :]
             causal_mn = (
                 (dist_mn >= 0) & (dist_mn < WINDOW) & m_mask[:, None] & n_mask[None, :]
@@ -996,19 +1127,40 @@ def _rel_fa_bwd_dkdv_kernel(
             )
             in_bias_mn = causal_mn & (dist_mn < EXTENT)
             rev_idx_mn = (EXTENT - 1) - dist_mn
-            if Proj_ptr is not None:
+            if stream_q:
+                tl.static_assert(BLOCK_M <= BLOCK_N)
+                # Put the long diagonal dimension first so the 16-wide projection uses WGMMA too.
+                rel = tl.load(pb_base + offs_m[:, None] * stride_pbq + tl.arange(0, 16)[None, :])
+                proj = _relative_tile(Proj_ptr, m0, n0, EXTENT, BLOCK_N)
+                band = tl.dot(tl.trans(proj), tl.trans(rel)).to(tl.bfloat16)
+                # Each lane pair writes adjacent queries. Striping the diagonals into eight-column
+                # panels sends the eight warp rows to distinct banks instead of a 64-B+ stride.
+                band = tl.permute(tl.reshape(band, (2 * BLOCK_N, BLOCK_M // 8, 8)), (1, 0, 2))
+                # Advancing eight queries skips a panel minus eight diagonals. Factor that
+                # stride out so the gather uses immediate offsets, not a register per score.
+                row = (BLOCK_N - 1 + tl.arange(0, BLOCK_N)) * 8
+                col = (offs_m_base // 8) * ((2 * BLOCK_N - 8) * 8) - (offs_m_base % 8) * 7
+                pbT = _skew_rows(band, row[:, None] + col[None, :], BLOCK_N, BLOCK_M).to(tl.float32)
+            elif Proj_ptr is not None:
                 pb_mn = _relative_kv_bias(pb_base, stride_pbq, Proj_ptr, m0, n0, EXTENT, BLOCK_M, BLOCK_N)
             elif ALIGNED_BAND:
                 # Invalid scores are discarded below. Wrap just their addresses into this power-of-two bias row.
                 pb_mn = tl.load(pb_base + offs_m[:, None] * stride_pbq + (rev_idx_mn & (EXTENT - 1)))
             else:
                 pb_mn = tl.load(pb_base + offs_m[:, None] * stride_pbq + rev_idx_mn, mask=in_bias_mn, other=0.0)
-            pbT = tl.trans(pb_mn).to(tl.float32)
+            if not stream_q:
+                pbT = tl.trans(pb_mn).to(tl.float32)
             causal_ok = tl.trans(causal_mn)
-            sT = tl.fma(pbT, _INV_LN2, sT)
-            pT = tl.where(causal_ok, tl.math.exp2(sT - lse[None, :] * _INV_LN2), 0.0)
+            # Consume the wide projection before opening the QK score accumulator.
+            sT = tl.dot(k, tl.trans(q))
+            sT = tl.fma(sT, sm_scale, pbT) if stream_q else tl.fma(pbT, _INV_LN2, sT * sm_scale_log2)
+            # Keep the broadcast operands out of the projection's live range.
+            lse = tl.load(lse_base + offs_m, mask=m_mask, other=0.0)
+            score_scale: tl.constexpr = _INV_LN2 if stream_q else 1.0
+            pT = tl.where(causal_ok, tl.math.exp2(sT * score_scale - lse[None, :] * _INV_LN2), 0.0)
             dv_acc = tl.dot(pT.to(do.dtype), do, dv_acc)
             dpT = tl.dot(v, tl.trans(do))
+            delta = tl.load(delta_base + offs_m, mask=m_mask, other=0.0)
             dsT = pT * (dpT - delta[None, :])
             dk_acc = tl.dot(dsT.to(q.dtype), q, dk_acc)
 
@@ -1245,21 +1397,22 @@ def _rel_fa_bwd_dq_dpb_kernel(
     P_WIDTH: tl.constexpr = 0,
 ):
     """Lock-free Q-centric relative-bias FlashAttention dQ + unit-stride coalesced dPB_rev kernel (0 atomics)."""
-    pid_m, h, b = _query_tile(ALIGNED_BAND)
-    h_kv = h // GQA_GROUP
-
-    q_start = pid_m * BLOCK_M
-    offs_m = q_start + tl.arange(0, BLOCK_M)
+    packed: tl.constexpr = isinstance(K_ptr, tl.tensor_descriptor)
+    span: tl.constexpr = BLOCK_N if packed else BLOCK_M
+    q_start, offs_m, h, h_kv, b = _query_tile(ALIGNED_BAND, packed, GQA_GROUP, BLOCK_M)
+    if packed and BLOCK_M == BLOCK_N:
+        # A square tile's three GQA phases all fit the same key block.
+        q_start = q_start // BLOCK_N * BLOCK_N
     offs_d = tl.arange(0, HEAD_DIM)
     m_mask = tl.full([BLOCK_M], True, tl.int1) if ALIGNED_BAND else offs_m < seq_len
 
     q = tl.load(
-        Q_ptr + b * stride_qb + h * stride_qh + offs_m[:, None] * stride_qs + offs_d[None, :],
+        Q_ptr + b * stride_qb + (h * stride_qh + offs_m * stride_qs)[:, None] + offs_d[None, :],
         mask=m_mask[:, None],
         other=0.0,
     )
     do = tl.load(
-        dOut_ptr + b * stride_dob + h * stride_doh + offs_m[:, None] * stride_dos + offs_d[None, :],
+        dOut_ptr + b * stride_dob + (h * stride_doh + offs_m * stride_dos)[:, None] + offs_d[None, :],
         mask=m_mask[:, None],
         other=0.0,
     )
@@ -1267,29 +1420,35 @@ def _rel_fa_bwd_dq_dpb_kernel(
     delta_ptr = Delta_ptr + b * stride_deltab + h * stride_deltah + offs_m
     if Out_ptr is not None:
         # Complete bands have a contiguous BSHD output. Replay consumes delta only after this kernel.
-        o = tl.load(Out_ptr + ((b * seq_len + offs_m[:, None]) * tl.num_programs(0) + h) * HEAD_DIM + offs_d[None, :])
+        o_rows = (b * seq_len + offs_m) * tl.num_programs(0) + h
+        o = tl.load(Out_ptr + o_rows[:, None] * HEAD_DIM + offs_d[None, :])
         delta = tl.sum(o.to(tl.float32) * do.to(tl.float32), axis=1)
         tl.store(delta_ptr, delta)
     else:
         delta = tl.load(delta_ptr, mask=m_mask, other=0.0)
 
-    k_base = K_ptr + b * stride_kb + h_kv * stride_kh
-    v_base = V_ptr + b * stride_vb + h_kv * stride_vh
-    pb_base = PB_rev_ptr + b * stride_pbb + h * stride_pbh
-    dpb_base = dPB_rev_ptr + b * stride_dpbb + h * stride_dpbh
+    if not packed:
+        k_base = K_ptr + b * stride_kb + h_kv * stride_kh
+        v_base = V_ptr + b * stride_vb + h_kv * stride_vh
+    dpb_rows = b * stride_dpbb + h * stride_dpbh + offs_m * stride_dpbq
     if Factor_proj_ptr is not None:
-        rel = tl.load(pb_base + offs_m[:, None] * stride_pbq + tl.arange(0, 16)[None, :])
+        rel_rows = b * stride_pbb + h * stride_pbh + offs_m * stride_pbq
+        rel = tl.load(PB_rev_ptr + rel_rows[:, None] + tl.arange(0, 16)[None, :])
+    else:
+        pb_base = PB_rev_ptr + b * stride_pbb + h * stride_pbh
     if P_ptr is not None:
         p_row = ((b * tl.num_programs(0) + h) * seq_len + offs_m) * P_WIDTH
 
-    kv_end = tl.minimum(q_start + BLOCK_M, seq_len)
+    kv_end = tl.minimum(q_start + span, seq_len)
     kv_start = tl.maximum(0, q_start - WINDOW + 1) // BLOCK_N * BLOCK_N if WINDOW > 0 else 0
     bias_start = tl.maximum(kv_start, (tl.maximum(0, q_start - EXTENT + 1) // BLOCK_N) * BLOCK_N)
 
     if Proj_ptr is not None:
         dr = tl.zeros((BLOCK_M, 16), tl.float32)
         # Invert the forward diagonal gather. Offset each row of dS before the tensor-core contraction.
-        key = tl.arange(0, 2 * BLOCK_M)[None, :] + tl.arange(0, BLOCK_M)[:, None] - (BLOCK_M - 1)
+        width: tl.constexpr = BLOCK_N if packed else 2 * span
+        key = tl.arange(0, width)[None, :] + (offs_m - q_start)[:, None] - (span - 1)
+        offset = tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + (key & (BLOCK_N - 1))
     dq_acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
     sm_scale_log2 = sm_scale * _INV_LN2
     offs_n_base = tl.arange(0, BLOCK_N)
@@ -1311,49 +1470,89 @@ def _rel_fa_bwd_dq_dpb_kernel(
             ds = p * (dp - delta[:, None])
             dq_acc = tl.dot(ds.to(k.dtype), k, dq_acc)
 
+    if packed:
+        bias_start = tl.maximum(q_start - EXTENT, 0)
+        # Every packed tile contains a causal diagonal. A zero-trip exit would initialize
+        # accumulators between WGMMA commit and wait, forcing ptxas to serialize every MMA.
+        tl.assume(bias_start < kv_end)
+    wide: tl.constexpr = packed and BLOCK_N == 64
     for k0 in range(bias_start, kv_end, BLOCK_N):
         offs_n = k0 + offs_n_base
         k_valid = tl.full([BLOCK_N], True, tl.int1) if ALIGNED_BAND else offs_n < seq_len
-        k = tl.load(k_base + offs_n[:, None] * stride_ks + offs_d[None, :], mask=k_valid[:, None], other=0.0)
-        v = tl.load(v_base + offs_n[:, None] * stride_vs + offs_d[None, :], mask=k_valid[:, None], other=0.0)
-        s = tl.dot(q, tl.trans(k)) * sm_scale_log2
-        dist = offs_m[:, None] - offs_n[None, :]
-        causal_ok = (
-            (dist >= 0) & (dist < WINDOW) & m_mask[:, None] & k_valid[None, :]
-            if WINDOW > 0
-            else (dist >= 0) & m_mask[:, None] & k_valid[None, :]
-        )
-        in_bias = causal_ok & (dist < EXTENT)
-        rev_idx = (EXTENT - 1) - dist
+        if packed:
+            k = _load_tile(K_ptr, b, h_kv, k0, seq_len, BLOCK_N, HEAD_DIM)
+            v = _load_tile(V_ptr, b, h_kv, k0, seq_len, BLOCK_N, HEAD_DIM)
+        else:
+            k = tl.load(k_base + offs_n[:, None] * stride_ks + offs_d[None, :], mask=k_valid[:, None], other=0.0)
+            v = tl.load(v_base + offs_n[:, None] * stride_vs + offs_d[None, :], mask=k_valid[:, None], other=0.0)
+        if not wide:
+            s = tl.dot(q, tl.trans(k))
+        edge_only: tl.constexpr = packed and not wide and Factor_proj_ptr is not None and P_ptr is None
+        if not edge_only:
+            dist = offs_m[:, None] - offs_n[None, :]
+            causal_ok = (
+                (dist >= 0) & (dist < WINDOW) & m_mask[:, None] & k_valid[None, :]
+                if WINDOW > 0
+                else (dist >= 0) & m_mask[:, None] & k_valid[None, :]
+            )
+            in_bias = causal_ok & (dist < EXTENT)
+            rev_idx = (EXTENT - 1) - dist
         missing: tl.constexpr = -float("inf") if ALIGNED_BAND else 0.0
         if Factor_proj_ptr is not None:
-            proj = _relative_tile(Factor_proj_ptr, q_start, k0, EXTENT, BLOCK_M)
-            bias = _relative_bias(rel, proj, BLOCK_M, BLOCK_N)
-            pb = tl.where(in_bias, bias.to(tl.float32), missing)
+            proj = _relative_tile(Factor_proj_ptr, q_start, k0, EXTENT, span)
+            bias = _relative_bias(rel, proj, offs_m - q_start, BLOCK_M, BLOCK_N, wide)
+            if edge_only:
+                pb = _mask_band_edge(bias, q_start, k0, offs_m, offs_n, span, EXTENT).to(tl.float32)
+            else:
+                # On the wide tile, consume the projection before opening QK, then mask P.
+                pb = bias.to(tl.float32) if wide else tl.where(in_bias, bias.to(tl.float32), missing)
         else:
             pb = tl.load(pb_base + offs_m[:, None] * stride_pbq + rev_idx, mask=in_bias, other=missing).to(tl.float32)
-        s = tl.fma(pb, _INV_LN2, s)
-        p = tl.math.exp2(s - lse_log2[:, None])
-        if not ALIGNED_BAND:
+        if wide:
+            # Finish dP before opening QK so its WGMMA doesn't constrain softmax register allocation.
+            dp = tl.dot(do, tl.trans(v))
+            s = tl.dot(q, tl.trans(k))
+        if packed:
+            s = tl.fma(s, sm_scale, pb)
+            p = tl.math.exp2(tl.fma(s, _INV_LN2, -lse_log2[:, None]))
+        else:
+            s = tl.fma(pb, _INV_LN2, s * sm_scale_log2)
+            p = tl.math.exp2(s - lse_log2[:, None])
+        if not edge_only and (wide or not ALIGNED_BAND):
             p = tl.where(causal_ok, p, 0.0)
         if P_ptr is not None:
             tl.store(P_ptr + p_row[:, None] + (P_WIDTH - 1 - dist), p, mask=in_bias)
-        dp = tl.dot(do, tl.trans(v))
+        if not wide:
+            dp = tl.dot(do, tl.trans(v))
         ds = p * (dp - delta[:, None])
         if Proj_ptr is not None:
             if Factor_proj_ptr is None:
                 proj = _relative_tile(Proj_ptr, q_start, k0, EXTENT, BLOCK_M)
-            shifted = tl.gather(ds.to(tl.bfloat16), key & (BLOCK_N - 1), axis=1)
-            band = tl.where((key >= 0) & (key < BLOCK_N), shifted, 0.0).to(tl.bfloat16)
+            if wide:
+                # Mirror dS in the projection's existing shared scratch. The inverse skew then
+                # uses immediate panel offsets instead of keeping 32 wrapped addresses live.
+                x = ds.to(tl.bfloat16)
+                shifted, unwrapped = _striped_skew(_join_panels(x, x), offs_m - q_start + 1, BLOCK_M, BLOCK_N)
+                key = unwrapped - BLOCK_N
+            else:
+                shifted = _skew_rows(ds.to(tl.bfloat16), offset, BLOCK_M, width)
+            if packed:
+                # Each wrapped derivative belongs to exactly one half of the projection.
+                tl.static_assert(BLOCK_M == BLOCK_N or BLOCK_M == 2 * BLOCK_N)
+                lo = tl.where(key >= 0, shifted, 0.0).to(tl.bfloat16)
+                hi = tl.where(key >= 0, 0.0, shifted).to(tl.bfloat16)
+                band = _join_panels(lo, hi)
+            else:
+                band = tl.where((key >= 0) & (key < BLOCK_N), shifted, 0.0).to(tl.bfloat16)
             dr = tl.dot(band, tl.trans(proj), dr)
         elif NEED_DPB:
-            tl.store(dpb_base + offs_m[:, None] * stride_dpbq + rev_idx, ds, mask=in_bias)
+            tl.store(dPB_rev_ptr + dpb_rows[:, None] + rev_idx, ds, mask=in_bias)
         dq_acc = tl.dot(ds.to(k.dtype), k, dq_acc)
 
     if Proj_ptr is not None:
-        tl.store(dpb_base + offs_m[:, None] * stride_dpbq + tl.arange(0, 16)[None, :], dr)
+        tl.store(dPB_rev_ptr + dpb_rows[:, None] + tl.arange(0, 16)[None, :], dr)
     tl.store(
-        dQ_ptr + b * stride_dqb + h * stride_dqh + offs_m[:, None] * stride_dqs + offs_d[None, :],
+        dQ_ptr + b * stride_dqb + (h * stride_dqh + offs_m * stride_dqs)[:, None] + offs_d[None, :],
         (dq_acc * sm_scale).to(dQ_ptr.dtype.element_ty),
         mask=m_mask[:, None],
     )
@@ -1500,20 +1699,34 @@ def _triton_rel_fa_bwd_impl(
         else:
             p_replay = pb_rev.new_empty(band_shape)
     nw_dq = nw_bwd
-    if factor_proj is not None or rel_grad is not None:
+    packed = (
+        factor_proj is not None and rel_grad is not None and not replay
+        and _supports_packed_band(q_bshd, k_bshd, extent) and _can_stream_tiles(k_bshd, v_bshd)
+    )
+    stream_q = packed and _can_stream_tiles(q_bshd, dout_bshd)
+    if packed:
+        long_band = _use_long_band_tiles(batch, seq_len)
+        bm_dq, bn_dq, nw_dq, ns_dq = _LONG_DQ if long_band else _PACKED_DQ
+        if stream_q:
+            bm_dkdv, bn_dkdv, nw_bwd, ns_dkdv = _LONG_DKDV if long_band else _PACKED_DKDV
+        else:
+            # Without TMA the Q/dO pointers need a second warpgroup to avoid spills.
+            bm_dkdv, bn_dkdv, nw_bwd, ns_dkdv = 64, 64, 8, 2
+    elif factor_proj is not None or rel_grad is not None:
         bm_dq, bn_dq, nw_dq, ns_dq = _sm90_rel_fa_fused_tile()
         if factor_proj is not None and not replay:
             bm_dkdv, bn_dkdv, nw_bwd, ns_dkdv = bm_dq, bn_dq, nw_dq, ns_dq
     num_n_tiles = triton.cdiv(seq_len, bn_dkdv)
     split_gqa = (
         major == 9
+        and not packed
         and allow_split_gqa
         and gqa_group > 1
         and batch * num_n_tiles * num_kv_heads <= 160
         and env_flag("HALO_SM90_SPLIT_GQA_DKDV", True)
     )
 
-    fuse_delta = replay and not has_dlse and out_bshd.is_contiguous()
+    fuse_delta = (replay or packed) and not has_dlse and out_bshd.is_contiguous()
     if not fuse_delta:
         _rel_fa_bwd_preprocess_kernel[(triton.cdiv(seq_len, bm_pre), num_heads, batch)](
             out_bshd,
@@ -1545,8 +1758,8 @@ def _triton_rel_fa_bwd_impl(
     query_grid = (num_heads, tiles, batch) if aligned_band else (tiles, num_heads, batch)
     _rel_fa_bwd_dq_dpb_kernel[query_grid](
         q_bshd,
-        k_bshd,
-        v_bshd,
+        _stream_tiles(k_bshd, bn_dq) if packed else k_bshd,
+        _stream_tiles(v_bshd, bn_dq) if packed else v_bshd,
         pb_rev,
         dout_bshd,
         lse,
@@ -1667,11 +1880,11 @@ def _triton_rel_fa_bwd_impl(
         # start first, and pipeline the unmasked Q/dO loads one stage further on complete bands.
         grid = (num_kv_heads, batch, num_n_tiles) if wrap_band else (num_n_tiles, num_kv_heads, batch)
         _rel_fa_bwd_dkdv_kernel[grid](
-            q_bshd,
+            _stream_tiles(q_bshd, bm_dkdv) if stream_q else q_bshd,
             k_bshd,
             v_bshd,
             pb_rev,
-            dout_bshd,
+            _stream_tiles(dout_bshd, bm_dkdv) if stream_q else dout_bshd,
             lse,
             delta,
             dk,
@@ -1823,9 +2036,8 @@ def _fa3_disjoint_rel_fa_bwd(
         False,
         0,
     )
-    dq[:, extent:].add_(dq_f)
-    dk[:, :-extent].add_(dk_f)
-    dv[:, :-extent].add_(dv_f)
+    # Fuse the three adds for dense slices (including single-row BSHD batches).
+    torch._foreach_add_([dq[:, extent:], dk[:, :-extent], dv[:, :-extent]], [dq_f, dk_f, dv_f])
     del dq_f, dk_f, dv_f, lse_far
     return dq, dk, dv, dpb_rev, delta
 
@@ -2014,6 +2226,22 @@ def warm_inkling2_fa4_kernels(device: torch.device, dtype: torch.dtype, num_head
             pb_a = torch.zeros((1, num_heads, 128, 1024), device=device, dtype=dtype)
             out, lse = triton_rel_fa_fwd(q_a, k_a, k_a, pb_a, 128**-0.5, 1023, sinks=sinks, sink_strides=s_strides)
             triton_rel_fa_fwd(q_a, k_a, k_a, pb_a, 128**-0.5, 1023)
+            if dtype == torch.bfloat16 and _supports_packed_band(q_a, k_a, 1024):
+                proj = q_a.new_zeros((16, 1024))
+                for length in (128, 2048):
+                    qp = q_a.new_zeros((1, length, num_heads, 128))
+                    kp = k_a.new_zeros((1, length, num_kv_heads, 128))
+                    rel = q_a.new_zeros((1, length, num_heads, 16)).transpose(1, 2)
+                    token_sinks = q_a.new_zeros((1, length, num_heads)).transpose(1, 2)
+                    triton_rel_fa_fwd(qp, kp, kp, rel, 128**-0.5, 1023, factor_proj=proj)
+                    packed_out, packed_lse = triton_rel_fa_fwd(
+                        qp, kp, kp, rel, 128**-0.5, 1023, factor_proj=proj,
+                        sinks=token_sinks, sink_strides=token_sinks.stride(),
+                    )
+                    _triton_rel_fa_bwd_impl(
+                        qp, kp, kp, rel, packed_out, packed_out, packed_lse, None, 128**-0.5, 1023,
+                        factor_proj=proj, rel_grad=(proj, torch.empty_like(rel, memory_format=torch.contiguous_format)),
+                    )
             for dpb_dt in (dtype, torch.float32):
                 _triton_rel_fa_bwd_impl(
                     q_a, k_a, k_a, pb_a, out, out, lse, None, 128**-0.5, 1023,
@@ -2033,16 +2261,18 @@ def warm_inkling2_fa4_kernels(device: torch.device, dtype: torch.dtype, num_head
             triton_rel_fa_fwd(q_t, k_t, k_t, pb_t, 128**-0.5, 1023, sinks=sinks, sink_strides=s_strides)
             triton_rel_fa_fwd(q_t, k_t, k_t, pb_t, 128**-0.5, 1023)
             if _load_fa3() and env_flag("HALO_SM90_FA3_HYBRID", True):
-                o_w = torch.zeros((1, 32, num_heads, 128), device=device, dtype=dtype)
-                l_w = torch.zeros((1, num_heads, 32), device=device, dtype=torch.float32)
-                o_f = torch.zeros((1, 16, num_heads, 128), device=device, dtype=dtype)
-                l_f = torch.zeros((1, num_heads, 16), device=device, dtype=torch.float32)
-                _merge_fa3_rel_sink_inplace_kernel[(2, num_heads, 1)](
-                    o_w, l_w, o_f, l_f, sinks,
-                    o_w.stride(0), o_w.stride(1), o_w.stride(2), l_w.stride(0), l_w.stride(1),
-                    o_f.stride(0), o_f.stride(1), o_f.stride(2), l_f.stride(0), l_f.stride(1),
-                    0, 1, 0, 32, EXTENT=1024, HEAD_DIM=128, BLOCK_M=16, HAS_SINK=True, num_warps=4,
-                )
+                o_w = q_a.new_zeros((1, 1024 + _MERGE_BLOCK_M, num_heads, 128))
+                l_w = lse.new_zeros((1, num_heads, o_w.shape[1]))
+                o_f = q_a.new_zeros((1, _MERGE_BLOCK_M, num_heads, 128))
+                l_f = lse.new_zeros((1, num_heads, _MERGE_BLOCK_M))
+                for has_sink in (True, False):
+                    rows = o_w.shape[1] if has_sink else _MERGE_BLOCK_M
+                    _merge_fa3_rel_sink_inplace_kernel[(rows // _MERGE_BLOCK_M, num_heads, 1)](
+                        o_w, l_w, o_f, l_f, sinks if has_sink else l_w,
+                        *o_w.stride()[:3], *l_w.stride()[:2], *o_f.stride()[:3], *l_f.stride()[:2],
+                        0, int(has_sink), 0, o_w.shape[1], EXTENT=1024, HEAD_DIM=128,
+                        BLOCK_M=_MERGE_BLOCK_M, HAS_SINK=has_sink, num_warps=4,
+                    )
 
 
 def supports_inkling2_fa4(
@@ -2461,7 +2691,9 @@ class _Inkling2FA4FactorizedSinkFunction(Function):
         sinks_view, shared, sink_strides = sink_info
         proj_rev = _get_proj_rev(proj)
         use_fa3 = _can_use_fa3_hybrid(q_bshd, k_bshd, v_bshd, proj_rev.shape[-1], window_left)
-        ctx.fusions = _sm90_rel_fa_fusions(batch, seq_len, window_left, use_fa3)
+        ctx.fusions = _sm90_rel_fa_fusions(
+            batch, seq_len, window_left, use_fa3, packed=_supports_packed_band(q_bshd, k_bshd, proj_rev.shape[-1])
+        )
         fuse_bias = ctx.fusions.bias and _supports_relative_tiles(
             q_bshd, rel_bhsd, proj_rev, window_left, use_fa3
         )

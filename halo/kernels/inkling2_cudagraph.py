@@ -26,7 +26,7 @@ _B300_HBM_BYTES_FLOOR = 240 * (1024**3)
 
 
 def max_backbone_graph_tokens(device: torch.device | int | str | None = None) -> int:
-    """Device-HBM-aware token ceiling for full-backbone CUDA Graph capture (16k on H200/B300, 12k on B200)."""
+    """Device-HBM-aware token ceiling for full-backbone CUDA Graph capture (20k H200, 16k B300, 12k B200)."""
     override = env_int("HALO_INKLING2_CUDAGRAPH_MAX_TOKENS", None)
     if override is not None:
         return max(0, int(override))
@@ -40,7 +40,7 @@ def max_backbone_graph_tokens(device: torch.device | int | str | None = None) ->
             if total_bytes >= _B200_HBM_BYTES_FLOOR:
                 return 12288
             if major == 9 and total_bytes >= _H200_HBM_BYTES_FLOOR:
-                return 16384
+                return 20480
     return _DEFAULT_MAX_BACKBONE_GRAPH_TOKENS
 
 
@@ -102,6 +102,19 @@ class StaticLayerGraphCache:
     def make_key(self, owner_id: int, call_idx: int, tensor_args: tuple[torch.Tensor, ...]) -> tuple[Any, ...]:
         return (owner_id, call_idx, tuple(_tensor_signature(t) for t in tensor_args))
 
+    def try_replay(self, key: tuple[Any, ...], tensor_args: tuple[torch.Tensor, ...]) -> torch.Tensor | None:
+        """Replay an eligible signature without rebuilding the model's capture plan."""
+        if key in self._graphs:
+            try:
+                return self._graphs[key](*tensor_args)
+            except torch.cuda.OutOfMemoryError as exc:
+                logger.warning("Inkling 2 CUDA Graph replay OOM for %s; falling back to eager: %s", key[:2], str(exc))
+            del self._graphs[key]
+            self._failed_keys.add(key)
+            gc.collect()
+            torch.cuda.empty_cache()
+        return None
+
     def run_or_capture(
         self,
         key: tuple[Any, ...],
@@ -110,6 +123,7 @@ class StaticLayerGraphCache:
         call_fn: Callable[..., torch.Tensor],
         *,
         skip_first_step: bool = False,
+        minimum_free_bytes: int = 0,
     ) -> torch.Tensor:
         """Replay a captured CUDA Graph for ``key``, capture on first eligible call, or fall back to eager."""
         if (
@@ -118,13 +132,14 @@ class StaticLayerGraphCache:
             or not tensor_args
             or not all(t.is_cuda for t in tensor_args)
             or torch.compiler.is_compiling()
-            or key in self._failed_keys
         ):
             return call_fn(*tensor_args)
 
-        graphed = self._graphs.get(key)
-        if graphed is not None:
-            return graphed(*tensor_args)
+        replayed = self.try_replay(key, tensor_args)
+        if replayed is not None:
+            return replayed
+        if key in self._failed_keys:
+            return call_fn(*tensor_args)
 
         seen = self._seen_counts.get(key, 0)
         self._seen_counts[key] = seen + 1
@@ -147,50 +162,78 @@ class StaticLayerGraphCache:
         if self.max_evictions > 0 and self._evictions >= self.max_evictions:
             return call_fn(*tensor_args)
 
+        self._capturing = True
         try:
-
-            class _CallableWrapper(nn.Module):
-                def __init__(self, target_module: nn.Module, fn: Callable[..., torch.Tensor]):
-                    super().__init__()
-                    self.target_module = target_module
-                    self._fn = fn
-
-                def forward(self, *xs: torch.Tensor) -> torch.Tensor:
-                    with capture_cast_scope():
-                        return self._fn(*xs)
-
-            wrapper = _CallableWrapper(module, call_fn)
-            sample_args = tuple(t.detach().clone().requires_grad_(t.requires_grad) for t in tensor_args)
-            self._capturing = True
-            gc.collect()
-            torch.cuda.synchronize()
-            torch.cuda.empty_cache()
-            autocast_active = torch.is_autocast_enabled("cuda")
-            autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_active else None
-            with torch.amp.autocast("cuda", enabled=autocast_active, dtype=autocast_dtype, cache_enabled=False):
-                graphed = torch.cuda.make_graphed_callables(
-                    wrapper,
-                    sample_args,
-                    num_warmup_iters=self.warmup_iters,
-                    allow_unused_input=True,
-                )
-            self._capturing = False
-            for p in trainable_params:
-                p.grad = None
-            self._graphs[key] = graphed
-            return graphed(*tensor_args)
+            graphed = self._capture(module, tensor_args, call_fn, release_warmup=skip_first_step)
+            if minimum_free_bytes:
+                # Count the private pool as unavailable: FLCE and the optimizer allocate outside it.
+                torch.cuda.empty_cache()
+                free, _ = torch.cuda.mem_get_info(tensor_args[0].device)
+                if free < minimum_free_bytes:
+                    raise torch.cuda.OutOfMemoryError(f"{free} bytes free after capture; need {minimum_free_bytes}")
+            result = graphed(*tensor_args)
         except Exception as exc:
-            self._capturing = False
-            for p in trainable_params:
-                p.grad = None
             logger.warning(
-                "Inkling 2 CUDA Graph capture skipped for key %s (%s); falling back to eager.", key[:2], exc
+                "Inkling 2 CUDA Graph capture skipped for key %s (%s); falling back to eager.", key[:2], str(exc)
             )
             self._failed_keys.add(key)
-            gc.collect()
-            if torch.cuda.is_available():
+            graphed = None
+        else:
+            self._graphs[key] = graphed
+            return result
+        finally:
+            self._capturing = False
+            for p in trainable_params:
+                p.grad = None
+
+        # The exception traceback owns the failed capture's frames, tensors and pool until we leave `except`.
+        gc.collect()
+        torch.cuda.empty_cache()
+        return call_fn(*tensor_args)
+
+    def _capture(self, module, tensor_args, call_fn, *, release_warmup=False):
+        class _CallableWrapper(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.target_module = module
+
+            def parameters(self, recurse: bool = True):
+                # make_graphed_callables passes every listed parameter through Function.apply on each replay.
+                # The graph reads frozen banks at their captured addresses; only trainable weights need edges.
+                return (p for p in super().parameters(recurse) if p.requires_grad)
+
+            def forward(self, *xs: torch.Tensor) -> torch.Tensor:
+                with capture_cast_scope():
+                    return call_fn(*xs)
+
+        gc.collect()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        # Replay writes into these addresses; never alias the caller's live input or embedding storage.
+        sample_args = tuple(t.detach().clone().requires_grad_(t.requires_grad) for t in tensor_args)
+        target = _CallableWrapper()
+        active = torch.is_autocast_enabled("cuda")
+        dtype = torch.get_autocast_dtype("cuda") if active else None
+        with (
+            torch.cuda.stream(torch.cuda.current_stream()),
+            torch.amp.autocast("cuda", enabled=active, dtype=dtype, cache_enabled=False),
+        ):
+            if release_warmup:
+                # Keep the last warmup output and parameter gradients out of the private pool's lifetime.
+                stream = torch.cuda.Stream(device=sample_args[0].device)
+                stream.wait_stream(torch.cuda.current_stream())
+                inputs = tuple(t for t in (*sample_args, *target.parameters()) if t.requires_grad)
+                with torch.cuda.stream(stream):
+                    for _ in range(self.warmup_iters):
+                        output = target(*sample_args)
+                        torch.autograd.grad(output, inputs, torch.ones_like(output), allow_unused=True)
+                        del output
+                stream.synchronize()
+                gc.collect()
                 torch.cuda.empty_cache()
-            return call_fn(*tensor_args)
+            return torch.cuda.make_graphed_callables(
+                target, sample_args, num_warmup_iters=0 if release_warmup else self.warmup_iters, allow_unused_input=True
+            )
 
 
 _global_graph_cache = StaticLayerGraphCache()

@@ -2,6 +2,7 @@
 """Fused block attention residual kernel contract: exact analytical forward and backward equations (including zero
 finished blocks, multi-query and mixed dtypes), finite-difference gradcheck, input validation and CUDA/env dispatch."""
 
+import ctypes
 from types import SimpleNamespace
 from unittest import mock
 
@@ -15,7 +16,7 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
     Inkling2LoopTextModel,
 )
 
-from halo.kernels import block_residual
+from halo.kernels import block_residual, sm90_res_mg_cuda
 from halo.kernels.block_residual import _validate_inputs
 from halo.models.families import inkling2 as inkling2_family
 from halo.models.families.inkling2 import (
@@ -364,6 +365,105 @@ def test_block_residual_skip_and_boundary_match_separate_add(append, dtype):
         grads = torch.autograd.grad((out, skip), sources, (dy, ds))
         for got, ref in zip((out, *grads), (y, *expected), strict=True):
             torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("queries", [1, 3, 4])
+def test_sm90_residual_all_dot_tiles_and_mixed_precision(queries):
+    if sm90_res_mg_cuda.load_kernels(torch.device("cuda")) is None:
+        pytest.skip("Native Inkling kernels unavailable")
+    torch.manual_seed(981 + queries)
+    rows, count, width = 17, 16, 2304
+    blocks = torch.randn(rows, count, width, device="cuda", dtype=torch.bfloat16)[:, 1:]
+    partial = torch.randn(rows, width, device="cuda")
+    query = torch.randn(queries, width, device="cuda", dtype=torch.bfloat16)
+    weights = torch.empty(rows, count, queries, device="cuda")
+    inv = torch.empty(rows, count, device="cuda")
+    out = torch.empty(rows, queries, width, device="cuda")
+    grad = torch.randn_like(out)
+    db, dp = torch.empty_like(blocks), torch.empty_like(partial)
+    native = sm90_res_mg_cuda.try_residual(blocks, partial, query, None, out, weights, inv, 1e-6)
+    assert native == (queries != 1)
+    if not native:
+        # The CUDA backward consumes the two-warp Triton forward's saved softmax and RMS.
+        out = block_residual.fused_block_attention_residual(blocks, partial.requires_grad_(), query, 1e-6)
+        weights, inv = out.grad_fn.saved_tensors[3:5]
+    assert sm90_res_mg_cuda.try_residual(
+        blocks, partial, query, None, None, weights, inv, 1e-6, grad=grad, db=db, dp=dp
+    )
+    b = blocks.float().requires_grad_()
+    p = partial.requires_grad_()
+    ref = _eager_reference(b, p, query.float(), 1e-6)
+    db_ref, dp_ref = torch.autograd.grad(ref, (b, p), grad)
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=2e-5)
+    torch.testing.assert_close(db.float(), db_ref, rtol=1e-2, atol=1e-3)
+    torch.testing.assert_close(dp, dp_ref, rtol=1e-3, atol=2e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(("queries", "count", "dtype"), [(3, 6, torch.float32), (4, 9, torch.bfloat16), (4, 10, torch.float32)])
+def test_staged_residual_replay_matches_direct_reads(queries, count, dtype):
+    device = torch.device("cuda")
+    if sm90_res_mg_cuda.load_kernels(device) is None:
+        pytest.skip("Native Inkling kernels unavailable")
+    sm90_res_mg_cuda.warm_kernels(device)
+    torch.manual_seed(984)
+    rows, width = 17, 2304
+    blocks = torch.randn(rows, count, width, device=device, dtype=torch.bfloat16)[:, 2:]
+    last, partial, skip = torch.randn(3, rows, width, device=device, dtype=blocks.dtype)
+    query = torch.randn(queries, width, device=device, dtype=dtype)
+    grad = torch.randn(rows, queries, width, device=device)
+
+    def run(history, tail):
+        out = torch.empty_like(grad)
+        weights = torch.empty(rows, count, queries, device=device)
+        inv = torch.empty(rows, count, device=device)
+        db, dp, dl = torch.empty_like(history), torch.empty_like(partial), torch.empty_like(tail)
+        assert sm90_res_mg_cuda.try_residual(history, partial, query, tail, out, weights, inv, 1e-6)
+        assert sm90_res_mg_cuda.try_residual(
+            history, partial, query, tail, None, weights, inv, 0.0, grad=grad, db=db, dp=dp, dl=dl, skip=skip,
+        )
+        return out, weights, inv, db, dp, dl
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        staged = run(blocks, last)
+    last.neg_()
+    graph.replay()
+    # Widening the same values bypasses the packed history without changing the reduction tree.
+    direct = run(blocks.float(), last.float())
+    for got, ref in zip(staged, direct, strict=True):
+        assert torch.equal(got.view(torch.int16), ref.to(got.dtype).view(torch.int16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_q1_two_warp_saved_statistics_and_boundary_block():
+    mod = sm90_res_mg_cuda.load_kernels(torch.device("cuda"))
+    if mod is None:
+        pytest.skip("Native Inkling kernels unavailable")
+    torch.manual_seed(803)
+    rows, count, width = 1024, 9, 2304
+    blocks = torch.randn(rows, count, width, device="cuda", dtype=torch.bfloat16)[:, 2:]
+    last = torch.randn(rows, width, device="cuda", dtype=blocks.dtype)
+    partial = torch.randn(rows, width, device="cuda")
+    query = torch.randn(1, width, device="cuda", dtype=blocks.dtype)
+    out = torch.empty(rows, 1, width, device="cuda")
+    inv = torch.empty(rows, count, device="cuda")
+    weights = torch.empty(rows, count, 1, device="cuda")
+    assert not sm90_res_mg_cuda.try_residual(blocks, partial, query, last, out, weights, inv, 1e-6)
+    # Exercise the candidate through its ABI without enabling the training dispatch.
+    args = sm90_res_mg_cuda._Residual(
+        *(t.data_ptr() for t in (blocks, partial, query, last, out, weights, inv)),
+        stride=blocks.stride(0), step=blocks.stride(1), blocks_n=count - 1, blocks_bf=1, eps=1e-6,
+    )
+    torch.cuda.check_error(mod.run_residual(ctypes.byref(args), rows, 1, 1, torch.cuda.current_stream().cuda_stream))
+    states = torch.cat((blocks.float(), last[:, None].float(), partial[:, None]), dim=1)
+    rms = torch.rsqrt(states.square().mean(-1) + 1e-6)
+    normed = states * rms.unsqueeze(-1)
+    prob = ((normed @ query.float().T) * width**-0.5).softmax(1)
+    torch.testing.assert_close(inv, rms, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(weights, prob, atol=2e-6, rtol=1e-5)
+    torch.testing.assert_close(out, prob.transpose(1, 2) @ normed, atol=2e-5, rtol=1e-5)
 
 
 if __name__ == "__main__":

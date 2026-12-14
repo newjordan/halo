@@ -109,6 +109,7 @@ def test_fused_projections_vs_peft(monkeypatch, shared, master):
     grads = [torch.randn_like(y.transpose(0, 1).contiguous()).transpose(0, 1) * 0.1 for y in reference]
     expected = torch.autograd.grad(reference, params, grads)
     monkeypatch.setenv("HALO_FAST_LORA", "1")
+    monkeypatch.setenv("HALO_SM90_FP8_ATTN_LINEAR", "0")
     with patch.object(kernels.F, "linear", wraps=kernels.F.linear) as linear:
         result = _project(x, modules, shared)
         assert [c.args[1].shape for c in linear.call_args_list] == [

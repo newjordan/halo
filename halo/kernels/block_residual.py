@@ -1,4 +1,4 @@
-"""Fused Triton block attention residual for Inkling 2: unweighted per-block RMSNorm, query dot products, softmax over
+"""Fused block attention residual for Inkling 2: unweighted per-block RMSNorm, query dot products, softmax over
 blocks and weighted accumulation without materializing fp32 ``[B, S, M, H]`` stacked or normed tensors. Token and
 block counts are dynamic; single-query split tiles specialize on whether the high vector needs a tail mask."""
 
@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels import sm90_res_mg_cuda
 from halo.kernels.gradient_mode import run_kernel_function
 
 # Hidden-axis tile widths; powers of two as ``tl.arange`` requires.
@@ -2113,7 +2114,14 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 eps,
                 hidden**-0.5,
             )
-            if num_queries == 1 and hidden <= _SPLIT_LO_H:
+            cached = None
+            if rms is not None and last is None and num_queries == 1 and _SPLIT_LO_H < hidden <= _FAST_MAX_H:
+                cached = rms.lookup(block_states, eps, inv_rms)
+            if sm90_res_mg_cuda.try_residual(
+                block_flat, partial_flat, queries_contig, last, out, weights, inv_rms, eps, cached
+            ):
+                pass
+            elif num_queries == 1 and hidden <= _SPLIT_LO_H:
                 _block_residual_fwd_q1_1pass_kernel[(n_tokens,)](
                     *fwd_args,
                     M_PAD=m_pad,
@@ -2122,7 +2130,6 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 )
             elif num_queries == 1 and hidden <= _FAST_MAX_H:
                 high = _split_hi_h(hidden)
-                cached = rms.lookup(block_states, eps, inv_rms) if rms is not None and last is None else None
                 _block_residual_fwd_q1_split_kernel[(n_tokens,)](
                     *fwd_args,
                     last,
@@ -2238,6 +2245,17 @@ class _BlockAttentionResidual(torch.autograd.Function):
         m_pad = _m_pad(n_blocks + 1)
 
         if not compute_dq and num_queries in (1, 3, 4):
+            d_last = torch.empty_like(last) if last is not None and write_dblocks else None
+            skip = grad_skip.contiguous() if grad_skip is not None else None
+            if sm90_res_mg_cuda.try_residual(
+                block_flat, partial_flat, queries_contig, last, None, weights, inv_rms, 0.0,
+                grad=grad_flat, db=d_blocks, dp=d_partial, dl=d_last, skip=skip,
+            ):
+                db = d_blocks.view(*lead, block_flat.shape[1], hidden) if d_blocks is not None else None
+                dp = d_partial.view(*lead, hidden) if d_partial is not None else None
+                if ctx.with_skip:
+                    return db, dp, None, None, d_last, None, None
+                return db, dp, None, None
             fused_args = (
                 grad_flat,
                 block_flat,
@@ -2279,12 +2297,11 @@ class _BlockAttentionResidual(torch.autograd.Function):
                     and block_flat.dtype == partial_flat.dtype == queries_contig.dtype == torch.bfloat16
                     and m_pad <= 32
                 )
-                d_last = torch.empty_like(last) if last is not None and write_dblocks else None
                 _block_residual_bwd_fused_q1_split_kernel[(n_tokens,)](
                     *fused_args,
                     last,
                     d_last,
-                    grad_skip.contiguous() if grad_skip is not None else None,
+                    skip,
                     M_PAD=m_pad,
                     BLOCK_LO=_SPLIT_LO_H,
                     BLOCK_HI=high,

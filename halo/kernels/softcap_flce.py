@@ -30,7 +30,7 @@ _TANH_SATURATION = tl.constexpr(math.atanh(1.0 - torch.finfo(torch.float32).eps 
 _BLOCK_V = 4096
 
 _FP8Pair = tuple[torch.Tensor, torch.Tensor]
-_fp8_lm_head_cache: dict[tuple[int, int, int], tuple[weakref.ref[torch.Tensor], _FP8Pair, _FP8Pair]] = {}
+_fp8_lm_head_cache: dict[tuple[int, int, int, int], tuple[weakref.ref[torch.Tensor], _FP8Pair, _FP8Pair]] = {}
 
 
 def align64_softcap_flce_enabled() -> bool:
@@ -91,7 +91,15 @@ def _masked_softcap_ce_kernel(
     grad_scale_ptr=None,
 ):
     row = tl.program_id(0)
+    # Load through the aligned physical row for vector transactions. Only valid logits enter either reduction.
+    pad_vocab = tl.multiple_of(pad_vocab, 64)
     if row >= n_rows:
+        # Tensor-core padding participates in d_hidden's GEMM, not in the loss or prediction tensors.
+        if WRITE_FP8_GRAD:
+            tl.store(grad_scale_ptr + row, 1.0)
+            for v0 in range(0, pad_vocab, BLOCK_V):
+                offs = v0 + tl.arange(0, BLOCK_V)
+                tl.store(grad_fp8_ptr + row.to(tl.int64) * pad_vocab + offs, 0.0, mask=offs < pad_vocab)
         return
 
     row_ptr = logits_ptr + row.to(tl.int64) * stride_row
@@ -121,7 +129,7 @@ def _masked_softcap_ce_kernel(
     for v0 in range(0, valid_vocab, BLOCK_V):
         offs = v0 + offs_base
         in_valid = offs < valid_vocab
-        raw = tl.load(row_ptr + offs, mask=in_valid, other=0.0).to(tl.float32)
+        raw = tl.load(row_ptr + offs, mask=offs < pad_vocab, other=0.0).to(tl.float32)
         logit = softcap * fast_tanh(raw * inv_softcap) if HAS_SOFTCAP else raw
         logit_masked = tl.where(in_valid, logit, -float("inf"))
         tile_max = tl.max(logit_masked, axis=0)
@@ -157,12 +165,13 @@ def _masked_softcap_ce_kernel(
         tl.store(grad_scale_ptr + row, bound / 448.0)
         inv_scale = 448.0 / bound
 
-    # Pass 2: write d_logits in place or directly to a separate E4M3 plane, including zero padding.
-    for v0 in range(0, pad_vocab, BLOCK_V):
-        offs = v0 + offs_base
+    # Revisit the last tiles first while their logits are still hot. The gradient has no inter-tile reduction.
+    tiles = tl.cdiv(pad_vocab, BLOCK_V)
+    for tile in range(tiles):
+        offs = (tiles - 1 - tile) * BLOCK_V + offs_base
         in_pad = offs < pad_vocab
         in_valid = offs < valid_vocab
-        raw = tl.load(row_ptr + offs, mask=in_valid, other=0.0).to(tl.float32)
+        raw = tl.load(row_ptr + offs, mask=in_pad, other=0.0).to(tl.float32)
         if HAS_SOFTCAP:
             t = fast_tanh(raw * inv_softcap)
             logit = softcap * t
@@ -211,18 +220,29 @@ def _chunk_rows(n_rows: int, pad_vocab: int, elem_bytes: int, *, fp8: bool = Fal
     return min(triton.cdiv(n_rows, 16) * 16 if fp8 else n_rows, aligned)
 
 
-def _quantize_lm_head_weight(weight: torch.Tensor) -> _FP8Pair:
+def _quantize_lm_head_weight(weight: torch.Tensor, *, pad_rows: int = 0, pad_cols: int = 0) -> _FP8Pair:
     """Return a column-major FP8 right operand and FP32 column scales without a full FP32 copy."""
     lo, hi = torch.aminmax(weight, dim=1, keepdim=True)
     amax = torch.maximum(-lo, hi).float().clamp_min_(1e-12)
-    quantized = torch.empty(weight.shape, device=weight.device, dtype=_FP8_DTYPE)
-    torch.mul(weight, 448.0 / amax, out=quantized)
-    return quantized.t(), (amax / 448.0).t()
+    rows, cols = weight.shape
+    quantized = torch.empty((rows + pad_rows, cols + pad_cols), device=weight.device, dtype=_FP8_DTYPE)
+    torch.mul(weight, 448.0 / amax, out=quantized[:rows, :cols])
+    scale = amax / 448.0
+    # The physical head can end at valid_vocab. Pad the cached operands, not a full BF16 copy.
+    if pad_rows:
+        quantized[rows:].zero_()
+        scale = F.pad(scale, (0, 0, 0, pad_rows), value=1.0)
+    if pad_cols:
+        quantized[:, cols:].zero_()
+    return quantized.t(), scale.t()
 
 
-def _fp8_lm_head_weights(head_weight: torch.Tensor, pad_vocab: int) -> tuple[_FP8Pair, _FP8Pair]:
+def _fp8_lm_head_weights(
+    head_weight: torch.Tensor, pad_vocab: int, valid_vocab: int | None = None
+) -> tuple[_FP8Pair, _FP8Pair]:
     """Cache both GEMM layouts on the frozen parameter, not its short-lived padded slice."""
-    key = (id(head_weight), head_weight._version, pad_vocab)
+    rows = min(pad_vocab, head_weight.shape[0]) if valid_vocab is None else valid_vocab
+    key = (id(head_weight), head_weight._version, pad_vocab, rows)
     hit = _fp8_lm_head_cache.get(key)
     if hit is not None and hit[0]() is head_weight and hit[1][0].device == head_weight.device:
         return hit[1], hit[2]
@@ -231,9 +251,11 @@ def _fp8_lm_head_weights(head_weight: torch.Tensor, pad_vocab: int) -> tuple[_FP
     for stale in tuple(_fp8_lm_head_cache):
         if stale[0] == key[0] and stale[1] != key[1]:
             del _fp8_lm_head_cache[stale]
-    weight = head_weight[:pad_vocab].to(torch.bfloat16)
-    fwd = _quantize_lm_head_weight(weight)
-    bwd = _quantize_lm_head_weight(weight.t())
+    # Masked logits have zero gradient, but a padded weight outlier would still set the transposed FP8 scale.
+    weight = head_weight[:rows].to(torch.bfloat16)
+    tail = pad_vocab - weight.shape[0]
+    fwd = _quantize_lm_head_weight(weight, pad_rows=tail)
+    bwd = _quantize_lm_head_weight(weight.t(), pad_cols=tail)
     ref = weakref.ref(head_weight, lambda _: _fp8_lm_head_cache.pop(key, None))
     _fp8_lm_head_cache[key] = (ref, fwd, bwd)
     return fwd, bwd
@@ -271,21 +293,23 @@ class _Align64SoftcapFLCE(Function):
         targets_c = targets.contiguous()
         need_dh, need_dw = ctx.needs_input_grad[:2]
         split_tail = head_weight.shape[0] < pad_vocab
+        # A shifted 1k sequence has 1023 targets but runs a 1024-row FP8 GEMM. Use its actual M
+        # for the split-tail crossover; loss and d_hidden still cover only the unpadded rows.
+        gemm_rows = triton.cdiv(n_rows, 16) * 16 if split_tail else n_rows
         use_fp8 = (
             need_dh
             and not need_dw
-            and not split_tail
             and compute_dtype == torch.bfloat16
             and hidden_dim % 16 == 0
             and pad_vocab % 16 == 0
             and env_flag("HALO_SM90_FP8_LM_HEAD", True)
-            and n_rows >= env_int("HALO_SM90_FP8_LM_HEAD_MIN_ROWS", 1024)
+            and gemm_rows >= env_int("HALO_SM90_FP8_LM_HEAD_MIN_ROWS", 1024)
             and hidden.is_cuda
             and get_device_capability(hidden.device)[0] == 9
         )
         c_rows = _chunk_rows(n_rows, pad_vocab, hidden_c.element_size(), fp8=use_fp8)
         if use_fp8:
-            (wf_t, sf_t), (wb_t, sb_t) = _fp8_lm_head_weights(head_weight, pad_vocab)
+            (wf_t, sf_t), (wb_t, sb_t) = _fp8_lm_head_weights(head_weight, pad_vocab, valid_vocab)
             fast_accum = env_flag("HALO_SM90_FP8_LM_HEAD_FAST_ACCUM", True)
             grad_fp8 = torch.empty((c_rows, pad_vocab), device=hidden.device, dtype=_FP8_DTYPE)
             grad_scale = torch.empty((c_rows, 1), device=hidden.device, dtype=torch.float32)
@@ -309,7 +333,8 @@ class _Align64SoftcapFLCE(Function):
             if return_predicted_tokens
             else torch.empty((1,), device=hidden_c.device, dtype=torch.long)
         )
-        d_hidden = torch.empty_like(hidden_c) if need_dh else None
+        dh_rows = triton.cdiv(n_rows, 16) * 16 if use_fp8 else n_rows
+        d_hidden = hidden_c.new_empty((dh_rows, hidden_dim)) if need_dh else None
         d_weight = torch.zeros(head_weight.shape, device=hidden.device, dtype=compute_dtype) if need_dw else None
 
         has_softcap = softcap is not None
@@ -325,8 +350,6 @@ class _Align64SoftcapFLCE(Function):
             if use_fp8:
                 if cur_pad != cur:
                     h_chunk = F.pad(h_chunk, (0, 0, 0, cur_pad - cur))
-                    grad_fp8[cur:cur_pad].zero_()
-                    grad_scale[cur:cur_pad].fill_(1.0)
                 h_fp8, h_scale = quant_rowwise_fp8_2d(h_chunk)
                 torch._scaled_mm(
                     h_fp8, wf_t, scale_a=h_scale, scale_b=sf_t, out_dtype=compute_dtype,
@@ -337,7 +360,7 @@ class _Align64SoftcapFLCE(Function):
                 torch.mm(h_chunk, w_tail_pad_t, out=buf[:, main_vocab:])
             else:
                 torch.mm(h_chunk, w_main_t, out=buf)
-            ce_kernel[(cur,)](
+            ce_kernel[(cur_pad,)](
                 buf,
                 targets_c[start:end],
                 loss_rows[start:end],
@@ -357,13 +380,10 @@ class _Align64SoftcapFLCE(Function):
                 **ce_args,
             )
             if use_fp8:
-                dh_chunk = d_hidden[start:end] if cur == cur_pad else hidden_c.new_empty((cur_pad, hidden_dim))
                 torch._scaled_mm(
                     grad_fp8[:cur_pad], wb_t, scale_a=grad_scale[:cur_pad], scale_b=sb_t, out_dtype=compute_dtype,
-                    use_fast_accum=fast_accum, out=dh_chunk,
+                    use_fast_accum=fast_accum, out=d_hidden[start : start + cur_pad],
                 )
-                if cur_pad != cur:
-                    d_hidden[start:end].copy_(dh_chunk[:cur])
             elif need_dh:
                 if split_tail:
                     dh_chunk = d_hidden[start:end]
@@ -381,7 +401,7 @@ class _Align64SoftcapFLCE(Function):
         loss_sum = loss_rows.sum(dtype=torch.float32)
         ctx.hidden_dtype = hidden.dtype
         ctx.weight_dtype = head_weight.dtype
-        ctx.save_for_backward(d_hidden, d_weight)
+        ctx.save_for_backward(d_hidden[:n_rows] if need_dh else None, d_weight)
         ctx.mark_non_differentiable(pred_rows)
         return loss_sum, pred_rows if return_predicted_tokens else targets.new_empty((0,))
 

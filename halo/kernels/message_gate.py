@@ -12,6 +12,7 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra.cuda import libdevice
 
 from halo.env import env_flag
+from halo.kernels import sm90_res_mg_cuda
 from halo.kernels.gradient_mode import run_kernel_function
 
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -917,6 +918,19 @@ def _mg_bwd_corr_kernel(
     tl.store(corr_m_ptr + rows, tl.sum(dgh * um, axis=1) / width, mask=r_mask)
 
 
+def _gate_corrections(dgh, uh, um, width):
+    """Reduce each rank-64 row before expanding its gradient through the down weight."""
+    corr_h = uh.new_empty(uh.shape[:-1])
+    corr_m = torch.empty_like(corr_h)
+    rows = corr_h.numel()
+    # Eight rows per warp expose 128 independent tiles even for a single 1k gate.
+    tile, warps = (8, 1) if width == 2304 else (64, 4)
+    _mg_bwd_corr_kernel[(triton.cdiv(rows, tile),)](
+        dgh, uh, um, corr_h, corr_m, rows, width, R=_RANK64_V2_RANK, BLOCK_M=tile, num_warps=warps,
+    )
+    return corr_h, corr_m
+
+
 @triton.jit
 def _gate_grad_tile(width: tl.constexpr, BLOCK: tl.constexpr):
     # Keep each program inside one row: broadcast its RMS statistics and vectorize the strided loads.
@@ -1030,33 +1044,43 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
             else:
                 fwd_bm = 32 if (hidden.dtype == torch.bfloat16 and message.dtype == torch.bfloat16) else 64
                 fwd_nw = 8
-            _mg_dual_rms_down_kernel[(triton.cdiv(rows, fwd_bm),)](
-                (hidden,),
-                (message,),
-                down_wh_t,
-                down_wm_t,
-                down_b_c if down_b_c is not None else down_wh_t,
-                inv_h,
-                inv_m,
-                uh,
-                um,
-                gh_up,
-                rows,
-                hs,
-                ms,
-                width,
-                eps,
-                R=_RANK64_V2_RANK,
-                HAS_DOWN_B=down_b_c is not None,
-                SAVE_BWD=save_bwd,
-                BLOCK_M=fwd_bm,
-                BLOCK_K=64,
-                num_warps=fwd_nw,
-                num_stages=2,
-            )
+            if not sm90_res_mg_cuda.try_down(
+                (hidden,), down_wh_t, eps, inv_h if save_bwd else None, uh if save_bwd else None,
+                messages=(message,), wm=down_wm_t, bias=down_b_c, im=inv_m if save_bwd else None,
+                um=um if save_bwd else None, gh=gh_up,
+            ):
+                _mg_dual_rms_down_kernel[(triton.cdiv(rows, fwd_bm),)](
+                    (hidden,),
+                    (message,),
+                    down_wh_t,
+                    down_wm_t,
+                    down_b_c if down_b_c is not None else down_wh_t,
+                    inv_h,
+                    inv_m,
+                    uh,
+                    um,
+                    gh_up,
+                    rows,
+                    hs,
+                    ms,
+                    width,
+                    eps,
+                    R=_RANK64_V2_RANK,
+                    HAS_DOWN_B=down_b_c is not None,
+                    SAVE_BWD=save_bwd,
+                    BLOCK_M=fwd_bm,
+                    BLOCK_K=64,
+                    num_warps=fwd_nw,
+                    num_stages=2,
+                )
             packed_w, packed_b = _get_packed_up_proj(fg_weight, fg_bias, mg_weight, mg_bias, torch.bfloat16)
             fg_mg_logits = F.linear(gh_up, packed_w, packed_b)
-            if _SPLIT_LO_WIDTH < width <= _SPLIT_MAX_WIDTH:
+            if sm90_res_mg_cuda.try_gate(
+                (hidden,), (message,), (nw_c,), fg_mg_logits, None, rstd if save_bwd else None,
+                eps=norm_eps, out=(out,),
+            ):
+                pass
+            elif _SPLIT_LO_WIDTH < width <= _SPLIT_MAX_WIDTH:
                 _blend_rms_cast_split_forward[(rows,)](
                     hidden,
                     message,
@@ -1202,12 +1226,17 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
             rows = inv_h.numel()
             hs = _row_stride(hidden)
             ms = _row_stride(message)
-            grad_c = grad.contiguous()
+            grad_c = grad.reshape(rows, width)
             packed_w, packed_b = _get_packed_up_proj(fg_weight, fg_bias, mg_weight, mg_bias, torch.bfloat16)
             fg_mg_logits = F.linear(gh_up, packed_w, packed_b)
             dfg_dmg = torch.empty_like(fg_mg_logits, memory_format=torch.contiguous_format)
             c_buf = torch.empty(rows, device=hidden.device, dtype=torch.float32)
-            if _SPLIT_LO_WIDTH < width <= _SPLIT_MAX_WIDTH:
+            native = sm90_res_mg_cuda.try_gate(
+                (hidden,), (message,), (nw_c,), fg_mg_logits, None, rstd, dy=(grad_c,), dfg=dfg_dmg, c=c_buf,
+            )
+            if not native:
+                grad_c = grad_c.contiguous()
+            if not native and _SPLIT_LO_WIDTH < width <= _SPLIT_MAX_WIDTH:
                 _blend_rms_split_bwd_dfg_c_kernel[(rows,)](
                     hidden,
                     message,
@@ -1225,7 +1254,7 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
                     enable_fp_fusion=False,
                     num_warps=4,
                 )
-            else:
+            elif not native:
                 block = triton.next_power_of_2(width)
                 _blend_rms_bwd_dfg_c_kernel[(rows,)](
                     hidden,
@@ -1245,46 +1274,20 @@ class _FusedRank64MessageGateRmsNormCast(torch.autograd.Function):
                 )
             d_gate_hidden = dfg_dmg @ packed_w
             del dfg_dmg
-            corr_h = torch.empty(rows, device=hidden.device, dtype=torch.float32)
-            corr_m = torch.empty_like(corr_h)
-            _mg_bwd_corr_kernel[(triton.cdiv(rows, 64),)](
-                d_gate_hidden,
-                uh,
-                um,
-                corr_h,
-                corr_m,
-                rows,
-                width,
-                R=_RANK64_V2_RANK,
-                BLOCK_M=64,
-                num_warps=4,
-            )
+            corr_h, corr_m = _gate_corrections(d_gate_hidden, uh, um, width)
             d_gate_input = d_gate_hidden @ down_weight
             del d_gate_hidden
             dh = torch.empty_like(hidden, memory_format=torch.contiguous_format)
             dm = torch.empty_like(message, memory_format=torch.contiguous_format)
-            _mg_bwd_final_1d_kernel[(rows * triton.cdiv(width, _GRAD_TILE),)](
-                hidden,
-                message,
-                fg_mg_logits,
-                grad_c,
-                nw_c,
-                d_gate_input,
-                inv_h,
-                inv_m,
-                rstd,
-                c_buf,
-                corr_h,
-                corr_m,
-                dh,
-                dm,
-                hs,
-                ms,
-                width,
-                BLOCK=_GRAD_TILE,
-                enable_fp_fusion=False,
-                num_warps=1,
-            )
+            if not native or not sm90_res_mg_cuda.try_gate(
+                (hidden,), (message,), (nw_c,), fg_mg_logits, None, rstd, dy=(grad_c,), c=c_buf,
+                dgi=d_gate_input, ih=inv_h, im=inv_m, ch=corr_h, cm=corr_m, dh=(dh,), dm=(dm,),
+            ):
+                _mg_bwd_final_1d_kernel[(rows * triton.cdiv(width, _GRAD_TILE),)](
+                    hidden, message, fg_mg_logits, grad_c.contiguous(), nw_c, d_gate_input,
+                    inv_h, inv_m, rstd, c_buf, corr_h, corr_m, dh, dm, hs, ms, width,
+                    BLOCK=_GRAD_TILE, enable_fp_fusion=False, num_warps=1,
+                )
             del fg_mg_logits, d_gate_input
             return dh, dm, None, None, None, None, None, None, None, None, None, None
 
@@ -1768,89 +1771,100 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
         else:
             fwd_bm_h = 32 if hidden.dtype == torch.bfloat16 else 64
             fwd_nw_h = 8
-        if k_hidden is None:
-            _mg_shared_h_rms_down_kernel[(triton.cdiv(rows, fwd_bm_h),)](
-                hidden,
-                *wh_stack.unbind(0),
-                inv_h,
-                uh,
-                rows,
-                hs,
-                width,
-                eps,
-                R=_RANK64_V2_RANK,
-                SAVE_INV=save_bwd,
-                BLOCK_M=fwd_bm_h,
-                BLOCK_K=64,
-                num_warps=fwd_nw_h,
-                num_stages=2,
-            )
-            if rows <= 2048:
-                fwd_bm_m, fwd_nw_m = 16, 2
+        if not sm90_res_mg_cuda.try_down(
+            states, wh_stack, eps, inv_h if save_bwd else None, uh if save_bwd or k_hidden is None else None,
+            messages=(q_msg, k_msg, v_msg), wm=wm_t_stack, bias=db_stack, im=inv_m if save_bwd else None,
+            um=um if save_bwd else None, gh=gh,
+        ):
+            if k_hidden is None:
+                if not sm90_res_mg_cuda.try_down(states, wh_stack, eps, inv_h if save_bwd else None, uh):
+                    _mg_shared_h_rms_down_kernel[(triton.cdiv(rows, fwd_bm_h),)](
+                        hidden,
+                        *wh_stack.unbind(0),
+                        inv_h,
+                        uh,
+                        rows,
+                        hs,
+                        width,
+                        eps,
+                        R=_RANK64_V2_RANK,
+                        SAVE_INV=save_bwd,
+                        BLOCK_M=fwd_bm_h,
+                        BLOCK_K=64,
+                        num_warps=fwd_nw_h,
+                        num_stages=2,
+                    )
+                if rows <= 2048:
+                    fwd_bm_m, fwd_nw_m = 16, 2
+                else:
+                    fwd_bm_m = 32 if q_msg.dtype == torch.bfloat16 else 64
+                    fwd_nw_m = 8
+                _mg_3m_rms_down_kernel[(triton.cdiv(rows, fwd_bm_m), 3)](
+                    q_msg,
+                    k_msg,
+                    v_msg,
+                    wm_t_stack,
+                    db_stack if db_stack is not None else wm_t_stack,
+                    uh,
+                    inv_m,
+                    um,
+                    gh,
+                    rows,
+                    ms0,
+                    ms1,
+                    ms2,
+                    width,
+                    eps,
+                    R=_RANK64_V2_RANK,
+                    HAS_DB=db_stack is not None,
+                    SAVE_BWD=save_bwd,
+                    BLOCK_M=fwd_bm_m,
+                    BLOCK_K=64,
+                    num_warps=fwd_nw_m,
+                    num_stages=2,
+                )
             else:
-                fwd_bm_m = 32 if q_msg.dtype == torch.bfloat16 else 64
-                fwd_nw_m = 8
-            _mg_3m_rms_down_kernel[(triton.cdiv(rows, fwd_bm_m), 3)](
-                q_msg,
-                k_msg,
-                v_msg,
-                wm_t_stack,
-                db_stack if db_stack is not None else wm_t_stack,
-                uh,
-                inv_m,
-                um,
-                gh,
-                rows,
-                ms0,
-                ms1,
-                ms2,
-                width,
-                eps,
-                R=_RANK64_V2_RANK,
-                HAS_DB=db_stack is not None,
-                SAVE_BWD=save_bwd,
-                BLOCK_M=fwd_bm_m,
-                BLOCK_K=64,
-                num_warps=fwd_nw_m,
-                num_stages=2,
-            )
-        else:
-            _mg_dual_rms_down_kernel[(triton.cdiv(rows, fwd_bm_h), 3)](
-                states, (q_msg, k_msg, v_msg), wh_stack, wm_t_stack, db_stack, inv_h, inv_m, uh, um,
-                gh, rows, hs, ms0, width, eps, R=_RANK64_V2_RANK, HAS_DOWN_B=db_stack is not None,
-                SAVE_BWD=save_bwd, BLOCK_M=fwd_bm_h, BLOCK_K=64, num_warps=2 if rows <= 2048 else 8, num_stages=2,
-            )
+                _mg_dual_rms_down_kernel[(triton.cdiv(rows, fwd_bm_h), 3)](
+                    states, (q_msg, k_msg, v_msg), wh_stack, wm_t_stack, db_stack, inv_h, inv_m, uh, um,
+                    gh, rows, hs, ms0, width, eps, R=_RANK64_V2_RANK, HAS_DOWN_B=db_stack is not None,
+                    SAVE_BWD=save_bwd, BLOCK_M=fwd_bm_h, BLOCK_K=64, num_warps=2 if rows <= 2048 else 8, num_stages=2,
+                )
+        if k_hidden is not None:
             up_w_t_stack = up_w_stack.transpose(1, 2)
         fg_mg = torch.bmm(gh, up_w_t_stack)
         out0 = torch.empty(hidden.shape, device=hidden.device, dtype=out_dtype, memory_format=torch.contiguous_format)
         out1 = torch.empty(hidden.shape, device=hidden.device, dtype=out_dtype, memory_format=torch.contiguous_format)
         out2 = torch.empty(hidden.shape, device=hidden.device, dtype=out_dtype, memory_format=torch.contiguous_format)
-        _blend_rms_cast_qkv_split_fwd_kernel[(rows,)](
-            states,
-            q_msg,
-            k_msg,
-            v_msg,
-            fg_mg,
-            up_b_stack if up_b_stack is not None else fg_mg,
-            norms,
-            out0,
-            out1,
-            out2,
-            rstd,
-            rows,
-            hs,
-            ms0,
-            ms1,
-            ms2,
-            width,
-            norm_eps,
-            HAS_UP_B=up_b_stack is not None,
-            SAVE_RSTD=save_bwd,
-            BLOCK_LO=_SPLIT_LO_WIDTH,
-            BLOCK_HI=max(64, triton.next_power_of_2(width - _SPLIT_LO_WIDTH)),
-            enable_fp_fusion=False,
-            num_warps=4,
-        )
+        if not sm90_res_mg_cuda.try_gate(
+            states, (q_msg, k_msg, v_msg), norms, fg_mg, up_b_stack, rstd if save_bwd else None,
+            eps=norm_eps, out=(out0, out1, out2),
+        ):
+            _blend_rms_cast_qkv_split_fwd_kernel[(rows,)](
+                states,
+                q_msg,
+                k_msg,
+                v_msg,
+                fg_mg,
+                up_b_stack if up_b_stack is not None else fg_mg,
+                norms,
+                out0,
+                out1,
+                out2,
+                rstd,
+                rows,
+                hs,
+                ms0,
+                ms1,
+                ms2,
+                width,
+                norm_eps,
+                HAS_UP_B=up_b_stack is not None,
+                SAVE_RSTD=save_bwd,
+                BLOCK_LO=_SPLIT_LO_WIDTH,
+                BLOCK_HI=max(64, triton.next_power_of_2(width - _SPLIT_LO_WIDTH)),
+                enable_fp_fusion=False,
+                num_warps=4,
+            )
         del fg_mg
         if save_bwd:
             ctx.save_for_backward(
@@ -1894,39 +1908,45 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
 
         def _norm_grad(g: torch.Tensor | None) -> torch.Tensor:
             if g is None:
-                return torch.zeros(hidden.shape, device=hidden.device, dtype=out_dtype)
-            return g.to(out_dtype).contiguous() if g.dtype != out_dtype else g.contiguous()
+                return torch.zeros((rows, width), device=hidden.device, dtype=out_dtype)
+            # CUDA can read aligned projection slices directly in both backward passes.
+            return g.to(out_dtype).reshape(rows, width)
 
         dy0, dy1, dy2 = _norm_grad(grad_q), _norm_grad(grad_k), _norm_grad(grad_v)
         fg_mg = torch.bmm(gh, up_w_t_stack)
         dfg_dmg = torch.empty_like(fg_mg)
         c_buf = torch.empty((3, rows), device=hidden.device, dtype=torch.float32)
-        _blend_rms_qkv_split_bwd_dfg_c_kernel[(rows,)](
-            states,
-            q_msg,
-            k_msg,
-            v_msg,
-            fg_mg,
-            up_b_stack if up_b_stack is not None else fg_mg,
-            norms,
-            rstd,
-            dy0,
-            dy1,
-            dy2,
-            dfg_dmg,
-            c_buf,
-            rows,
-            hs,
-            ms0,
-            ms1,
-            ms2,
-            width,
-            HAS_UP_B=up_b_stack is not None,
-            BLOCK_LO=_SPLIT_LO_WIDTH,
-            BLOCK_HI=max(64, triton.next_power_of_2(width - _SPLIT_LO_WIDTH)),
-            enable_fp_fusion=False,
-            num_warps=4,
-        )
+        if not sm90_res_mg_cuda.try_gate(
+            states, (q_msg, k_msg, v_msg), norms, fg_mg, up_b_stack, rstd,
+            dy=(dy0, dy1, dy2), dfg=dfg_dmg, c=c_buf,
+        ):
+            dy0, dy1, dy2 = dy0.contiguous(), dy1.contiguous(), dy2.contiguous()
+            _blend_rms_qkv_split_bwd_dfg_c_kernel[(rows,)](
+                states,
+                q_msg,
+                k_msg,
+                v_msg,
+                fg_mg,
+                up_b_stack if up_b_stack is not None else fg_mg,
+                norms,
+                rstd,
+                dy0,
+                dy1,
+                dy2,
+                dfg_dmg,
+                c_buf,
+                rows,
+                hs,
+                ms0,
+                ms1,
+                ms2,
+                width,
+                HAS_UP_B=up_b_stack is not None,
+                BLOCK_LO=_SPLIT_LO_WIDTH,
+                BLOCK_HI=max(64, triton.next_power_of_2(width - _SPLIT_LO_WIDTH)),
+                enable_fp_fusion=False,
+                num_warps=4,
+            )
         if ctx.shared:
             dgh = torch.bmm(dfg_dmg, up_w_stack)
         else:
@@ -1934,59 +1954,52 @@ class _FusedRank64QkvMessageGateRmsNormCast(torch.autograd.Function):
             for i in range(3):
                 torch.mm(dfg_dmg[i], up_w_stack[i], out=dgh[i])
         del dfg_dmg
-        corr_h = torch.empty((3, rows), device=hidden.device, dtype=torch.float32)
-        corr_m = torch.empty((3, rows), device=hidden.device, dtype=torch.float32)
-        _mg_bwd_corr_kernel[(triton.cdiv(3 * rows, 64),)](
-            dgh.view(3 * rows, _RANK64_V2_RANK),
-            uh.view(3 * rows, _RANK64_V2_RANK),
-            um.view(3 * rows, _RANK64_V2_RANK),
-            corr_h.view(3 * rows),
-            corr_m.view(3 * rows),
-            3 * rows,
-            width,
-            R=_RANK64_V2_RANK,
-            BLOCK_M=64,
-            num_warps=4,
-        )
+        corr_h, corr_m = _gate_corrections(dgh, uh, um, width)
         dgi = torch.bmm(dgh, dw_stack)
         del dgh
         dh = tuple(torch.empty_like(x, memory_format=torch.contiguous_format) for x in states)
         dm0 = torch.empty_like(q_msg, memory_format=torch.contiguous_format)
         dm1 = torch.empty_like(k_msg, memory_format=torch.contiguous_format)
         dm2 = torch.empty_like(v_msg, memory_format=torch.contiguous_format)
-        _mg_qkv_bwd_final_1d_kernel[(rows * triton.cdiv(width, _GRAD_TILE),)](
-            states,
-            q_msg,
-            k_msg,
-            v_msg,
-            fg_mg,
-            up_b_stack if up_b_stack is not None else fg_mg,
-            dy0,
-            dy1,
-            dy2,
-            norms,
-            dgi,
-            inv_h,
-            inv_m,
-            rstd,
-            c_buf,
-            corr_h,
-            corr_m,
-            dh,
-            dm0,
-            dm1,
-            dm2,
-            rows,
-            hs,
-            ms0,
-            ms1,
-            ms2,
-            width,
-            HAS_UP_B=up_b_stack is not None,
-            BLOCK=_GRAD_TILE,
-            enable_fp_fusion=False,
-            num_warps=1,
-        )
+        if not sm90_res_mg_cuda.try_gate(
+            states, (q_msg, k_msg, v_msg), norms, fg_mg, up_b_stack, rstd,
+            dy=(dy0, dy1, dy2), c=c_buf, dgi=dgi, ih=inv_h, im=inv_m, ch=corr_h, cm=corr_m,
+            dh=dh, dm=(dm0, dm1, dm2),
+        ):
+            dy0, dy1, dy2 = dy0.contiguous(), dy1.contiguous(), dy2.contiguous()
+            _mg_qkv_bwd_final_1d_kernel[(rows * triton.cdiv(width, _GRAD_TILE),)](
+                states,
+                q_msg,
+                k_msg,
+                v_msg,
+                fg_mg,
+                up_b_stack if up_b_stack is not None else fg_mg,
+                dy0,
+                dy1,
+                dy2,
+                norms,
+                dgi,
+                inv_h,
+                inv_m,
+                rstd,
+                c_buf,
+                corr_h,
+                corr_m,
+                dh,
+                dm0,
+                dm1,
+                dm2,
+                rows,
+                hs,
+                ms0,
+                ms1,
+                ms2,
+                width,
+                HAS_UP_B=up_b_stack is not None,
+                BLOCK=_GRAD_TILE,
+                enable_fp_fusion=False,
+                num_warps=1,
+            )
         del fg_mg, dgi
         return (
             dh[0] if ctx.needs_input_grad[0] else None,
@@ -2124,6 +2137,8 @@ def warm_message_gate_kernels(
     """Warm the gate around the run-dtype and fp32 residuals and projection logits. Rank-local."""
     if dtype not in _FLOAT_DTYPES or weight_dtype not in _FLOAT_DTYPES:
         return
+    if width == 2304:
+        sm90_res_mg_cuda.warm_kernels(device)
     with torch.enable_grad():
         for hidden_dtype in dict.fromkeys((dtype, torch.float32)):
             for message_dtype in dict.fromkeys((torch.float32, dtype)):
