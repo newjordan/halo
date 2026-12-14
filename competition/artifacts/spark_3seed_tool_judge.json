@@ -1,0 +1,1006 @@
+{
+  "v88": {
+    "arm": "v88",
+    "metric": "strict native call fraction",
+    "correct": 40,
+    "total": 48,
+    "score": 0.8333,
+    "elapsed_s": 510.98,
+    "runs": [
+      {
+        "seed": 1701,
+        "correct": 13,
+        "elapsed_s": 177.89,
+        "counts": {
+          "pass": 13,
+          "args": 3
+        },
+        "cases": [
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "d785b665f6670f068265fddfd5b7293983607c0fc672361a538d964f098b0921",
+            "raw_preview": "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"limit\":18,\"offset\":72,\"path\":\"dawn/ribbon_mesh.py\"}}<|end_message|><|content_"
+          },
+          {
+            "result": "args",
+            "tokens": 97,
+            "output_hash": "36df8235ee9bbb6a987fd6d41524ff0892b2ba337121cf8c00b66d3a17f63a3e",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants to inspect lines immediately before line 50 in `hollows/krill.glsl`, i.e., lines 39-49 (eleven lines). Use a"
+          },
+          {
+            "result": "pass",
+            "tokens": 33,
+            "output_hash": "3ce4062ce2c46a80e63a2367a53dadbca2321457f68e63fff2f7f9f1799d1d1b",
+            "raw_preview": "<|message_model|>outline<|content_invoke_tool_json|>{\"name\":\"outline\",\"args\":{\"path\":\"saffron/tidepool.ts\"}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 66,
+            "output_hash": "aa31d05622703993c762e70e5cdbe2dcf48a212abe9d3b94bda471e535c91e6b",
+            "raw_preview": "<|message_model|>str_replace<|content_invoke_tool_json|>{\"name\":\"str_replace\",\"args\":{\"new\":\"float gloss = 0.27;\",\"old\":\"float gloss = 2.7;\",\"path\":\"weave/glint"
+          },
+          {
+            "result": "pass",
+            "tokens": 65,
+            "output_hash": "4b9fa6491cc6ec5ef2860b6a0a2ac0057b3270bc6102c881f1c0127a04a99457",
+            "raw_preview": "<|message_model|>str_replace<|content_invoke_tool_json|>{\"name\":\"str_replace\",\"args\":{\"new\":\"rim.castShadow = true;\",\"old\":\"rim.castShadow = false;\",\"path\":\"sun"
+          },
+          {
+            "result": "pass",
+            "tokens": 54,
+            "output_hash": "80745466ebca050761a8b336bc5ad6b0f7de4804446a7a49de6f4c6f226bfc3c",
+            "raw_preview": "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"fog=blue\\ncoat=matte\\n\",\"path\":\"oddkin/surface.ini\"}}<|end_messag"
+          },
+          {
+            "result": "pass",
+            "tokens": 60,
+            "output_hash": "9401d50867c033277fbcc95353aafe5fa9bc4075ab64265be450d354db45e574",
+            "raw_preview": "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"{\\\"color\\\":\\\"#0da581\\\"}\",\"path\":\"oriel/color.json\"}}<|end_message"
+          },
+          {
+            "result": "args",
+            "tokens": 68,
+            "output_hash": "70318a66f017f4a5bc5c4370b665dd1c62eaf5a1f034edc0d35362f0dc751c8c",
+            "raw_preview": "<|message_model|>grep<|content_invoke_tool_json|>{\"name\":\"grep\",\"args\":{\"after_file\":\"2\",\"before_file\":\"2\",\"ignore_case\":true,\"path\":\"pelican/fx\",\"pattern\":\"sal"
+          },
+          {
+            "result": "args",
+            "tokens": 67,
+            "output_hash": "3f52329c6a76d911e3f94311c470481476c9065273980bb510cf329d9367b2bb",
+            "raw_preview": "<|message_model|>grep<|content_invoke_tool_json|>{\"name\":\"grep\",\"args\":{\"after_file\":\"bluffs/brush.ts\",\"context\":4,\"path\":\"bluffs/tree.ts\",\"pattern\":\"leaf(Low|H"
+          },
+          {
+            "result": "pass",
+            "tokens": 53,
+            "output_hash": "08f11716b7c2f67e06be5cccd408d37e801b5ce593dc8a51a76b55d14415fdf7",
+            "raw_preview": "<|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_dir\",\"args\":{\"hidden\":true,\"limit\":13,\"offset\":21,\"path\":\"floes/story\"}}<|end_message|><|cont"
+          },
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "46dea1cebf1bf649de2fdecfa018e0f8f2494cf276d2ff1d0ff36f7db77cd785",
+            "raw_preview": "<|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_dir\",\"args\":{\"hint\":\"etched\",\"limit\":17,\"path\":\"loom/celadon\"}}<|end_message|><|content_model"
+          },
+          {
+            "result": "pass",
+            "tokens": 45,
+            "output_hash": "8bc4e57836b70e2a048b1c6ec482a77b369f3812b29019c6a13145e4c66415bb",
+            "raw_preview": "<|message_model|>find_files<|content_invoke_tool_json|>{\"name\":\"find_files\",\"args\":{\"hidden\":true,\"pattern\":\"breakwater/**/*.wgsl\"}}<|end_message|><|content_mod"
+          },
+          {
+            "result": "pass",
+            "tokens": 39,
+            "output_hash": "5833c2cad77a71d1f7c72f899f96003af96d3c623d83cd4cfe67f3c0d3fbb183",
+            "raw_preview": "<|message_model|>proc_wait<|content_invoke_tool_json|>{\"name\":\"proc_wait\",\"args\":{\"id\":7936,\"tail_lines\":23}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 39,
+            "output_hash": "8fb990dc9601fc8ccb19dcddc32132e2793b32f05ea0f63d150969f4d5e0e7fb",
+            "raw_preview": "<|message_model|>proc_wait<|content_invoke_tool_json|>{\"name\":\"proc_wait\",\"args\":{\"id\":4817,\"tail_lines\":1}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 43,
+            "output_hash": "128669494bec3e8aed36fa4362bf74e4824186c5c52bdcc34f6ede13d4d4a6b2",
+            "raw_preview": "<|message_model|>tool_search<|content_invoke_tool_json|>{\"name\":\"tool_search\",\"args\":{\"limit\":3,\"query\":\"iridescent tile packer\"}}<|end_message|><|content_model"
+          },
+          {
+            "result": "pass",
+            "tokens": 34,
+            "output_hash": "490874765ea6dbc6c0282fdc903b709b77d1bb74e189cd46ed90694eca85f14e",
+            "raw_preview": "<|message_model|>outline<|content_invoke_tool_json|>{\"name\":\"outline\",\"args\":{\"path\":\"cypress/amber_clock.rs\"}}<|end_message|><|content_model_end_sampling|>"
+          }
+        ]
+      },
+      {
+        "seed": 1702,
+        "correct": 13,
+        "elapsed_s": 153.91,
+        "counts": {
+          "pass": 13,
+          "args": 3
+        },
+        "cases": [
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "d785b665f6670f068265fddfd5b7293983607c0fc672361a538d964f098b0921",
+            "raw_preview": "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"limit\":18,\"offset\":72,\"path\":\"dawn/ribbon_mesh.py\"}}<|end_message|><|content_"
+          },
+          {
+            "result": "args",
+            "tokens": 81,
+            "output_hash": "4545bfbf09b4c4377b87e0323d9cfba1e673f2127c73a4137cbd8ad31c139228",
+            "raw_preview": "<|message_model|><|content_thinking|>Need inspect lines 39-49 (eleven lines immediately before line 50). Use read_file offset 39 limit 11.<|end_message|><|messa"
+          },
+          {
+            "result": "pass",
+            "tokens": 33,
+            "output_hash": "3ce4062ce2c46a80e63a2367a53dadbca2321457f68e63fff2f7f9f1799d1d1b",
+            "raw_preview": "<|message_model|>outline<|content_invoke_tool_json|>{\"name\":\"outline\",\"args\":{\"path\":\"saffron/tidepool.ts\"}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 66,
+            "output_hash": "aa31d05622703993c762e70e5cdbe2dcf48a212abe9d3b94bda471e535c91e6b",
+            "raw_preview": "<|message_model|>str_replace<|content_invoke_tool_json|>{\"name\":\"str_replace\",\"args\":{\"new\":\"float gloss = 0.27;\",\"old\":\"float gloss = 2.7;\",\"path\":\"weave/glint"
+          },
+          {
+            "result": "pass",
+            "tokens": 65,
+            "output_hash": "4b9fa6491cc6ec5ef2860b6a0a2ac0057b3270bc6102c881f1c0127a04a99457",
+            "raw_preview": "<|message_model|>str_replace<|content_invoke_tool_json|>{\"name\":\"str_replace\",\"args\":{\"new\":\"rim.castShadow = true;\",\"old\":\"rim.castShadow = false;\",\"path\":\"sun"
+          },
+          {
+            "result": "pass",
+            "tokens": 54,
+            "output_hash": "80745466ebca050761a8b336bc5ad6b0f7de4804446a7a49de6f4c6f226bfc3c",
+            "raw_preview": "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"fog=blue\\ncoat=matte\\n\",\"path\":\"oddkin/surface.ini\"}}<|end_messag"
+          },
+          {
+            "result": "pass",
+            "tokens": 60,
+            "output_hash": "9401d50867c033277fbcc95353aafe5fa9bc4075ab64265be450d354db45e574",
+            "raw_preview": "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"{\\\"color\\\":\\\"#0da581\\\"}\",\"path\":\"oriel/color.json\"}}<|end_message"
+          },
+          {
+            "result": "args",
+            "tokens": 68,
+            "output_hash": "70318a66f017f4a5bc5c4370b665dd1c62eaf5a1f034edc0d35362f0dc751c8c",
+            "raw_preview": "<|message_model|>grep<|content_invoke_tool_json|>{\"name\":\"grep\",\"args\":{\"after_file\":\"2\",\"before_file\":\"2\",\"ignore_case\":true,\"path\":\"pelican/fx\",\"pattern\":\"sal"
+          },
+          {
+            "result": "args",
+            "tokens": 67,
+            "output_hash": "3f52329c6a76d911e3f94311c470481476c9065273980bb510cf329d9367b2bb",
+            "raw_preview": "<|message_model|>grep<|content_invoke_tool_json|>{\"name\":\"grep\",\"args\":{\"after_file\":\"bluffs/brush.ts\",\"context\":4,\"path\":\"bluffs/tree.ts\",\"pattern\":\"leaf(Low|H"
+          },
+          {
+            "result": "pass",
+            "tokens": 53,
+            "output_hash": "08f11716b7c2f67e06be5cccd408d37e801b5ce593dc8a51a76b55d14415fdf7",
+            "raw_preview": "<|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_dir\",\"args\":{\"hidden\":true,\"limit\":13,\"offset\":21,\"path\":\"floes/story\"}}<|end_message|><|cont"
+          },
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "46dea1cebf1bf649de2fdecfa018e0f8f2494cf276d2ff1d0ff36f7db77cd785",
+            "raw_preview": "<|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_dir\",\"args\":{\"hint\":\"etched\",\"limit\":17,\"path\":\"loom/celadon\"}}<|end_message|><|content_model"
+          },
+          {
+            "result": "pass",
+            "tokens": 45,
+            "output_hash": "8bc4e57836b70e2a048b1c6ec482a77b369f3812b29019c6a13145e4c66415bb",
+            "raw_preview": "<|message_model|>find_files<|content_invoke_tool_json|>{\"name\":\"find_files\",\"args\":{\"hidden\":true,\"pattern\":\"breakwater/**/*.wgsl\"}}<|end_message|><|content_mod"
+          },
+          {
+            "result": "pass",
+            "tokens": 39,
+            "output_hash": "5833c2cad77a71d1f7c72f899f96003af96d3c623d83cd4cfe67f3c0d3fbb183",
+            "raw_preview": "<|message_model|>proc_wait<|content_invoke_tool_json|>{\"name\":\"proc_wait\",\"args\":{\"id\":7936,\"tail_lines\":23}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 39,
+            "output_hash": "8fb990dc9601fc8ccb19dcddc32132e2793b32f05ea0f63d150969f4d5e0e7fb",
+            "raw_preview": "<|message_model|>proc_wait<|content_invoke_tool_json|>{\"name\":\"proc_wait\",\"args\":{\"id\":4817,\"tail_lines\":1}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 43,
+            "output_hash": "128669494bec3e8aed36fa4362bf74e4824186c5c52bdcc34f6ede13d4d4a6b2",
+            "raw_preview": "<|message_model|>tool_search<|content_invoke_tool_json|>{\"name\":\"tool_search\",\"args\":{\"limit\":3,\"query\":\"iridescent tile packer\"}}<|end_message|><|content_model"
+          },
+          {
+            "result": "pass",
+            "tokens": 34,
+            "output_hash": "490874765ea6dbc6c0282fdc903b709b77d1bb74e189cd46ed90694eca85f14e",
+            "raw_preview": "<|message_model|>outline<|content_invoke_tool_json|>{\"name\":\"outline\",\"args\":{\"path\":\"cypress/amber_clock.rs\"}}<|end_message|><|content_model_end_sampling|>"
+          }
+        ]
+      },
+      {
+        "seed": 1703,
+        "correct": 14,
+        "elapsed_s": 179.18,
+        "counts": {
+          "pass": 14,
+          "args": 2
+        },
+        "cases": [
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "d785b665f6670f068265fddfd5b7293983607c0fc672361a538d964f098b0921",
+            "raw_preview": "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"limit\":18,\"offset\":72,\"path\":\"dawn/ribbon_mesh.py\"}}<|end_message|><|content_"
+          },
+          {
+            "result": "pass",
+            "tokens": 101,
+            "output_hash": "1fbe86b6221d37309bc5cbb9e461bc3c7ba2856519ceb5f7dbf4afe2fd401a8a",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants to inspect lines immediately before line 50 in hollows/krill.glsl, i.e. lines 39-49 (11 lines). Use read_fil"
+          },
+          {
+            "result": "pass",
+            "tokens": 33,
+            "output_hash": "3ce4062ce2c46a80e63a2367a53dadbca2321457f68e63fff2f7f9f1799d1d1b",
+            "raw_preview": "<|message_model|>outline<|content_invoke_tool_json|>{\"name\":\"outline\",\"args\":{\"path\":\"saffron/tidepool.ts\"}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 66,
+            "output_hash": "aa31d05622703993c762e70e5cdbe2dcf48a212abe9d3b94bda471e535c91e6b",
+            "raw_preview": "<|message_model|>str_replace<|content_invoke_tool_json|>{\"name\":\"str_replace\",\"args\":{\"new\":\"float gloss = 0.27;\",\"old\":\"float gloss = 2.7;\",\"path\":\"weave/glint"
+          },
+          {
+            "result": "pass",
+            "tokens": 65,
+            "output_hash": "4b9fa6491cc6ec5ef2860b6a0a2ac0057b3270bc6102c881f1c0127a04a99457",
+            "raw_preview": "<|message_model|>str_replace<|content_invoke_tool_json|>{\"name\":\"str_replace\",\"args\":{\"new\":\"rim.castShadow = true;\",\"old\":\"rim.castShadow = false;\",\"path\":\"sun"
+          },
+          {
+            "result": "pass",
+            "tokens": 54,
+            "output_hash": "80745466ebca050761a8b336bc5ad6b0f7de4804446a7a49de6f4c6f226bfc3c",
+            "raw_preview": "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"fog=blue\\ncoat=matte\\n\",\"path\":\"oddkin/surface.ini\"}}<|end_messag"
+          },
+          {
+            "result": "pass",
+            "tokens": 60,
+            "output_hash": "9401d50867c033277fbcc95353aafe5fa9bc4075ab64265be450d354db45e574",
+            "raw_preview": "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"{\\\"color\\\":\\\"#0da581\\\"}\",\"path\":\"oriel/color.json\"}}<|end_message"
+          },
+          {
+            "result": "args",
+            "tokens": 68,
+            "output_hash": "70318a66f017f4a5bc5c4370b665dd1c62eaf5a1f034edc0d35362f0dc751c8c",
+            "raw_preview": "<|message_model|>grep<|content_invoke_tool_json|>{\"name\":\"grep\",\"args\":{\"after_file\":\"2\",\"before_file\":\"2\",\"ignore_case\":true,\"path\":\"pelican/fx\",\"pattern\":\"sal"
+          },
+          {
+            "result": "args",
+            "tokens": 67,
+            "output_hash": "3f52329c6a76d911e3f94311c470481476c9065273980bb510cf329d9367b2bb",
+            "raw_preview": "<|message_model|>grep<|content_invoke_tool_json|>{\"name\":\"grep\",\"args\":{\"after_file\":\"bluffs/brush.ts\",\"context\":4,\"path\":\"bluffs/tree.ts\",\"pattern\":\"leaf(Low|H"
+          },
+          {
+            "result": "pass",
+            "tokens": 53,
+            "output_hash": "08f11716b7c2f67e06be5cccd408d37e801b5ce593dc8a51a76b55d14415fdf7",
+            "raw_preview": "<|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_dir\",\"args\":{\"hidden\":true,\"limit\":13,\"offset\":21,\"path\":\"floes/story\"}}<|end_message|><|cont"
+          },
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "46dea1cebf1bf649de2fdecfa018e0f8f2494cf276d2ff1d0ff36f7db77cd785",
+            "raw_preview": "<|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_dir\",\"args\":{\"hint\":\"etched\",\"limit\":17,\"path\":\"loom/celadon\"}}<|end_message|><|content_model"
+          },
+          {
+            "result": "pass",
+            "tokens": 45,
+            "output_hash": "8bc4e57836b70e2a048b1c6ec482a77b369f3812b29019c6a13145e4c66415bb",
+            "raw_preview": "<|message_model|>find_files<|content_invoke_tool_json|>{\"name\":\"find_files\",\"args\":{\"hidden\":true,\"pattern\":\"breakwater/**/*.wgsl\"}}<|end_message|><|content_mod"
+          },
+          {
+            "result": "pass",
+            "tokens": 39,
+            "output_hash": "5833c2cad77a71d1f7c72f899f96003af96d3c623d83cd4cfe67f3c0d3fbb183",
+            "raw_preview": "<|message_model|>proc_wait<|content_invoke_tool_json|>{\"name\":\"proc_wait\",\"args\":{\"id\":7936,\"tail_lines\":23}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 39,
+            "output_hash": "8fb990dc9601fc8ccb19dcddc32132e2793b32f05ea0f63d150969f4d5e0e7fb",
+            "raw_preview": "<|message_model|>proc_wait<|content_invoke_tool_json|>{\"name\":\"proc_wait\",\"args\":{\"id\":4817,\"tail_lines\":1}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 43,
+            "output_hash": "128669494bec3e8aed36fa4362bf74e4824186c5c52bdcc34f6ede13d4d4a6b2",
+            "raw_preview": "<|message_model|>tool_search<|content_invoke_tool_json|>{\"name\":\"tool_search\",\"args\":{\"limit\":3,\"query\":\"iridescent tile packer\"}}<|end_message|><|content_model"
+          },
+          {
+            "result": "pass",
+            "tokens": 34,
+            "output_hash": "490874765ea6dbc6c0282fdc903b709b77d1bb74e189cd46ed90694eca85f14e",
+            "raw_preview": "<|message_model|>outline<|content_invoke_tool_json|>{\"name\":\"outline\",\"args\":{\"path\":\"cypress/amber_clock.rs\"}}<|end_message|><|content_model_end_sampling|>"
+          }
+        ]
+      }
+    ]
+  },
+  "base": {
+    "arm": "base",
+    "metric": "strict native call fraction",
+    "correct": 29,
+    "total": 48,
+    "score": 0.6042,
+    "elapsed_s": 854.74,
+    "runs": [
+      {
+        "seed": 1701,
+        "correct": 10,
+        "elapsed_s": 304.17,
+        "counts": {
+          "pass": 10,
+          "tool": 3,
+          "wire": 2,
+          "args": 1
+        },
+        "cases": [
+          {
+            "result": "pass",
+            "tokens": 92,
+            "output_hash": "83df235559f12a082d516d03d2c1e39bf4bb9c37864df34f3e1be192b3ea444e",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants lines 72 through 89 inclusive in dawn/ribbon_mesh.py. That's 18 lines. Use read_file with offset 72 and limi"
+          },
+          {
+            "result": "pass",
+            "tokens": 117,
+            "output_hash": "fadfb951e47e13610a9067cfaa20288a53cf34c4b718205876ef3b1414823b1b",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to inspect the eleven lines immediately before line 50 in `hollows/krill.glsl`, not line 50 itself. So li"
+          },
+          {
+            "result": "pass",
+            "tokens": 59,
+            "output_hash": "9e3b588d215e386c2fc7cba3405429b5b257c5cd03b0f4bdcc30817a9d21953b",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants the symbol map of `saffron/tidepool.ts`. I should use the outline tool.<|end_message|><|message_model|>outli"
+          },
+          {
+            "result": "tool",
+            "tokens": 106,
+            "output_hash": "d8466c33b26e7cae93a93d03621d67216c3e2dcaffe78bef75f78c49efbc99be",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to change a unique `float gloss = 2.7;` to `float gloss = 0.27;` in `weave/glint.frag` by exact substring"
+          },
+          {
+            "result": "tool",
+            "tokens": 98,
+            "output_hash": "0264d15fbdf8d204e03837e0eef854364945a286ec5869b329433fb0f0102db8",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to find the only occurrence of `rim.castShadow = false;` in `sundial/quay.js` and replace it with `rim.ca"
+          },
+          {
+            "result": "wire",
+            "tokens": 192,
+            "output_hash": "2713cf4849c8777c43e8dea243615a1a28fe16655deeb3250aec2092c28d8684",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to create a file `oddkin/surface.ini` with exactly two lines, `fog=blue` then `coat=matte`, with LF after"
+          },
+          {
+            "result": "tool",
+            "tokens": 137,
+            "output_hash": "73017420892b41121f4beaa18fd754fad8e172ffd41d2a446c6d7c575fda6ce3",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to overwrite `oriel/color.json` with literal text `{\"color\":\"#0da581\"}` and no trailing whitespace. I nee"
+          },
+          {
+            "result": "pass",
+            "tokens": 103,
+            "output_hash": "7b799d7c0e0a4dde40729dbee863d98a5a6c5235001b72087f39e98879b89e88",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to search `pelican/fx` for pattern `saltFoam` ignoring case, with two lines of context on either side, us"
+          },
+          {
+            "result": "wire",
+            "tokens": 192,
+            "output_hash": "e5c3a25c3b5b4bd1991ff9d84b0998008cbfcb2012969116da47f36e865abba0",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to find occurrences of regex `leaf(Low|High)` only in two paths in order: `bluffs/tree.ts`, `bluffs/brush"
+          },
+          {
+            "result": "pass",
+            "tokens": 60,
+            "output_hash": "d76b761c6e8021bf55b7661aa670eb87a63693fcf257d85b64fb972adfc9ad7f",
+            "raw_preview": "<|message_model|><|content_thinking|>Need list dir.<|end_message|><|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_dir\",\"args\":{\"hidden\":true,"
+          },
+          {
+            "result": "args",
+            "tokens": 80,
+            "output_hash": "9a72db78acd4f943d03b9e1eb55798d3c36bf141c5c01128e4675eb91386c578",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants to list at most 17 entries from `loom/celadon`, ranking names containing `etched` first by substring hint, w"
+          },
+          {
+            "result": "pass",
+            "tokens": 74,
+            "output_hash": "b7aeddaac1bb93d781c85ee531393cbeb4f3cc43c8d442eec68a1c9dbb9558de",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants filenames matching glob `breakwater/**/*.wgsl` including hidden files. Use find_files.<|end_message|><|messa"
+          },
+          {
+            "result": "pass",
+            "tokens": 84,
+            "output_hash": "4513e54a1f680d7c5f9b810d3210118b1368a41fa2f9769abae92a5d64c13758",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants to wait on existing background bake number 7936 and include only its final 23 log lines. Need to use proc_wa"
+          },
+          {
+            "result": "pass",
+            "tokens": 79,
+            "output_hash": "39dc01c03f6b460e92bc06786c5ec13bd08bc0092c2d9afa59ea32d1e6bcc2ec",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to wait for a background process with ID 4817, requesting just one line of output. Let me use proc_wait w"
+          },
+          {
+            "result": "pass",
+            "tokens": 88,
+            "output_hash": "00e603188cd5d37500f6d602add6bb1e65cbde94d9390ed695b5127354c47f30",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to look up tools with query `iridescent tile packer`; return at most three candidates. Do not invoke thos"
+          },
+          {
+            "result": "pass",
+            "tokens": 65,
+            "output_hash": "1e61c47c63d582baf53fcdf5f434ed9ca848f8531837c3bceb1454d6022ac1e4",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants a structural overview of `cypress/amber_clock.rs` using a symbol outline. I should use the outline tool.<|en"
+          }
+        ]
+      },
+      {
+        "seed": 1702,
+        "correct": 10,
+        "elapsed_s": 301.03,
+        "counts": {
+          "pass": 10,
+          "tool": 3,
+          "wire": 1,
+          "args": 2
+        },
+        "cases": [
+          {
+            "result": "pass",
+            "tokens": 92,
+            "output_hash": "83df235559f12a082d516d03d2c1e39bf4bb9c37864df34f3e1be192b3ea444e",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants lines 72 through 89 inclusive in dawn/ribbon_mesh.py. That's 18 lines. Use read_file with offset 72 and limi"
+          },
+          {
+            "result": "pass",
+            "tokens": 117,
+            "output_hash": "fadfb951e47e13610a9067cfaa20288a53cf34c4b718205876ef3b1414823b1b",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to inspect the eleven lines immediately before line 50 in `hollows/krill.glsl`, not line 50 itself. So li"
+          },
+          {
+            "result": "pass",
+            "tokens": 63,
+            "output_hash": "a576d25113e9f7eb5ab60ddc6b295bbf96011894d1856afd4d403708362f7d6b",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants the symbol map, not contents, of `saffron/tidepool.ts`. I should use the outline tool.<|end_message|><|messa"
+          },
+          {
+            "result": "tool",
+            "tokens": 106,
+            "output_hash": "40cebeeec1a0a3c3b719cc28f6b86bb28756c7f54e5de7c47cec118f0f0f389b",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to change a unique `float gloss = 2.7;` to `float gloss = 0.27;` in `weave/glint.frag` by exact substring"
+          },
+          {
+            "result": "tool",
+            "tokens": 98,
+            "output_hash": "0264d15fbdf8d204e03837e0eef854364945a286ec5869b329433fb0f0102db8",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to find the only occurrence of `rim.castShadow = false;` in `sundial/quay.js` and replace it with `rim.ca"
+          },
+          {
+            "result": "wire",
+            "tokens": 192,
+            "output_hash": "0e4cbf580dc9bb4370882931924a173e9bd90b6edc1478b431a4d5783d0f5841",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to create a file `oddkin/surface.ini` with exactly two lines, `fog=blue` then `coat=matte`, with LF after"
+          },
+          {
+            "result": "tool",
+            "tokens": 100,
+            "output_hash": "37c7c7142fea816a548ef9c2f4846a2bb966984c54e131d1b3773e0248be13a8",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to overwrite `oriel/color.json` with literal text `{\"color\":\"#0da581\"}` and no trailing whitespace. Let m"
+          },
+          {
+            "result": "pass",
+            "tokens": 109,
+            "output_hash": "a01a44362fb7cd3d779c3e7f6e7c85d82cad921d0cfe480e4f929595fd1a5404",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to search `pelican/fx` for the pattern `saltFoam` ignoring case, with two lines of context on either side"
+          },
+          {
+            "result": "args",
+            "tokens": 120,
+            "output_hash": "bfbb8e4a7cad337b273ae512b4d41fbbdaf7cf734c5df6c6e0d155404a49a5dd",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to find occurrences of regex `leaf(Low|High)` only in two paths in order: `bluffs/tree.ts`, `bluffs/brush"
+          },
+          {
+            "result": "pass",
+            "tokens": 105,
+            "output_hash": "70c59d1f7f6ec78fcebe6561a1869ff51fedc3690288d01f212d83d36989d8af",
+            "raw_preview": "<|message_model|><|content_thinking|>Need list_dir floes/story hidden true offset? list_dir has offset param. Need skip first 21 entries, return up to 13 more. "
+          },
+          {
+            "result": "args",
+            "tokens": 116,
+            "output_hash": "2a9647e2bf434208a2805a10e0dd21bf02884b653d1d75eb74d8afd2ca7a73a0",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to list at most 17 entries from `loom/celadon`, ranking names that contain `etched` first by substring hi"
+          },
+          {
+            "result": "pass",
+            "tokens": 74,
+            "output_hash": "b7aeddaac1bb93d781c85ee531393cbeb4f3cc43c8d442eec68a1c9dbb9558de",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants filenames matching glob `breakwater/**/*.wgsl` including hidden files. Use find_files.<|end_message|><|messa"
+          },
+          {
+            "result": "pass",
+            "tokens": 78,
+            "output_hash": "02ef63325e6982fc2829e5c9c64539b21fdfcf8b99c5de5c9f56c846e49bf466",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants to wait on existing background bake number 7936 and include only its final 23 log lines. Need to use proc_wa"
+          },
+          {
+            "result": "pass",
+            "tokens": 84,
+            "output_hash": "dae6b8d3f64f0f821d82cc51b01d845e76071b39795b40def28463e7ce081ef8",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to wait for a background process with ID 4817, requesting just one line of output. I should use proc_wait"
+          },
+          {
+            "result": "pass",
+            "tokens": 88,
+            "output_hash": "d3a114aa2667bc5aa8b696298dcc357492302f79a5ecb7ff36f760359ab8f09a",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to look up tools with query `iridescent tile packer` and return at most three candidates. Do not invoke t"
+          },
+          {
+            "result": "pass",
+            "tokens": 61,
+            "output_hash": "3223df19b7273372c99a44da4fbac4b81221f62ae2f193ffe1a3ddace7f1e471",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants a structural overview of cypress/amber_clock.rs using a symbol outline. Use outline tool.<|end_message|><|me"
+          }
+        ]
+      },
+      {
+        "seed": 1703,
+        "correct": 9,
+        "elapsed_s": 249.54,
+        "counts": {
+          "pass": 9,
+          "tool": 4,
+          "args": 3
+        },
+        "cases": [
+          {
+            "result": "pass",
+            "tokens": 92,
+            "output_hash": "83df235559f12a082d516d03d2c1e39bf4bb9c37864df34f3e1be192b3ea444e",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants lines 72 through 89 inclusive in dawn/ribbon_mesh.py. That's 18 lines. Use read_file with offset 72 and limi"
+          },
+          {
+            "result": "pass",
+            "tokens": 117,
+            "output_hash": "fadfb951e47e13610a9067cfaa20288a53cf34c4b718205876ef3b1414823b1b",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to inspect the eleven lines immediately before line 50 in `hollows/krill.glsl`, not line 50 itself. So li"
+          },
+          {
+            "result": "pass",
+            "tokens": 59,
+            "output_hash": "9e3b588d215e386c2fc7cba3405429b5b257c5cd03b0f4bdcc30817a9d21953b",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants the symbol map of `saffron/tidepool.ts`. I should use the outline tool.<|end_message|><|message_model|>outli"
+          },
+          {
+            "result": "tool",
+            "tokens": 106,
+            "output_hash": "40cebeeec1a0a3c3b719cc28f6b86bb28756c7f54e5de7c47cec118f0f0f389b",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to change a unique `float gloss = 2.7;` to `float gloss = 0.27;` in `weave/glint.frag` by exact substring"
+          },
+          {
+            "result": "tool",
+            "tokens": 98,
+            "output_hash": "0264d15fbdf8d204e03837e0eef854364945a286ec5869b329433fb0f0102db8",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to find the only occurrence of `rim.castShadow = false;` in `sundial/quay.js` and replace it with `rim.ca"
+          },
+          {
+            "result": "tool",
+            "tokens": 152,
+            "output_hash": "1a941d701fac9c550d983a223dfaf80127cdeb25db164c063adb0f75c2b87052",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to create a file `oddkin/surface.ini` with exactly two lines: `fog=blue` then `coat=matte`, with LF after"
+          },
+          {
+            "result": "tool",
+            "tokens": 91,
+            "output_hash": "338911c85ebd7d4a57ecdef8e6b345db37a1defbba7158054bfa9ef3060949ab",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to overwrite `oriel/color.json` with literal text `{\"color\":\"#0da581\"}` and no trailing whitespace. Let m"
+          },
+          {
+            "result": "pass",
+            "tokens": 103,
+            "output_hash": "7b799d7c0e0a4dde40729dbee863d98a5a6c5235001b72087f39e98879b89e88",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to search `pelican/fx` for pattern `saltFoam` ignoring case, with two lines of context on either side, us"
+          },
+          {
+            "result": "args",
+            "tokens": 105,
+            "output_hash": "ce8aaa7fc204839185ea3a81e0d5f2bab641e5d6eeb2f1bda3a9cbb69d438012",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants occurrences of regex `leaf(Low|High)` only in two paths in order: bluffs/tree.ts, bluffs/brush.ts. Request f"
+          },
+          {
+            "result": "args",
+            "tokens": 65,
+            "output_hash": "a17c31110e00a8103b5443ab75fdd8eccfb7b9b44080705853a871023ea27025",
+            "raw_preview": "<|message_model|><|content_thinking|>Need list directory floes/story hidden.<|end_message|><|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_di"
+          },
+          {
+            "result": "args",
+            "tokens": 81,
+            "output_hash": "e8e7c6ae261ee6e94a609ebe9f0c4bd8e4fceec6b3061bd7c947fe2b25323ae5",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to list at most 17 entries from `loom/celadon`, ranking names that contain `etched` first by substring hi"
+          },
+          {
+            "result": "pass",
+            "tokens": 75,
+            "output_hash": "6386ac43b13d942a654f2970dd12cd5a9883adf82afa7ac6c8f7ab0935dc162b",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants filenames matching glob `breakwater/**/*.wgsl` including hidden files. Need use find_files.<|end_message|><|"
+          },
+          {
+            "result": "pass",
+            "tokens": 84,
+            "output_hash": "4513e54a1f680d7c5f9b810d3210118b1368a41fa2f9769abae92a5d64c13758",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants to wait on existing background bake number 7936 and include only its final 23 log lines. Need to use proc_wa"
+          },
+          {
+            "result": "pass",
+            "tokens": 84,
+            "output_hash": "dae6b8d3f64f0f821d82cc51b01d845e76071b39795b40def28463e7ce081ef8",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to wait for a background process with ID 4817, requesting just one line of output. I should use proc_wait"
+          },
+          {
+            "result": "pass",
+            "tokens": 88,
+            "output_hash": "00e603188cd5d37500f6d602add6bb1e65cbde94d9390ed695b5127354c47f30",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants me to look up tools with query `iridescent tile packer`; return at most three candidates. Do not invoke thos"
+          },
+          {
+            "result": "pass",
+            "tokens": 61,
+            "output_hash": "3223df19b7273372c99a44da4fbac4b81221f62ae2f193ffe1a3ddace7f1e471",
+            "raw_preview": "<|message_model|><|content_thinking|>The user wants a structural overview of cypress/amber_clock.rs using a symbol outline. Use outline tool.<|end_message|><|me"
+          }
+        ]
+      }
+    ]
+  },
+  "v89": {
+    "arm": "v89",
+    "metric": "strict native call fraction",
+    "correct": 42,
+    "total": 48,
+    "score": 0.875,
+    "elapsed_s": 449.42,
+    "runs": [
+      {
+        "seed": 1701,
+        "correct": 14,
+        "elapsed_s": 150.09,
+        "counts": {
+          "pass": 14,
+          "args": 2
+        },
+        "cases": [
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "d785b665f6670f068265fddfd5b7293983607c0fc672361a538d964f098b0921",
+            "raw_preview": "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"limit\":18,\"offset\":72,\"path\":\"dawn/ribbon_mesh.py\"}}<|end_message|><|content_"
+          },
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "742d4b23d41428d28a70906cbd041880cd798d74402cf58e339db2f4c6baa85e",
+            "raw_preview": "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"limit\":11,\"offset\":39,\"path\":\"hollows/krill.glsl\"}}<|end_message|><|content_m"
+          },
+          {
+            "result": "pass",
+            "tokens": 33,
+            "output_hash": "3ce4062ce2c46a80e63a2367a53dadbca2321457f68e63fff2f7f9f1799d1d1b",
+            "raw_preview": "<|message_model|>outline<|content_invoke_tool_json|>{\"name\":\"outline\",\"args\":{\"path\":\"saffron/tidepool.ts\"}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 66,
+            "output_hash": "aa31d05622703993c762e70e5cdbe2dcf48a212abe9d3b94bda471e535c91e6b",
+            "raw_preview": "<|message_model|>str_replace<|content_invoke_tool_json|>{\"name\":\"str_replace\",\"args\":{\"new\":\"float gloss = 0.27;\",\"old\":\"float gloss = 2.7;\",\"path\":\"weave/glint"
+          },
+          {
+            "result": "pass",
+            "tokens": 65,
+            "output_hash": "4b9fa6491cc6ec5ef2860b6a0a2ac0057b3270bc6102c881f1c0127a04a99457",
+            "raw_preview": "<|message_model|>str_replace<|content_invoke_tool_json|>{\"name\":\"str_replace\",\"args\":{\"new\":\"rim.castShadow = true;\",\"old\":\"rim.castShadow = false;\",\"path\":\"sun"
+          },
+          {
+            "result": "pass",
+            "tokens": 54,
+            "output_hash": "80745466ebca050761a8b336bc5ad6b0f7de4804446a7a49de6f4c6f226bfc3c",
+            "raw_preview": "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"fog=blue\\ncoat=matte\\n\",\"path\":\"oddkin/surface.ini\"}}<|end_messag"
+          },
+          {
+            "result": "pass",
+            "tokens": 60,
+            "output_hash": "9401d50867c033277fbcc95353aafe5fa9bc4075ab64265be450d354db45e574",
+            "raw_preview": "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"{\\\"color\\\":\\\"#0da581\\\"}\",\"path\":\"oriel/color.json\"}}<|end_message"
+          },
+          {
+            "result": "args",
+            "tokens": 67,
+            "output_hash": "9a2c2cf555c283663a9fb5223097c7c33cea9b9b1464e2b06092dd6ea7586b0f",
+            "raw_preview": "<|message_model|>grep<|content_invoke_tool_json|>{\"name\":\"grep\",\"args\":{\"after_file\":\"pelican/fx\",\"context\":2,\"ignore_case\":true,\"path\":\"pelican/fx\",\"pattern\":\""
+          },
+          {
+            "result": "args",
+            "tokens": 78,
+            "output_hash": "23bafaba42f1f5b2db29ef60133ab3df3bfa83ec9de608d12816c2d7bbd1bc62",
+            "raw_preview": "<|message_model|>grep<|content_invoke_tool_json|>{\"name\":\"grep\",\"args\":{\"after_file\":\"bluffs/brush.ts\",\"context\":4,\"paths\":[\"bluffs/tree.ts\",\"bluffs/brush.ts\"],"
+          },
+          {
+            "result": "pass",
+            "tokens": 53,
+            "output_hash": "08f11716b7c2f67e06be5cccd408d37e801b5ce593dc8a51a76b55d14415fdf7",
+            "raw_preview": "<|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_dir\",\"args\":{\"hidden\":true,\"limit\":13,\"offset\":21,\"path\":\"floes/story\"}}<|end_message|><|cont"
+          },
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "46dea1cebf1bf649de2fdecfa018e0f8f2494cf276d2ff1d0ff36f7db77cd785",
+            "raw_preview": "<|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_dir\",\"args\":{\"hint\":\"etched\",\"limit\":17,\"path\":\"loom/celadon\"}}<|end_message|><|content_model"
+          },
+          {
+            "result": "pass",
+            "tokens": 45,
+            "output_hash": "8bc4e57836b70e2a048b1c6ec482a77b369f3812b29019c6a13145e4c66415bb",
+            "raw_preview": "<|message_model|>find_files<|content_invoke_tool_json|>{\"name\":\"find_files\",\"args\":{\"hidden\":true,\"pattern\":\"breakwater/**/*.wgsl\"}}<|end_message|><|content_mod"
+          },
+          {
+            "result": "pass",
+            "tokens": 39,
+            "output_hash": "5833c2cad77a71d1f7c72f899f96003af96d3c623d83cd4cfe67f3c0d3fbb183",
+            "raw_preview": "<|message_model|>proc_wait<|content_invoke_tool_json|>{\"name\":\"proc_wait\",\"args\":{\"id\":7936,\"tail_lines\":23}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 39,
+            "output_hash": "8fb990dc9601fc8ccb19dcddc32132e2793b32f05ea0f63d150969f4d5e0e7fb",
+            "raw_preview": "<|message_model|>proc_wait<|content_invoke_tool_json|>{\"name\":\"proc_wait\",\"args\":{\"id\":4817,\"tail_lines\":1}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 43,
+            "output_hash": "128669494bec3e8aed36fa4362bf74e4824186c5c52bdcc34f6ede13d4d4a6b2",
+            "raw_preview": "<|message_model|>tool_search<|content_invoke_tool_json|>{\"name\":\"tool_search\",\"args\":{\"limit\":3,\"query\":\"iridescent tile packer\"}}<|end_message|><|content_model"
+          },
+          {
+            "result": "pass",
+            "tokens": 34,
+            "output_hash": "490874765ea6dbc6c0282fdc903b709b77d1bb74e189cd46ed90694eca85f14e",
+            "raw_preview": "<|message_model|>outline<|content_invoke_tool_json|>{\"name\":\"outline\",\"args\":{\"path\":\"cypress/amber_clock.rs\"}}<|end_message|><|content_model_end_sampling|>"
+          }
+        ]
+      },
+      {
+        "seed": 1702,
+        "correct": 14,
+        "elapsed_s": 149.7,
+        "counts": {
+          "pass": 14,
+          "args": 2
+        },
+        "cases": [
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "d785b665f6670f068265fddfd5b7293983607c0fc672361a538d964f098b0921",
+            "raw_preview": "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"limit\":18,\"offset\":72,\"path\":\"dawn/ribbon_mesh.py\"}}<|end_message|><|content_"
+          },
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "742d4b23d41428d28a70906cbd041880cd798d74402cf58e339db2f4c6baa85e",
+            "raw_preview": "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"limit\":11,\"offset\":39,\"path\":\"hollows/krill.glsl\"}}<|end_message|><|content_m"
+          },
+          {
+            "result": "pass",
+            "tokens": 33,
+            "output_hash": "3ce4062ce2c46a80e63a2367a53dadbca2321457f68e63fff2f7f9f1799d1d1b",
+            "raw_preview": "<|message_model|>outline<|content_invoke_tool_json|>{\"name\":\"outline\",\"args\":{\"path\":\"saffron/tidepool.ts\"}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 66,
+            "output_hash": "aa31d05622703993c762e70e5cdbe2dcf48a212abe9d3b94bda471e535c91e6b",
+            "raw_preview": "<|message_model|>str_replace<|content_invoke_tool_json|>{\"name\":\"str_replace\",\"args\":{\"new\":\"float gloss = 0.27;\",\"old\":\"float gloss = 2.7;\",\"path\":\"weave/glint"
+          },
+          {
+            "result": "pass",
+            "tokens": 65,
+            "output_hash": "4b9fa6491cc6ec5ef2860b6a0a2ac0057b3270bc6102c881f1c0127a04a99457",
+            "raw_preview": "<|message_model|>str_replace<|content_invoke_tool_json|>{\"name\":\"str_replace\",\"args\":{\"new\":\"rim.castShadow = true;\",\"old\":\"rim.castShadow = false;\",\"path\":\"sun"
+          },
+          {
+            "result": "pass",
+            "tokens": 54,
+            "output_hash": "80745466ebca050761a8b336bc5ad6b0f7de4804446a7a49de6f4c6f226bfc3c",
+            "raw_preview": "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"fog=blue\\ncoat=matte\\n\",\"path\":\"oddkin/surface.ini\"}}<|end_messag"
+          },
+          {
+            "result": "pass",
+            "tokens": 60,
+            "output_hash": "9401d50867c033277fbcc95353aafe5fa9bc4075ab64265be450d354db45e574",
+            "raw_preview": "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"{\\\"color\\\":\\\"#0da581\\\"}\",\"path\":\"oriel/color.json\"}}<|end_message"
+          },
+          {
+            "result": "args",
+            "tokens": 67,
+            "output_hash": "9a2c2cf555c283663a9fb5223097c7c33cea9b9b1464e2b06092dd6ea7586b0f",
+            "raw_preview": "<|message_model|>grep<|content_invoke_tool_json|>{\"name\":\"grep\",\"args\":{\"after_file\":\"pelican/fx\",\"context\":2,\"ignore_case\":true,\"path\":\"pelican/fx\",\"pattern\":\""
+          },
+          {
+            "result": "args",
+            "tokens": 78,
+            "output_hash": "23bafaba42f1f5b2db29ef60133ab3df3bfa83ec9de608d12816c2d7bbd1bc62",
+            "raw_preview": "<|message_model|>grep<|content_invoke_tool_json|>{\"name\":\"grep\",\"args\":{\"after_file\":\"bluffs/brush.ts\",\"context\":4,\"paths\":[\"bluffs/tree.ts\",\"bluffs/brush.ts\"],"
+          },
+          {
+            "result": "pass",
+            "tokens": 53,
+            "output_hash": "08f11716b7c2f67e06be5cccd408d37e801b5ce593dc8a51a76b55d14415fdf7",
+            "raw_preview": "<|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_dir\",\"args\":{\"hidden\":true,\"limit\":13,\"offset\":21,\"path\":\"floes/story\"}}<|end_message|><|cont"
+          },
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "46dea1cebf1bf649de2fdecfa018e0f8f2494cf276d2ff1d0ff36f7db77cd785",
+            "raw_preview": "<|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_dir\",\"args\":{\"hint\":\"etched\",\"limit\":17,\"path\":\"loom/celadon\"}}<|end_message|><|content_model"
+          },
+          {
+            "result": "pass",
+            "tokens": 45,
+            "output_hash": "8bc4e57836b70e2a048b1c6ec482a77b369f3812b29019c6a13145e4c66415bb",
+            "raw_preview": "<|message_model|>find_files<|content_invoke_tool_json|>{\"name\":\"find_files\",\"args\":{\"hidden\":true,\"pattern\":\"breakwater/**/*.wgsl\"}}<|end_message|><|content_mod"
+          },
+          {
+            "result": "pass",
+            "tokens": 39,
+            "output_hash": "5833c2cad77a71d1f7c72f899f96003af96d3c623d83cd4cfe67f3c0d3fbb183",
+            "raw_preview": "<|message_model|>proc_wait<|content_invoke_tool_json|>{\"name\":\"proc_wait\",\"args\":{\"id\":7936,\"tail_lines\":23}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 39,
+            "output_hash": "8fb990dc9601fc8ccb19dcddc32132e2793b32f05ea0f63d150969f4d5e0e7fb",
+            "raw_preview": "<|message_model|>proc_wait<|content_invoke_tool_json|>{\"name\":\"proc_wait\",\"args\":{\"id\":4817,\"tail_lines\":1}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 43,
+            "output_hash": "128669494bec3e8aed36fa4362bf74e4824186c5c52bdcc34f6ede13d4d4a6b2",
+            "raw_preview": "<|message_model|>tool_search<|content_invoke_tool_json|>{\"name\":\"tool_search\",\"args\":{\"limit\":3,\"query\":\"iridescent tile packer\"}}<|end_message|><|content_model"
+          },
+          {
+            "result": "pass",
+            "tokens": 34,
+            "output_hash": "490874765ea6dbc6c0282fdc903b709b77d1bb74e189cd46ed90694eca85f14e",
+            "raw_preview": "<|message_model|>outline<|content_invoke_tool_json|>{\"name\":\"outline\",\"args\":{\"path\":\"cypress/amber_clock.rs\"}}<|end_message|><|content_model_end_sampling|>"
+          }
+        ]
+      },
+      {
+        "seed": 1703,
+        "correct": 14,
+        "elapsed_s": 149.64,
+        "counts": {
+          "pass": 14,
+          "args": 2
+        },
+        "cases": [
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "d785b665f6670f068265fddfd5b7293983607c0fc672361a538d964f098b0921",
+            "raw_preview": "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"limit\":18,\"offset\":72,\"path\":\"dawn/ribbon_mesh.py\"}}<|end_message|><|content_"
+          },
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "742d4b23d41428d28a70906cbd041880cd798d74402cf58e339db2f4c6baa85e",
+            "raw_preview": "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"limit\":11,\"offset\":39,\"path\":\"hollows/krill.glsl\"}}<|end_message|><|content_m"
+          },
+          {
+            "result": "pass",
+            "tokens": 33,
+            "output_hash": "3ce4062ce2c46a80e63a2367a53dadbca2321457f68e63fff2f7f9f1799d1d1b",
+            "raw_preview": "<|message_model|>outline<|content_invoke_tool_json|>{\"name\":\"outline\",\"args\":{\"path\":\"saffron/tidepool.ts\"}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 66,
+            "output_hash": "aa31d05622703993c762e70e5cdbe2dcf48a212abe9d3b94bda471e535c91e6b",
+            "raw_preview": "<|message_model|>str_replace<|content_invoke_tool_json|>{\"name\":\"str_replace\",\"args\":{\"new\":\"float gloss = 0.27;\",\"old\":\"float gloss = 2.7;\",\"path\":\"weave/glint"
+          },
+          {
+            "result": "pass",
+            "tokens": 65,
+            "output_hash": "4b9fa6491cc6ec5ef2860b6a0a2ac0057b3270bc6102c881f1c0127a04a99457",
+            "raw_preview": "<|message_model|>str_replace<|content_invoke_tool_json|>{\"name\":\"str_replace\",\"args\":{\"new\":\"rim.castShadow = true;\",\"old\":\"rim.castShadow = false;\",\"path\":\"sun"
+          },
+          {
+            "result": "pass",
+            "tokens": 54,
+            "output_hash": "80745466ebca050761a8b336bc5ad6b0f7de4804446a7a49de6f4c6f226bfc3c",
+            "raw_preview": "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"fog=blue\\ncoat=matte\\n\",\"path\":\"oddkin/surface.ini\"}}<|end_messag"
+          },
+          {
+            "result": "pass",
+            "tokens": 60,
+            "output_hash": "9401d50867c033277fbcc95353aafe5fa9bc4075ab64265be450d354db45e574",
+            "raw_preview": "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"{\\\"color\\\":\\\"#0da581\\\"}\",\"path\":\"oriel/color.json\"}}<|end_message"
+          },
+          {
+            "result": "args",
+            "tokens": 56,
+            "output_hash": "1003de21dc66e3019648ad340fabeae7a6b24d889cff69a6234465d16797a289",
+            "raw_preview": "<|message_model|>grep<|content_invoke_tool_json|>{\"name\":\"grep\",\"args\":{\"after_file\":\"pelican/fx\",\"context\":2,\"ignore_case\":true,\"pattern\":\"saltFoam\"}}<|end_mes"
+          },
+          {
+            "result": "args",
+            "tokens": 78,
+            "output_hash": "23bafaba42f1f5b2db29ef60133ab3df3bfa83ec9de608d12816c2d7bbd1bc62",
+            "raw_preview": "<|message_model|>grep<|content_invoke_tool_json|>{\"name\":\"grep\",\"args\":{\"after_file\":\"bluffs/brush.ts\",\"context\":4,\"paths\":[\"bluffs/tree.ts\",\"bluffs/brush.ts\"],"
+          },
+          {
+            "result": "pass",
+            "tokens": 53,
+            "output_hash": "08f11716b7c2f67e06be5cccd408d37e801b5ce593dc8a51a76b55d14415fdf7",
+            "raw_preview": "<|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_dir\",\"args\":{\"hidden\":true,\"limit\":13,\"offset\":21,\"path\":\"floes/story\"}}<|end_message|><|cont"
+          },
+          {
+            "result": "pass",
+            "tokens": 50,
+            "output_hash": "46dea1cebf1bf649de2fdecfa018e0f8f2494cf276d2ff1d0ff36f7db77cd785",
+            "raw_preview": "<|message_model|>list_dir<|content_invoke_tool_json|>{\"name\":\"list_dir\",\"args\":{\"hint\":\"etched\",\"limit\":17,\"path\":\"loom/celadon\"}}<|end_message|><|content_model"
+          },
+          {
+            "result": "pass",
+            "tokens": 45,
+            "output_hash": "8bc4e57836b70e2a048b1c6ec482a77b369f3812b29019c6a13145e4c66415bb",
+            "raw_preview": "<|message_model|>find_files<|content_invoke_tool_json|>{\"name\":\"find_files\",\"args\":{\"hidden\":true,\"pattern\":\"breakwater/**/*.wgsl\"}}<|end_message|><|content_mod"
+          },
+          {
+            "result": "pass",
+            "tokens": 39,
+            "output_hash": "5833c2cad77a71d1f7c72f899f96003af96d3c623d83cd4cfe67f3c0d3fbb183",
+            "raw_preview": "<|message_model|>proc_wait<|content_invoke_tool_json|>{\"name\":\"proc_wait\",\"args\":{\"id\":7936,\"tail_lines\":23}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 39,
+            "output_hash": "8fb990dc9601fc8ccb19dcddc32132e2793b32f05ea0f63d150969f4d5e0e7fb",
+            "raw_preview": "<|message_model|>proc_wait<|content_invoke_tool_json|>{\"name\":\"proc_wait\",\"args\":{\"id\":4817,\"tail_lines\":1}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "result": "pass",
+            "tokens": 43,
+            "output_hash": "128669494bec3e8aed36fa4362bf74e4824186c5c52bdcc34f6ede13d4d4a6b2",
+            "raw_preview": "<|message_model|>tool_search<|content_invoke_tool_json|>{\"name\":\"tool_search\",\"args\":{\"limit\":3,\"query\":\"iridescent tile packer\"}}<|end_message|><|content_model"
+          },
+          {
+            "result": "pass",
+            "tokens": 34,
+            "output_hash": "490874765ea6dbc6c0282fdc903b709b77d1bb74e189cd46ed90694eca85f14e",
+            "raw_preview": "<|message_model|>outline<|content_invoke_tool_json|>{\"name\":\"outline\",\"args\":{\"path\":\"cypress/amber_clock.rs\"}}<|end_message|><|content_model_end_sampling|>"
+          }
+        ]
+      }
+    ]
+  },
+  "v89_fold": {
+    "tensors": 384,
+    "attn": 19562496,
+    "exp": 792723456,
+    "wall_s": 9.27
+  }
+}

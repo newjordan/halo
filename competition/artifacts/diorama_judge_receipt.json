@@ -1,0 +1,236 @@
+{
+  "prompts_sha": "0688ac07d2a2d3c752d12c1ba1c88665978856813849dd674021d2bf541f2f6a",
+  "adapter_sha": "2900a5564d777949d771b50b7ff705fe18d5b6a613183311f8ff45421f89d58f",
+  "max_new_tokens": 8192,
+  "arms": {
+    "base": {
+      "load_s": 14.39,
+      "sets": {
+        "fresh5": {
+          "wall_s": 1439.51,
+          "items": {
+            "j01_desert_orrery": {
+              "tokens": 7631,
+              "stopped": true,
+              "bytes": 18545,
+              "has_three": true,
+              "has_html_end": true,
+              "has_braille": false,
+              "sha256": "300a74b601c4a7663d4e38f40e83f2bbc5709298aaca46d96aa93921d815e7d0"
+            },
+            "j02_metro_greenhouse": {
+              "tokens": 8192,
+              "stopped": false,
+              "bytes": 19721,
+              "has_three": true,
+              "has_html_end": false,
+              "has_braille": false,
+              "sha256": "0dcac7533f5defb4aeb8e0b06f97d2c623a143afa934d6040dc728516a50d80f"
+            },
+            "j03_tidal_clocktower": {
+              "tokens": 6898,
+              "stopped": true,
+              "bytes": 15668,
+              "has_three": true,
+              "has_html_end": true,
+              "has_braille": false,
+              "sha256": "adb7101c8a1e508c1a8db069ca78dbe89bfebd6a0d8f78ffa90ac800ac33df68"
+            },
+            "j04_arctic_airship_dock": {
+              "tokens": 8192,
+              "stopped": false,
+              "bytes": 19638,
+              "has_three": true,
+              "has_html_end": false,
+              "has_braille": false,
+              "sha256": "1cdc901eb7acd9f36331ae13faa62fe1eedd810c90adbbdc8bb2e9e4820f3388"
+            },
+            "j05_hillside_apiary": {
+              "tokens": 8192,
+              "stopped": false,
+              "bytes": 20972,
+              "has_three": true,
+              "has_html_end": false,
+              "has_braille": false,
+              "sha256": "6cc1df27a35204d950ec8826fa0f6d2817ce732e7660c4d3d573aa9b1fd0e39a"
+            }
+          }
+        },
+        "dio5": {
+          "wall_s": 1444.35,
+          "items": {
+            "dio01_kyoto_rain_canal": {
+              "tokens": 8192,
+              "stopped": false,
+              "bytes": 19524,
+              "has_three": true,
+              "has_html_end": false,
+              "has_braille": false,
+              "sha256": "165104dc721865f04b1069711f79dfe05de30f4e02bd1913dc3a34f499a8521a"
+            },
+            "dio02_alpine_timber_mill": {
+              "tokens": 6438,
+              "stopped": true,
+              "bytes": 13817,
+              "has_three": true,
+              "has_html_end": true,
+              "has_braille": false,
+              "sha256": "aa73d2e6dcf63c374ad2a094b67bd31301c1db6c3692d26ffdf31b273e926624"
+            },
+            "dio03_voxel_coral_shrine": {
+              "tokens": 8192,
+              "stopped": false,
+              "bytes": 19623,
+              "has_three": true,
+              "has_html_end": false,
+              "has_braille": false,
+              "sha256": "902daa3f5303fdae7651b802813605461285b6d03f561c327615aa4974baf024"
+            },
+            "dio04_cenote_conservatory": {
+              "tokens": 7537,
+              "stopped": true,
+              "bytes": 17634,
+              "has_three": true,
+              "has_html_end": true,
+              "has_braille": false,
+              "sha256": "a005f9a3d2d8e590329d1e1cc4ca0230d18c4c950256db8c7f4472253193790e"
+            },
+            "ood01_monsoon_teahouse_cliff": {
+              "tokens": 7841,
+              "stopped": true,
+              "bytes": 16837,
+              "has_three": true,
+              "has_html_end": true,
+              "has_braille": false,
+              "sha256": "880655a6d2d4a162c4ac40eb1a4669d03fded6a12c9e8ba978acb61513f1e137"
+            }
+          }
+        }
+      }
+    },
+    "v88": {
+      "load_s": 17.62,
+      "sets": {
+        "fresh5": {
+          "wall_s": 1480.3,
+          "items": {
+            "j01_desert_orrery": {
+              "tokens": 7535,
+              "stopped": true,
+              "bytes": 17413,
+              "has_three": true,
+              "has_html_end": true,
+              "has_braille": false,
+              "sha256": "f8f24c74627981ba4ad84dc17022c03432a6c0d947cade5dafa99d308751a015"
+            },
+            "j02_metro_greenhouse": {
+              "tokens": 8192,
+              "stopped": false,
+              "bytes": 18560,
+              "has_three": true,
+              "has_html_end": false,
+              "has_braille": false,
+              "sha256": "2b30e84184c3fa76ee6dd5945ef43f0e577f595de6711ff60539dbccaae065b2"
+            },
+            "j03_tidal_clocktower": {
+              "tokens": 8192,
+              "stopped": false,
+              "bytes": 19040,
+              "has_three": true,
+              "has_html_end": false,
+              "has_braille": false,
+              "sha256": "85ab2cd8f704ae3bc66c3493cdf0727be3381e8047cf0865a9f217ab7a4aa34a"
+            },
+            "j04_arctic_airship_dock": {
+              "tokens": 5836,
+              "stopped": true,
+              "bytes": 12806,
+              "has_three": true,
+              "has_html_end": true,
+              "has_braille": false,
+              "sha256": "59c1ba1a8ef4bdc10bd0bd67978c7a8e00f30b748dacd6cbd66aa687aa387301"
+            },
+            "j05_hillside_apiary": {
+              "tokens": 6656,
+              "stopped": true,
+              "bytes": 16874,
+              "has_three": true,
+              "has_html_end": true,
+              "has_braille": false,
+              "sha256": "132bab121950a11c6df7d1cfbda407c0178be67ac12a71f8049c0034d7b7cbfd"
+            }
+          }
+        },
+        "dio5": {
+          "wall_s": 1406.84,
+          "items": {
+            "dio01_kyoto_rain_canal": {
+              "tokens": 7979,
+              "stopped": true,
+              "bytes": 18143,
+              "has_three": true,
+              "has_html_end": true,
+              "has_braille": false,
+              "sha256": "78173bc1957f3116ff015ac8d1323ca7c14a6b4c9417a4d09f5c4d5cfed54ae5"
+            },
+            "dio02_alpine_timber_mill": {
+              "tokens": 4307,
+              "stopped": true,
+              "bytes": 8969,
+              "has_three": true,
+              "has_html_end": true,
+              "has_braille": false,
+              "sha256": "36946237a43142210a5596f62b7ab04780fa378db807f7a953f22f406d52a2f3"
+            },
+            "dio03_voxel_coral_shrine": {
+              "tokens": 6595,
+              "stopped": true,
+              "bytes": 15028,
+              "has_three": true,
+              "has_html_end": true,
+              "has_braille": false,
+              "sha256": "2207989cc48465287a74f9c7ca8dff9eee901b3f22955a18716f0d0b6eea05e1"
+            },
+            "dio04_cenote_conservatory": {
+              "tokens": 6328,
+              "stopped": true,
+              "bytes": 14216,
+              "has_three": true,
+              "has_html_end": true,
+              "has_braille": false,
+              "sha256": "96a3e63a04007db3623245a36e45054c4e85f62e8b0e7bf3031f178397bc277a"
+            },
+            "ood01_monsoon_teahouse_cliff": {
+              "tokens": 7298,
+              "stopped": true,
+              "bytes": 15102,
+              "has_three": true,
+              "has_html_end": true,
+              "has_braille": false,
+              "sha256": "c033ff689e93427fccf6fc1def343be3005295c8dda1063d387250333fd6bb1e"
+            }
+          }
+        }
+      }
+    }
+  },
+  "merge": {
+    "path": "halo_native_restore_gathered",
+    "ok": true,
+    "wall_s": 183.92,
+    "adapter_check": {
+      "peft_type": "LORA_WITH_EP_EXPERT_LORA",
+      "params": 812285952,
+      "tensors": 384,
+      "bytes": 1624634016,
+      "sha256": "2900a5564d777949d771b50b7ff705fe18d5b6a613183311f8ff45421f89d58f"
+    },
+    "trainable": {
+      "attention": 19562496,
+      "expert": 792723456,
+      "total": 812285952
+    }
+  },
+  "total_wall_s": 5999.94,
+  "est_cost_usd": 9.7999
+}

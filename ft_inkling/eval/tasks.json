@@ -1,0 +1,18 @@
+[
+ ["Show just lines 72 through 89 inclusive in `dawn/ribbon_mesh.py`. Send an explicit starting line and count.","read_file",{"path":"dawn/ribbon_mesh.py","offset":72,"limit":18}],
+ ["Inspect the eleven lines immediately before line 50 in `hollows/krill.glsl`, not line 50 itself. Use a single ranged read.","read_file",{"path":"hollows/krill.glsl","offset":39,"limit":11}],
+ ["Give me the symbol map, not the contents, of `saffron/tidepool.ts`.","outline",{"path":"saffron/tidepool.ts"}],
+ ["In `weave/glint.frag` change the unique `float gloss = 2.7;` to `float gloss = 0.27;` by exact substring replacement, including each semicolon.","str_replace",{"path":"weave/glint.frag","old":"float gloss = 2.7;","new":"float gloss = 0.27;"}],
+ ["The only occurrence of `rim.castShadow = false;` in `sundial/quay.js` should become `rim.castShadow = true;`. Use the full statement for a literal replacement.","str_replace",{"path":"sundial/quay.js","old":"rim.castShadow = false;","new":"rim.castShadow = true;"}],
+ ["Create `oddkin/surface.ini` with exactly two lines, `fog=blue` then `coat=matte`. Use LF after BOTH lines. Write the whole file.","write_file",{"path":"oddkin/surface.ini","content":"fog=blue\ncoat=matte\n"}],
+ ["Overwrite `oriel/color.json` with the literal text `{\"color\":\"#0da581\"}` and no trailing whitespace.","write_file",{"path":"oriel/color.json","content":"{\"color\":\"#0da581\"}"}],
+ ["Search `pelican/fx` for the pattern `saltFoam` ignoring case. Include two lines of context on either side. Use one path.","grep",{"path":"pelican/fx","pattern":"saltFoam","ignore_case":true,"context":2}],
+ ["Find occurrences of the regex `leaf(Low|High)` only in these two paths in this order: `bluffs/tree.ts`, `bluffs/brush.ts`. Request four lines of context.","grep",{"pattern":"leaf(Low|High)","paths":["bluffs/tree.ts","bluffs/brush.ts"],"context":4}],
+ ["Show the directory `floes/story` including hidden entries. Skip its first 21 entries and return up to 13 more.","list_dir",{"path":"floes/story","hidden":true,"offset":21,"limit":13}],
+ ["List at most 17 entries from `loom/celadon`, ranking names that contain `etched` first by substring hint, without filtering.","list_dir",{"path":"loom/celadon","hint":"etched","limit":17}],
+ ["Return filenames matching the glob `breakwater/**/*.wgsl` including hidden files. Do not search their contents.","find_files",{"pattern":"breakwater/**/*.wgsl","hidden":true}],
+ ["Wait on existing background bake number 7936 and include only its final 23 log lines. No relaunch.","proc_wait",{"id":7936,"tail_lines":23}],
+ ["The foil panorama renderer is already running with ID 4817. Wait for it, requesting just one line of output.","proc_wait",{"id":4817,"tail_lines":1}],
+ ["Look up tools with the query `iridescent tile packer`; return at most three candidates. Do not invoke those tools.","tool_search",{"query":"iridescent tile packer","limit":3}],
+ ["Get a structural overview of `cypress/amber_clock.rs` using a symbol outline. Don't read the source body.","outline",{"path":"cypress/amber_clock.rs"}]
+]

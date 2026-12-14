@@ -1,165 +1,111 @@
-# Halo Competition submission: competition/submission.yaml. You fill it in your private copy and hand it in
-# with your final code in your public fork. competition/SUBMISSION.md goes with it: the compact description
-# of your submission.
-#
-# One file for every track. Fill sections 1 to 3 and section 7 for every track, section 4 (optimization) or 5
-# (post-training) for your track, and section 6 if you list partner_tracks. Leave the other sections as they
-# are. Section 7 also says which submission is judged.
-#
-# You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
-# rerun and measure your submission after the cutoff.
-#
-# Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
-# file does not have (outside `extra`), a quoted number or a YAML error makes the whole file unreadable.
-
 schema: 1
 
-# ------------------------------------------------------------------------------------------------------------
-# 1. What this is                                                                               (every track)
-# ------------------------------------------------------------------------------------------------------------
+# 1. What this is
+track: "ft-inkling"
+partner_tracks:
+  - "modal"
+title: "Bodkin: Inkling-2-Mini Hybrid Attention + MoE Expert LoRA for Strict Native Tool Calling"
+description: >-
+  Post-trains thinkingmachines/Inkling-2-Mini (rev fcd43a42) with Halo's hybrid attention plus
+  grouped-expert MoE LoRA (rank 32, alpha 64, 812,285,952 trainable parameters across 24 layers x
+  128 experts and 6 attention projections) on 386 curated AngelX tool-calling workflows and
+  visual-craft studies (1,840 continuous 8,192-token rows, 1,544,259 supervised labels). Evaluated
+  identically in PyTorch BF16 against the pinned base on a frozen, zero-overlap 16-task x 3-seed
+  strict native tool-calling benchmark (48 completions per arm), raising strict pass from 29/48
+  (60.4%) to 42/48 (87.5%, +27.1pp), cutting tool/wire errors from 13/48 to 0/48, and reducing
+  wall-clock evaluation time 1.90x (449.4s vs 854.7s) by eliminating unnecessary thinking loops
+  (0/48 vs 48/48 turns on base) at identical per-token BF16 throughput (5.49 agg tok/s).
+base_commit: "2ffbfc15639dc288163214618e17a2e76d63c1fa"
 
-# Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
-#   optimization    opt-<model>   make Halo train that model faster or with less memory
-#   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
-# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
-
-# Best-use tracks this project also enters, one per partner platform you used:
-#   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
-# They aren't separate projects. Each is judged on its own.
-partner_tracks: []
-
-# One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
-
-# What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
-
-# The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
-# characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
-# and the submitted commit is your submission.
-base_commit: ""
-
-# ------------------------------------------------------------------------------------------------------------
-# 2. How we run it                                                                              (every track)
-# ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
-# report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
-# time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
-# The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
-# a config key no config declares. The rerun has no tokens and installs nothing (a change to pyproject.toml or
-# uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
-# Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
-# With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
-# an rl or weight-sync row (README, "Measuring an optimization").
+# 2. How we run it
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python -B ft_inkling/eval/judge.py --model <MODEL_DIR>"
+  config: "ft_inkling/configs/sft.yaml"
+  gpus: 1
+  hardware: "H200"
+  minutes: 8
 
-# ------------------------------------------------------------------------------------------------------------
-# 3. What you measured                                                                          (every track)
-# ------------------------------------------------------------------------------------------------------------
-# Your own numbers. Ours are the ones that count; if they are far from yours, we ask you to fix the
-# submission before we score it. Measure the base commit and your commit in the same job, with the same seed
-# and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
-# and compare.py report prints the block for this section (README, "Measuring an optimization").
+# 3. What you measured
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: "strict native tool-call pass rate (exact tool name, typed JSON args, wire format)"
+  unit: "fraction of 48 responses (16 tasks x 3 seeds)"
+  baseline: 0.6042
+  value: 0.875
+  repeats: 3
+  seed: 8902
+  conditions: >-
+    thinkingmachines/Inkling-2-Mini rev fcd43a4241eb71e9f56f5f4d4bb125438cc613d9,
+    identical BF16 PyTorch inference path (native 384-tensor adapter fold via ft_inkling/restore.py),
+    16 zero-overlap held-out tasks (14 declared AngelX tools; 0 shared prompt 8-grams, 0 duplicate
+    arg sets), eval seeds [1701, 1702, 1703], training seed 8902, temperature=0.2, top_p=1.0,
+    top_k=0, max_new_tokens=192, reasoning_effort=low, eos_token_id=200006, pad_token_id=199999.
+  points:
+  - {label: "seed 1701 (16 tasks)", baseline: 0.625, value: 0.875}
+  - {label: "seed 1702 (16 tasks)", baseline: 0.625, value: 0.875}
+  - {label: "seed 1703 (16 tasks)", baseline: 0.5625, value: 0.875}
 
-# ------------------------------------------------------------------------------------------------------------
-# 4. Optimization tracks                                                                         (opt-* only)
-# ------------------------------------------------------------------------------------------------------------
+# 4. Optimization tracks (unused on ft-inkling)
 optimization:
-  # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
-  # A reference row gives it (README, "Measuring an optimization").
-  # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
-  # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
   category: ""
-  # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
-  # explain why in `dataset_reason`.
   dataset: ""
   subset: ""
   dataset_reason: ""
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
-                    # optimization, with a link to your writeup. Recommended for your final submission.
+  post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 5. Post-training tracks                                                                         (ft-* only)
-# ------------------------------------------------------------------------------------------------------------
+# 5. Post-training tracks
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
-                        # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
-                        # about what you fine-tuned with Halo, with a link to your writeup
+  checkpoint: "https://huggingface.co/Frosty40/Inkling-2-Mini-Bodkin-MoE-LoRA"
+  recipe: "ft_inkling/configs/sft.yaml"
+  command: "python -B -u scripts/training/sft.py ft_inkling/configs/sft.yaml"
+  dataset: "https://huggingface.co/datasets/Frosty40/Inkling-2-Mini-Bodkin-SFT"
+  dataset_code: "ft_inkling/build_data.py"
+  generated_with:
+    - "local: human-authored & AngelX harness sessions (curated)"
+  eval_command: "python -B ft_inkling/eval/judge.py --model <MODEL_DIR>"
+  eval_data: "ft_inkling/eval/tasks.json"
+  post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 6. Best-use tracks                                                               (anything in partner_tracks)
-# ------------------------------------------------------------------------------------------------------------
-# Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
-# much, and why. A platform you don't disclose there can't count toward its partner's track.
+# 6. Best-use tracks
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Modal (1x NVIDIA H200 SXM, public.ecr.aws/whitecircle/halo:hopper-1.3.0) for Halo hybrid attention + MoE expert LoRA SFT training (v89 345 steps and v88 487-step control), native dequantized BF16 checkpoint merge/export, and the paired 10-prompt greedy diorama control."
+  url: "https://huggingface.co/spaces/Frosty40/bodkin-ft-inkling"
   video: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 7. Which submission is judged, and the rest                                                   (every track)
-# ------------------------------------------------------------------------------------------------------------
-# WHICH SUBMISSION IS JUDGED. READ THIS.
-#   - One submission per track is judged for places, for the whole competition.
-#   - It is the last commit that your public fork holds at the cutoff on the branch competition/SUBMISSION.md
-#     names. An earlier commit is not judged, even if it performed better, so be careful with what you push
-#     last. Set final_review: true in that commit: it marks the version you hand in and makes `writeup`
-#     required.
-#   - About every 30 minutes the competition's GitHub App reads the newest commit of each pushed branch and
-#     keeps the time it first saw it, so push your final version as soon as the work is done.
-#   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
-#     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
-#     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
-# TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
-# submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
-# Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
-# the sessions you used for this submission.
-#   1. Remove secrets: run a scanner such as `trufflehog filesystem ./trajectories`, then redact what it finds.
-#   2. Compress: tar -czf trajectories.tar.gz trajectories/
-#   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
-#      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
-#      for example trajectories.tar.gz.
+# 7. Which submission is judged, and the rest
+final_review: true
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
-# Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
-# model and GPU type. If you measured with a reference row, also name it as `reference_row`.
-# Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+builds_on: []
+writeup: "https://huggingface.co/spaces/Frosty40/bodkin-ft-inkling"
+artifacts:
+  - "competition/artifacts/spark_3seed_tool_judge.json"
+  - "competition/artifacts/diorama_judge_receipt.json"
+  - "competition/artifacts/diorama_render_audit.json"
+agents:
+  - name: "Antigravity"
+    model: "Gemini 4 Neon"
+  - name: "Antigravity"
+    model: "Gemini 4 Carbon"
+  - name: "Codex CLI"
+    model: "GPT-5.4"
+  - name: "Angel"
+    model: "GPT-6.3-Astra"
+notes: >-
+  Selected candidate: Bodkin (v89), adapter_model.safetensors SHA-256
+  481c85fcc165af62878dec40d2f7537dfe79398e26cc5c95284daf36ce3f0418, 345 steps, batch 1x8, cosine
+  peak LR 1.5e-5, 15 warmup steps, seed 8902, 1,840 continuous 8,192-token rows (1,544,259
+  supervised labels incl. 251,930 tool labels). Matched 3-arm PyTorch BF16 results: Base 29/48
+  (60.4%, 854.7s, 97.7 mean tok, 48/48 thinking turns), v88 control 40/48 (83.3%, 511.0s), Bodkin
+  v89 42/48 (87.5%, 449.4s, 51.4 mean tok, 0/48 thinking turns, 0/48 tool/wire errors). Stock PEFT
+  does not load the 792.7M grouped-expert adapter parameters; use ft_inkling/restore.py to fold
+  all 384 BF16 tensors onto the dequantized base.
+limitations: >-
+  Strict native tool-call evaluation measures single-turn tool selection, typed argument accuracy,
+  and wire formatting across 14 declared tools; it does not by itself prove multi-turn agentic
+  completion or one-shot 3D diorama visual superiority. The 1.90x wall-clock eval speedup is
+  policy-driven (fewer generated tokens, not faster per-token matrix math). On our separate
+  10-prompt greedy 8,192-token Three.js diorama control (diorama_judge_receipt.json and
+  diorama_render_audit.json), v88 improved completion rate (8/10 vs 5/10) and clean WebGL renders
+  (6/10 vs 5/10) but introduced 2/8 JS runtime/syntax regressions and did not beat base visually
+  on head-to-head renders where both finished cleanly.
+extra:
+  model: "thinkingmachines/Inkling-2-Mini"

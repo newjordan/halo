@@ -1,0 +1,637 @@
+{
+  "gl_renderer": "ANGLE (NVIDIA, Vulkan 1.4.357 (NVIDIA NVIDIA GeForce RTX 3090 (0x00002204)), NVIDIA-620.85.2.0)",
+  "sha_ok": true,
+  "sha_mismatches": [],
+  "arms": {
+    "base": {
+      "fresh5": {
+        "j01_desert_orrery": {
+          "tokens": 7631,
+          "stopped": true,
+          "bytes": 18545,
+          "has_html_end": true,
+          "closed_fence": true,
+          "html_bytes": 15983,
+          "pageerrors": [],
+          "console_errors": [
+            "Failed to load resource: the server responded with a status of 404 (Not Found)"
+          ],
+          "failed_requests": [],
+          "canvas": {
+            "count": 1,
+            "w": 1024,
+            "h": 640,
+            "attrW": 1024,
+            "attrH": 640
+          },
+          "pixel_stats": null,
+          "orbit_changed": true,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/base/fresh5/j01_desert_orrery.png",
+          "shot_bytes": 106543,
+          "density": {
+            "bytes": 15983,
+            "sub_bytes": 13107,
+            "ops": 60
+          },
+          "rgb_std": 43.24,
+          "rgb_mean": 62.97,
+          "non_favicon_console_errors": [],
+          "strict_clean": false,
+          "render_ok": true
+        },
+        "j02_metro_greenhouse": {
+          "tokens": 8192,
+          "stopped": false,
+          "bytes": 19721,
+          "has_html_end": false,
+          "closed_fence": false,
+          "html_bytes": 17127,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 0
+          },
+          "pixel_stats": null,
+          "orbit_changed": false,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/base/fresh5/j02_metro_greenhouse.png",
+          "shot_bytes": 11786,
+          "density": {
+            "bytes": 17127,
+            "sub_bytes": 0,
+            "ops": 0
+          },
+          "rgb_std": 6.19,
+          "rgb_mean": 13.56,
+          "non_favicon_console_errors": [],
+          "strict_clean": false,
+          "render_ok": false
+        },
+        "j03_tidal_clocktower": {
+          "tokens": 6898,
+          "stopped": true,
+          "bytes": 15668,
+          "has_html_end": true,
+          "closed_fence": true,
+          "html_bytes": 13669,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 1,
+            "w": 1024,
+            "h": 640,
+            "attrW": 1024,
+            "attrH": 640
+          },
+          "pixel_stats": null,
+          "orbit_changed": true,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/base/fresh5/j03_tidal_clocktower.png",
+          "shot_bytes": 134695,
+          "density": {
+            "bytes": 13669,
+            "sub_bytes": 10638,
+            "ops": 54
+          },
+          "rgb_std": 36.96,
+          "rgb_mean": 170.36,
+          "non_favicon_console_errors": [],
+          "strict_clean": true,
+          "render_ok": true
+        },
+        "j04_arctic_airship_dock": {
+          "tokens": 8192,
+          "stopped": false,
+          "bytes": 19638,
+          "has_html_end": false,
+          "closed_fence": false,
+          "html_bytes": 17059,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 1,
+            "w": 1024,
+            "h": 640,
+            "attrW": 300,
+            "attrH": 150
+          },
+          "pixel_stats": null,
+          "orbit_changed": false,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/base/fresh5/j04_arctic_airship_dock.png",
+          "shot_bytes": 8698,
+          "density": {
+            "bytes": 17059,
+            "sub_bytes": 0,
+            "ops": 0
+          },
+          "rgb_std": 15.99,
+          "rgb_mean": 26.77,
+          "non_favicon_console_errors": [],
+          "strict_clean": false,
+          "render_ok": false
+        },
+        "j05_hillside_apiary": {
+          "tokens": 8192,
+          "stopped": false,
+          "bytes": 20972,
+          "has_html_end": false,
+          "closed_fence": false,
+          "html_bytes": 14040,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 0
+          },
+          "pixel_stats": null,
+          "orbit_changed": false,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/base/fresh5/j05_hillside_apiary.png",
+          "shot_bytes": 15896,
+          "density": {
+            "bytes": 14040,
+            "sub_bytes": 0,
+            "ops": 0
+          },
+          "rgb_std": 14.33,
+          "rgb_mean": 37.53,
+          "non_favicon_console_errors": [],
+          "strict_clean": false,
+          "render_ok": false
+        }
+      },
+      "dio5": {
+        "dio01_kyoto_rain_canal": {
+          "tokens": 8192,
+          "stopped": false,
+          "bytes": 19524,
+          "has_html_end": false,
+          "closed_fence": false,
+          "html_bytes": 15225,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 0
+          },
+          "pixel_stats": null,
+          "orbit_changed": false,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/base/dio5/dio01_kyoto_rain_canal.png",
+          "shot_bytes": 6659,
+          "density": {
+            "bytes": 15225,
+            "sub_bytes": 0,
+            "ops": 0
+          },
+          "rgb_std": 7.24,
+          "rgb_mean": 17.1,
+          "non_favicon_console_errors": [],
+          "strict_clean": false,
+          "render_ok": false
+        },
+        "dio02_alpine_timber_mill": {
+          "tokens": 6438,
+          "stopped": true,
+          "bytes": 13817,
+          "has_html_end": true,
+          "closed_fence": true,
+          "html_bytes": 12786,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 1,
+            "w": 1024,
+            "h": 640,
+            "attrW": 1024,
+            "attrH": 640
+          },
+          "pixel_stats": null,
+          "orbit_changed": true,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/base/dio5/dio02_alpine_timber_mill.png",
+          "shot_bytes": 91748,
+          "density": {
+            "bytes": 12786,
+            "sub_bytes": 9451,
+            "ops": 37
+          },
+          "rgb_std": 35.17,
+          "rgb_mean": 70.21,
+          "non_favicon_console_errors": [],
+          "strict_clean": true,
+          "render_ok": true
+        },
+        "dio03_voxel_coral_shrine": {
+          "tokens": 8192,
+          "stopped": false,
+          "bytes": 19623,
+          "has_html_end": false,
+          "closed_fence": false,
+          "html_bytes": 9399,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 0
+          },
+          "pixel_stats": null,
+          "orbit_changed": false,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/base/dio5/dio03_voxel_coral_shrine.png",
+          "shot_bytes": 9725,
+          "density": {
+            "bytes": 9399,
+            "sub_bytes": 0,
+            "ops": 0
+          },
+          "rgb_std": 8.1,
+          "rgb_mean": 23.86,
+          "non_favicon_console_errors": [],
+          "strict_clean": false,
+          "render_ok": false
+        },
+        "dio04_cenote_conservatory": {
+          "tokens": 7537,
+          "stopped": true,
+          "bytes": 17634,
+          "has_html_end": true,
+          "closed_fence": true,
+          "html_bytes": 16672,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 1,
+            "w": 1024,
+            "h": 640,
+            "attrW": 1024,
+            "attrH": 640
+          },
+          "pixel_stats": null,
+          "orbit_changed": true,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/base/dio5/dio04_cenote_conservatory.png",
+          "shot_bytes": 311516,
+          "density": {
+            "bytes": 16672,
+            "sub_bytes": 11801,
+            "ops": 51
+          },
+          "rgb_std": 46.65,
+          "rgb_mean": 45.94,
+          "non_favicon_console_errors": [],
+          "strict_clean": true,
+          "render_ok": true
+        },
+        "ood01_monsoon_teahouse_cliff": {
+          "tokens": 7841,
+          "stopped": true,
+          "bytes": 16837,
+          "has_html_end": true,
+          "closed_fence": true,
+          "html_bytes": 15683,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 1,
+            "w": 1024,
+            "h": 640,
+            "attrW": 1024,
+            "attrH": 640
+          },
+          "pixel_stats": null,
+          "orbit_changed": true,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/base/dio5/ood01_monsoon_teahouse_cliff.png",
+          "shot_bytes": 148126,
+          "density": {
+            "bytes": 15683,
+            "sub_bytes": 12653,
+            "ops": 45
+          },
+          "rgb_std": 22.58,
+          "rgb_mean": 37.39,
+          "non_favicon_console_errors": [],
+          "strict_clean": true,
+          "render_ok": true
+        }
+      }
+    },
+    "v88": {
+      "fresh5": {
+        "j01_desert_orrery": {
+          "tokens": 7535,
+          "stopped": true,
+          "bytes": 17413,
+          "has_html_end": true,
+          "closed_fence": true,
+          "html_bytes": 15353,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 1,
+            "w": 1024,
+            "h": 640,
+            "attrW": 1024,
+            "attrH": 640
+          },
+          "pixel_stats": null,
+          "orbit_changed": true,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/v88/fresh5/j01_desert_orrery.png",
+          "shot_bytes": 112300,
+          "density": {
+            "bytes": 15353,
+            "sub_bytes": 12876,
+            "ops": 65
+          },
+          "rgb_std": 43.48,
+          "rgb_mean": 65.52,
+          "non_favicon_console_errors": [],
+          "strict_clean": true,
+          "render_ok": true
+        },
+        "j02_metro_greenhouse": {
+          "tokens": 8192,
+          "stopped": false,
+          "bytes": 18560,
+          "has_html_end": false,
+          "closed_fence": false,
+          "html_bytes": 12728,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 0
+          },
+          "pixel_stats": null,
+          "orbit_changed": false,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/v88/fresh5/j02_metro_greenhouse.png",
+          "shot_bytes": 10076,
+          "density": {
+            "bytes": 12728,
+            "sub_bytes": 0,
+            "ops": 0
+          },
+          "rgb_std": 7.62,
+          "rgb_mean": 13.88,
+          "non_favicon_console_errors": [],
+          "strict_clean": false,
+          "render_ok": false
+        },
+        "j03_tidal_clocktower": {
+          "tokens": 8192,
+          "stopped": false,
+          "bytes": 19040,
+          "has_html_end": false,
+          "closed_fence": false,
+          "html_bytes": 12061,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 0
+          },
+          "pixel_stats": null,
+          "orbit_changed": false,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/v88/fresh5/j03_tidal_clocktower.png",
+          "shot_bytes": 7838,
+          "density": {
+            "bytes": 12061,
+            "sub_bytes": 0,
+            "ops": 0
+          },
+          "rgb_std": 18.98,
+          "rgb_mean": 208.25,
+          "non_favicon_console_errors": [],
+          "strict_clean": false,
+          "render_ok": false
+        },
+        "j04_arctic_airship_dock": {
+          "tokens": 5836,
+          "stopped": true,
+          "bytes": 12806,
+          "has_html_end": true,
+          "closed_fence": true,
+          "html_bytes": 9838,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 1,
+            "w": 1024,
+            "h": 640,
+            "attrW": 1024,
+            "attrH": 640
+          },
+          "pixel_stats": null,
+          "orbit_changed": true,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/v88/fresh5/j04_arctic_airship_dock.png",
+          "shot_bytes": 95396,
+          "density": {
+            "bytes": 9838,
+            "sub_bytes": 8559,
+            "ops": 44
+          },
+          "rgb_std": 38.2,
+          "rgb_mean": 47.65,
+          "non_favicon_console_errors": [],
+          "strict_clean": true,
+          "render_ok": true
+        },
+        "j05_hillside_apiary": {
+          "tokens": 6656,
+          "stopped": true,
+          "bytes": 16874,
+          "has_html_end": true,
+          "closed_fence": true,
+          "html_bytes": 10426,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 1,
+            "w": 1024,
+            "h": 640,
+            "attrW": 1024,
+            "attrH": 640
+          },
+          "pixel_stats": null,
+          "orbit_changed": true,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/v88/fresh5/j05_hillside_apiary.png",
+          "shot_bytes": 86785,
+          "density": {
+            "bytes": 10426,
+            "sub_bytes": 8874,
+            "ops": 49
+          },
+          "rgb_std": 44.31,
+          "rgb_mean": 83.78,
+          "non_favicon_console_errors": [],
+          "strict_clean": true,
+          "render_ok": true
+        }
+      },
+      "dio5": {
+        "dio01_kyoto_rain_canal": {
+          "tokens": 7979,
+          "stopped": true,
+          "bytes": 18143,
+          "has_html_end": true,
+          "closed_fence": true,
+          "html_bytes": 14212,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 1,
+            "w": 1024,
+            "h": 640,
+            "attrW": 1024,
+            "attrH": 640
+          },
+          "pixel_stats": null,
+          "orbit_changed": true,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/v88/dio5/dio01_kyoto_rain_canal.png",
+          "shot_bytes": 140727,
+          "density": {
+            "bytes": 14212,
+            "sub_bytes": 10511,
+            "ops": 57
+          },
+          "rgb_std": 30.46,
+          "rgb_mean": 47.19,
+          "non_favicon_console_errors": [],
+          "strict_clean": true,
+          "render_ok": true
+        },
+        "dio02_alpine_timber_mill": {
+          "tokens": 4307,
+          "stopped": true,
+          "bytes": 8969,
+          "has_html_end": true,
+          "closed_fence": true,
+          "html_bytes": 8878,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 1,
+            "w": 1024,
+            "h": 640,
+            "attrW": 1024,
+            "attrH": 640
+          },
+          "pixel_stats": null,
+          "orbit_changed": true,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/v88/dio5/dio02_alpine_timber_mill.png",
+          "shot_bytes": 68010,
+          "density": {
+            "bytes": 8878,
+            "sub_bytes": 6524,
+            "ops": 36
+          },
+          "rgb_std": 30.19,
+          "rgb_mean": 63.56,
+          "non_favicon_console_errors": [],
+          "strict_clean": true,
+          "render_ok": true
+        },
+        "dio03_voxel_coral_shrine": {
+          "tokens": 6595,
+          "stopped": true,
+          "bytes": 15028,
+          "has_html_end": true,
+          "closed_fence": true,
+          "html_bytes": 10629,
+          "pageerrors": [
+            "SyntaxError: Identifier 'pine' has already been declared"
+          ],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 0
+          },
+          "pixel_stats": null,
+          "orbit_changed": false,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/v88/dio5/dio03_voxel_coral_shrine.png",
+          "shot_bytes": 10267,
+          "density": {
+            "bytes": 10629,
+            "sub_bytes": 7320,
+            "ops": 48
+          },
+          "rgb_std": 11.66,
+          "rgb_mean": 37.32,
+          "non_favicon_console_errors": [],
+          "strict_clean": false,
+          "render_ok": false
+        },
+        "dio04_cenote_conservatory": {
+          "tokens": 6328,
+          "stopped": true,
+          "bytes": 14216,
+          "has_html_end": true,
+          "closed_fence": true,
+          "html_bytes": 14125,
+          "pageerrors": [
+            "ReferenceError: rendererrenderer is not defined"
+          ],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 1,
+            "w": 1024,
+            "h": 640,
+            "attrW": 300,
+            "attrH": 150
+          },
+          "pixel_stats": null,
+          "orbit_changed": false,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/v88/dio5/dio04_cenote_conservatory.png",
+          "shot_bytes": 10345,
+          "density": {
+            "bytes": 14125,
+            "sub_bytes": 9926,
+            "ops": 53
+          },
+          "rgb_std": 9.04,
+          "rgb_mean": 18.42,
+          "non_favicon_console_errors": [],
+          "strict_clean": false,
+          "render_ok": false
+        },
+        "ood01_monsoon_teahouse_cliff": {
+          "tokens": 7298,
+          "stopped": true,
+          "bytes": 15102,
+          "has_html_end": true,
+          "closed_fence": true,
+          "html_bytes": 15011,
+          "pageerrors": [],
+          "console_errors": [],
+          "failed_requests": [],
+          "canvas": {
+            "count": 1,
+            "w": 1024,
+            "h": 640,
+            "attrW": 1024,
+            "attrH": 640
+          },
+          "pixel_stats": null,
+          "orbit_changed": true,
+          "shot": "/work/Work/omarchy-recovery/wsl-work-restored/home/comps/halo/ledger/training-freeze-20261213/judge/shots/v88/dio5/ood01_monsoon_teahouse_cliff.png",
+          "shot_bytes": 61258,
+          "density": {
+            "bytes": 15011,
+            "sub_bytes": 12169,
+            "ops": 50
+          },
+          "rgb_std": 27.43,
+          "rgb_mean": 50.04,
+          "non_favicon_console_errors": [],
+          "strict_clean": true,
+          "render_ok": true
+        }
+      }
+    }
+  }
+}
