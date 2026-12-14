@@ -84,7 +84,7 @@ optimization:
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
   dataset_reason: "Exact canonical dataset defined by official reference row inkling2-mini-sft-lora-1gpu (trains on the chat SFT data of the recipe it derives from, which FineWeb raw text cannot replace)."
-  post: "https://x.com/FrostForger/status/2132211126167290181"
+  post: "https://x.com/FrostForger/status/2132357341823512673"
 
 # 5. Post-training tracks (unused on opt-inkling)
 finetune:
