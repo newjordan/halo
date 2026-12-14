@@ -4,16 +4,17 @@ schema: 1
 track: "opt-inkling"
 partner_tracks:
   - "nebius"
-title: "Inkling-2-Mini LoRA SFT: 5.6484× throughput on one H200 with fused FP8 experts, QKV/FLCE, and relative attention"
+title: "Inkling-2-Mini LoRA SFT: 7.3319× throughput on one H200 with SM90a TMA MoE, zero-spill Rel-FA, and staged CUDA residuals"
 description: >-
-  We reduce memory traffic, launch overhead, and activation footprint in single-GPU Inkling-2-Mini
-  LoRA training. Frozen experts pack ragged routes, cast tokens to FP8 once per unweighted route,
-  fuse pre/post SwiGLU operations, and reuse activation gradients for router weights. Attention
-  fuses Q+OGate+K+V / Q+OGate projections with LoRA-A and FP8 backward, handles the relative-bias
-  band in Triton with zero-pb_rev backward and fused rank-16 gradients, merges disjoint far-past
-  keys via FlashAttention-3, and fuses K=4 sliding conv + K/V head norm at >=16k tokens. A
-  zero-extra-pass analytic FP8 lm_head backward, deferred AdamW norm reads, block-residual fusions,
-  compact selective checkpointing, and CUDA graphs complete the stack with unmodified reference kit.
+  We maximize single-H200 Inkling-2-Mini LoRA SFT throughput via custom Hopper SM90a kernels and
+  zero-overhead graph replay. Frozen experts execute through persistent BN=256 4-stage TMA grouped
+  FP8 GEMMs (evict_first L2-clean output stores, CUTLASS-exact epilogue rounding) paired with
+  9-full-warp uint4 native CUDA pre/post SwiGLU, adjoint router-weight, and top-k kernels. Relative
+  attention compiles to zero-spill Hopper HGMMA/UTMALDG Triton kernels with GQA L2-swizzling,
+  edge-only masking, fused rank-16 projections, and native E4M3 FA3 far-past forward (>=8k). Staged
+  cp.async BF16 residual histories, pipelined rank-64 message gate, fused QKV/OGate/LoRA-A/short-conv
+  projections, analytic FP8 FLCE with L2-hot reverse Pass 2, and frozen-edge-filtered CUDA graphs
+  complete the stack on the unmodified reference kit.
 base_commit: "2ffbfc15639dc288163214618e17a2e76d63c1fa"
 
 # 2. How we run it
@@ -30,52 +31,52 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 2428.5
-  value: 13717.1
+  baseline: 2477.9
+  value: 18167.6
   conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 5.6484 (+464.84%):
+    warm-up launch per side, 3 interleaved repeats per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 7.3319 (+633.19%):
     the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 32k, batch 1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed
     on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
-    seq 1k, batch 1 53.6/58.5; seq 1k, largest batch that fits (16) 119.2/128.4; seq 2k, batch 1 58.0/64.2; seq 2k, largest
-    batch that fits (8) 119.2/128.4; seq 4k, batch 1 66.7/77.3; seq 4k, largest batch that fits (5) 136.6/133.7; seq 8k, batch
-    1 84.2/103.3; seq 8k, largest batch that fits (2) 119.2/128.4; seq 16k, batch 1 119.2/128.4; seq 16k, largest batch that
-    fits (1) 119.2/128.4; seq 32k, batch 1 -/129.4; seq 32k, largest batch that fits (1) -/129.4. Median seconds from launch
-    to the end of step 1, base/head: seq 1k, batch 1 45.6/43.7; seq 1k, largest batch that fits (16) 50.9/47.3; seq 2k, batch
-    1 45.3/43.7; seq 2k, largest batch that fits (8) 50.9/47.3; seq 4k, batch 1 46.1/43.9; seq 4k, largest batch that fits
-    (5) 52.2/43.7; seq 8k, batch 1 47.9/45.4; seq 8k, largest batch that fits (2) 50.7/47.1; seq 16k, batch 1 51.3/47.5; seq
-    16k, largest batch that fits (1) 51.3/47.5; seq 32k, batch 1 -/44.8; seq 32k, largest batch that fits (1) -/44.8.'
+    seq 1k, batch 1 53.6/57.8; seq 1k, largest batch that fits (16) 119.2/131.1; seq 2k, batch 1 58.0/64.3; seq 2k, largest
+    batch that fits (8) 119.2/131.1; seq 4k, batch 1 66.7/77.3; seq 4k, largest batch that fits (5) 136.6/129.7; seq 8k, batch
+    1 84.2/103.4; seq 8k, largest batch that fits (2) 119.2/131.1; seq 16k, batch 1 119.2/131.1; seq 16k, largest batch that
+    fits (1) 119.2/131.1; seq 32k, batch 1 -/131.8; seq 32k, largest batch that fits (1) -/131.8. Median seconds from launch
+    to the end of step 1, base/head: seq 1k, batch 1 38.9/39.5; seq 1k, largest batch that fits (16) 47.8/43.5; seq 2k, batch
+    1 40.2/39.9; seq 2k, largest batch that fits (8) 42.7/41.7; seq 4k, batch 1 39.9/41.6; seq 4k, largest batch that fits
+    (5) 48.5/39.7; seq 8k, batch 1 41.6/46.1; seq 8k, largest batch that fits (2) 43.9/43.3; seq 16k, batch 1 45.2/43.9; seq
+    16k, largest batch that fits (1) 45.2/43.9; seq 32k, batch 1 -/42.9; seq 32k, largest batch that fits (1) -/42.9.'
   points:
   - label: seq 1k, batch 1
-    baseline: 1145.7
-    value: 7617.5
+    baseline: 1252.7
+    value: 10028.4
   - label: seq 1k, largest batch that fits (16)
-    baseline: 2691.1
-    value: 17443.3
+    baseline: 2708.8
+    value: 23030.0
   - label: seq 2k, batch 1
-    baseline: 2188.8
-    value: 11055.2
+    baseline: 2303.6
+    value: 14302.8
   - label: seq 2k, largest batch that fits (8)
-    baseline: 2851.4
-    value: 16666.8
+    baseline: 2873.8
+    value: 21866.9
   - label: seq 4k, batch 1
-    baseline: 2662.0
-    value: 12762.9
+    baseline: 2674.6
+    value: 18034.2
   - label: seq 4k, largest batch that fits (5)
-    baseline: 2886.7
-    value: 15760.5
+    baseline: 2900.7
+    value: 20858.1
   - label: seq 8k, batch 1
-    baseline: 2729.8
-    value: 14616.4
+    baseline: 2741.9
+    value: 19710.7
   - label: seq 8k, largest batch that fits (2)
-    baseline: 2799.1
-    value: 15750.3
+    baseline: 2817.5
+    value: 20515.9
   - label: seq 16k, batch 1
-    baseline: 2600.0
-    value: 15165.7
+    baseline: 2615.6
+    value: 19623.8
   - label: seq 16k, largest batch that fits (1)
-    baseline: 2600.0
-    value: 15165.7
+    baseline: 2615.6
+    value: 19623.8
 
 # 4. Optimization tracks
 optimization:
@@ -99,7 +100,7 @@ finetune:
 
 # 6. Best-use tracks
 partner:
-  used: "Nebius AI Cloud Spot GPUs (1x NVIDIA B300 SXM6 AC in uk-south1, 1x NVIDIA B200 and 1x NVIDIA H200 in us-central1) for cross-architecture Wave 5.5/6 paired compare.py sweeps, SM100/SM103 red-team verification, and Track 2 dogfooding; Hugging Face Jobs (1x NVIDIA H200, public.ecr.aws/whitecircle/halo:hopper-1.3.0) for SM90 Hopper kernel tuning and the Wave 14 three-repeat H200 comparison."
+  used: "Nebius AI Cloud Spot GPUs (1x NVIDIA B300 SXM6 AC in uk-south1, 1x NVIDIA B200 and 1x NVIDIA H200 in us-central1) for cross-architecture Wave 5.5/6 paired compare.py sweeps, SM100/SM103 red-team verification, and Track 2 dogfooding; Hugging Face Jobs (1x NVIDIA H200, public.ecr.aws/whitecircle/halo:hopper-1.3.0) for SM90a Hopper kernel tuning and the Wave 15 three-repeat H200 comparison."
   url: "https://huggingface.co/spaces/Frosty40/halo-opt-inkling-wave55"
   video: ""
 
@@ -124,9 +125,9 @@ agents:
   - name: "Angel"
     model: "GPT-6.3-Astra"
 notes: >-
-  The H200 measurement uses cb33c58615c286fe70f13679c7af4d31ad09d0f4 and the 1.3.0 Hopper image.
+  The H200 measurement uses 72fbe4bbe8ef3f21c78059feca96298d2435335e and the 1.3.0 Hopper image.
   The reported command measures one point; the full sweep covers all 12 row labels.
-  At 32768x1 the optimized checkout ran at 12,842.8 tokens/s/GPU; the base
+  At 32768x1 the optimized checkout ran at 15,352.6 tokens/s/GPU; the base
   did not fit and this point does not contribute to the speedup. All seven checks passed on
   the nine shared shapes. The clean 4096x5 launches used matching batch digests.
   The B200 and B300 files are historical runs on 3b808689479c01b8405ed99ce3c6c66097dad486,

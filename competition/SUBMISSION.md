@@ -12,24 +12,24 @@
 
 ## What changed and why
 
-In `halo/kernels`, we pack frozen-expert routes, cast tokens to FP8 once per unweighted route, fuse SwiGLU/expert pre- and post-passes, and reuse activation gradients for router derivatives. Attention projections fuse `Q+OGate+K+V` (`2304→8192`) and `Q+OGate` (`2304→6144`) into single GEMMs with fused LoRA-A and FP8 backward, and fuse K=4 sliding short convolutions with K/V head L2-clip and RMSNorm at `>=16k` tokens (-2.5 to -3.0 GiB activations). In `halo/models/attention`, Triton computes the learned relative-bias band with fused rank-16 bias/gradient kernels and zero-`pb_rev` backward while FlashAttention-3 handles disjoint earlier keys. A zero-extra-pass analytic FP8 `lm_head` backward (`1 - p_tgt`) with `fast_tanh`/`exp2` softcap CE, deferred AdamW norm reads, block-residual fusions, compact selective checkpointing, and CUDA graphs eliminate remaining memory traffic and sync overhead.
+In `halo/kernels`, frozen experts execute via custom persistent Hopper SM90a TMA grouped FP8 GEMMs (`BM=64/128`, `BN=128/256`, `BK=128`, 4-stage TMA pipelines, `evict_first` L2-clean output stores, and CUTLASS-exact epilogue rounding) paired with 9-full-warp `uint4` (`STG.E.128`) native CUDA kernels for route-independent FP8 token casting, fused softcapped SwiGLU forward/backward with compact FP8 intermediate saves, adjoint router-weight derivatives, and vectorized top-k reductions. Attention projections fuse `Q+OGate+K+V` (`2304→8192`) and `Q+OGate` (`2304→6144`) into single GEMMs with cached packed LoRA-A views, FP8 backward, swizzled L2-clip, pitched RMSNorm, and streaming K=4 short convolutions fused with K/V head norm at `>=16k` tokens. In `halo/models/attention`, zero-spill (`STACK:0 LOCAL:0`) Hopper `HGMMA`/`UTMALDG` Triton kernels compute the learned relative-bias band with GQA L2-swizzled tiles, edge-only masking, fused rank-16 bias/gradient projections, and zero-`pb_rev` backward while FlashAttention-3 handles disjoint far-past keys (with native E4M3 forward at `>=8k`). Native SM90a CUDA kernels stage BF16 residual histories in dynamic shared memory via `cp.async` across both forward and backward passes and pipeline rank-64 message-gate projections while keeping large GEMMs on cuBLAS. A zero-extra-pass analytic FP8 `lm_head` backward (`1 - p_tgt`) with L2-hot reverse Pass 2 softcap CE, frozen-parameter CUDA graph edge filtering, deferred AdamW norm reads, and compact selective checkpointing complete the stack.
 
 ## Result
 
-**2,428.5 → 13,717.1 tokens/s/GPU (5.6484×)** on one NVIDIA H200, `public.ecr.aws/whitecircle/halo:hopper-1.3.0`. The reference kit compared `2ffbfc15` with `cb33c586` using 25 steps, seed 42, one discarded warm-up per side and three interleaved repeats per side. All seven checks passed. The geometric mean uses 9 distinct points where both sides fit. The manifest lists every row label, including duplicate maxima.
+**2,477.9 → 18,167.6 tokens/s/GPU (7.3319×)** on one NVIDIA H200, `public.ecr.aws/whitecircle/halo:hopper-1.3.0`. The reference kit compared `2ffbfc15` with `72fbe4bb` using 25 steps, seed 42, one discarded warm-up per side and three interleaved repeats per side. All seven checks passed. The geometric mean uses 9 distinct points where both sides fit. The manifest lists every row label, including duplicate maxima.
 
 | Sequence × batch | Base tok/s | Optimized tok/s | Peak GiB, base / optimized |
 |---|---:|---:|---:|
-| 1024 × 1 | 1,145.7 | 7,617.5 | 53.6 / 58.5 |
-| 1024 × 16 | 2,691.1 | 17,443.3 | 119.2 / 128.4 |
-| 2048 × 1 | 2,188.8 | 11,055.2 | 58.0 / 64.2 |
-| 2048 × 8 | 2,851.4 | 16,666.8 | 119.2 / 128.4 |
-| 4096 × 1 | 2,662.0 | 12,762.9 | 66.7 / 77.3 |
-| 4096 × 5 | 2,886.7 | 15,760.5 | 136.6 / 133.7 |
-| 8192 × 1 | 2,729.8 | 14,616.4 | 84.2 / 103.3 |
-| 8192 × 2 | 2,799.1 | 15,750.3 | 119.2 / 128.4 |
-| 16384 × 1 | 2,600.0 | 15,165.7 | 119.2 / 128.4 |
-| 32768 × 1 | OOM | 12,842.8 | OOM / 129.4 |
+| 1024 × 1 | 1,252.7 | 10,028.4 | 53.6 / 57.8 |
+| 1024 × 16 | 2,708.8 | 23,030.0 | 119.2 / 131.1 |
+| 2048 × 1 | 2,303.6 | 14,302.8 | 58.0 / 64.3 |
+| 2048 × 8 | 2,873.8 | 21,866.9 | 119.2 / 131.1 |
+| 4096 × 1 | 2,674.6 | 18,034.2 | 66.7 / 77.3 |
+| 4096 × 5 | 2,900.7 | 20,858.1 | 136.6 / 129.7 |
+| 8192 × 1 | 2,741.9 | 19,710.7 | 84.2 / 103.4 |
+| 8192 × 2 | 2,817.5 | 20,515.9 | 119.2 / 131.1 |
+| 16384 × 1 | 2,615.6 | 19,623.8 | 119.2 / 131.1 |
+| 32768 × 1 | OOM | 15,352.6 | OOM / 131.8 |
 
 ## How to reproduce
 
